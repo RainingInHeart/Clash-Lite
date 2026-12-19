@@ -761,6 +761,8 @@
     "edit_file": "编辑文件",
     "auto_every": "每 {n} 分钟自动更新",
     "nodes": "{n} 个节点",
+    "providers": "{n} 个节点源",
+    "nodes_and_providers": "{nodes} 个节点 · {providers} 个节点源",
     "manage_title": "管理订阅",
     "show_link": "显示链接",
     "hide_link": "隐藏链接",
@@ -869,7 +871,6 @@
     "not_imported": "尚未导入",
     "remote": "远程订阅",
     "local": "本地文件",
-    "nodes": "  ·  {n} 个节点",
     "manage_hint": "前往订阅页管理链接和本地文件",
     "no_groups": "暂无代理组",
     "groups_idle": "启动后显示当前节点",
@@ -932,7 +933,9 @@
     "global_mode_hint": "全局模式下所有流量统一走 GLOBAL 分组，以下规则分组暂不生效。",
     "direct_mode_hint": "当前为直连模式，所有连接将绕过代理直接联网。",
     "switch_to_rule": "切换到规则模式",
-    "other_groups": "规则模式分组"
+    "other_groups": "规则模式分组",
+    "start_service": "启动代理服务",
+    "providers_idle": "节点由远程节点源提供，启动代理服务后自动加载"
   },
   "macos_tun": {
     "ipc": "无法建立 Concord 安全会话，请检查内核版本。",

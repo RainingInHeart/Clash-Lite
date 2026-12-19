@@ -146,6 +146,7 @@ fn edit_local_and_navigate() {
         updated: 0,
         remote: false,
         nodes: None,
+        providers: 0,
         usage: None,
         routes: Default::default(),
         interval: None,

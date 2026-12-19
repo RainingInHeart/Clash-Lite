@@ -212,6 +212,8 @@ struct Profile {
     updated: u64,
     nodes: Option<usize>,
     #[serde(default)]
+    providers: usize,
+    #[serde(default)]
     usage: Option<Usage>,
 }
 /// One profile in a backup. `link` is present only when the user asked for it.
@@ -245,6 +247,8 @@ pub struct Card {
     pub active: bool,
     pub updated: u64,
     pub nodes: Option<usize>,
+    #[serde(default)]
+    pub providers: usize,
     #[serde(default)]
     pub usage: Option<Usage>,
 }
@@ -476,6 +480,9 @@ impl Catalog {
     }
     pub fn migrate(&mut self, path: &Path) {
         if self.items.is_empty() && !path.as_os_str().is_empty() {
+            let counts = read_snapshot(path)
+                .ok()
+                .and_then(|raw| crate::core::raw_profile_counts(&raw));
             let source = Source::Local(path.canonicalize().unwrap_or_else(|_| path.into()));
             self.items.push(Profile {
                 choices: Default::default(),
@@ -487,10 +494,26 @@ impl Catalog {
                 source,
                 path: path.into(),
                 updated: 0,
-                nodes: None,
+                nodes: counts.map(|(n, _)| n),
+                providers: counts.map_or(0, |(_, p)| p),
                 usage: None,
             });
             self.active = Some(1);
+        }
+    }
+    /// Populates `nodes` (inline payload included) and `providers` (`http` proxy-providers)
+    /// for profiles saved in `files.json` before provider counting existed.
+    pub(crate) fn backfill_counts(&mut self) {
+        for p in &mut self.items {
+            if p.providers == 0
+                && matches!(p.nodes, None | Some(0))
+                && let Ok(raw) = read_snapshot(&p.path)
+                && let Some((nodes, providers)) = crate::core::raw_profile_counts(&raw)
+                && (nodes > 0 || providers > 0)
+            {
+                p.nodes = Some(nodes);
+                p.providers = providers;
+            }
         }
     }
     pub fn link(&self, id: u64) -> Option<String> {
@@ -516,6 +539,7 @@ impl Catalog {
                 active: self.active == Some(p.id),
                 updated: p.updated,
                 nodes: p.nodes,
+                providers: p.providers,
                 usage: p.usage,
             })
             .collect()
@@ -752,7 +776,7 @@ impl Catalog {
             Routes::default()
         };
         routes.retain_matching(&raw);
-        let nodes = crate::core::inspect(exe, dir, &raw, &routes)?;
+        let (nodes, providers) = crate::core::inspect_profile(exe, dir, &raw, &routes)?;
         if let (Some(before), Source::Local(path)) = (original, &source) {
             let mut tmp =
                 tempfile::NamedTempFile::new_in(path.parent().ok_or(io())?).map_err(|_| io())?;
@@ -771,6 +795,7 @@ impl Catalog {
                 old.source = source;
                 old.updated = now();
                 old.nodes = Some(nodes);
+                old.providers = providers;
                 old.usage = usage;
                 if let Some(name) = name {
                     old.name = name
@@ -803,6 +828,7 @@ impl Catalog {
             path,
             updated: now(),
             nodes: Some(nodes),
+            providers,
             usage,
         };
         if let Some(id) = id {
@@ -864,16 +890,18 @@ impl Catalog {
                 continue;
             }
             e.routes.retain_matching(&e.config);
-            let Ok(nodes) = crate::core::inspect(exe, dir, &e.config, &e.routes) else {
+            let Ok((nodes, providers)) =
+                crate::core::inspect_profile(exe, dir, &e.config, &e.routes)
+            else {
                 continue;
             };
             e.interval = e
                 .interval
                 .filter(|m| link.is_some() && (1..=10080).contains(m));
-            accepted.push((e, link, nodes));
+            accepted.push((e, link, nodes, providers));
         }
         let mut first = None;
-        for (e, link, nodes) in accepted {
+        for (e, link, nodes, providers) in accepted {
             let source = match link {
                 Some(source) => source,
                 None => Source::Local(keep(&dir.join("restored"), "restored-", &e.config)?),
@@ -896,6 +924,7 @@ impl Catalog {
                 path,
                 updated: now(),
                 nodes: Some(nodes),
+                providers,
                 usage: None,
             });
         }
@@ -1236,6 +1265,7 @@ mod tests {
             path,
             updated: 1,
             nodes: Some(1),
+            providers: 0,
             usage: None,
         };
         let cached = root.join("cached.yaml");
@@ -1451,5 +1481,47 @@ mod tests {
         assert_eq!(fs::read_dir(root.join("profiles")).unwrap().count(), 1);
         svc.send(Message::Quit).unwrap();
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn backfill_counts_upgrades_legacy_provider_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gist.yaml");
+        fs::write(
+            &path,
+            "\
+proxies: []
+proxy-providers:
+  A: {type: http, url: https://example.com/a.yaml}
+  B: {type: http, url: https://example.com/b.yaml}
+  C: {type: http, url: https://example.com/c.yaml}
+  Self:
+    type: inline
+    payload:
+      - {name: HK, type: vless, server: 127.0.0.1, port: 443}
+",
+        )
+        .unwrap();
+        let mut catalog = Catalog {
+            items: vec![Profile {
+                choices: Default::default(),
+                interval: None,
+                attempted: 0,
+                routes: Routes::default(),
+                id: 1,
+                name: "gist".into(),
+                source: Source::Remote("https://gist.githubusercontent.com/u/1/raw".into()),
+                path,
+                updated: 100,
+                nodes: Some(0),
+                providers: 0,
+                usage: None,
+            }],
+            active: Some(1),
+        };
+        catalog.backfill_counts();
+        let card = &catalog.cards()[0];
+        assert_eq!(card.nodes, Some(1));
+        assert_eq!(card.providers, 3);
     }
 }

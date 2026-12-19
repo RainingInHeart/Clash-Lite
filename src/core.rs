@@ -247,6 +247,7 @@ fn sanitized(raw: &str, api: u16, secret: &str) -> Result<Value> {
         "socks-port",
         "rules",
         "proxies",
+        "proxy-providers",
         "proxy-groups",
     ]
     .iter()
@@ -454,17 +455,57 @@ fn validated(exe: &Path, dir: &Path, v: &Value) -> Result<tempfile::NamedTempFil
     }
     Ok(config)
 }
+pub(crate) fn profile_counts(v: &Value) -> (usize, usize) {
+    let mut nodes = v
+        .get("proxies")
+        .and_then(Value::as_sequence)
+        .map_or(0, Vec::len);
+    let mut http_providers = 0usize;
+    if let Some(entries) = v.get("proxy-providers").and_then(Value::as_mapping) {
+        for (_, entry) in entries {
+            match entry.get("type").and_then(Value::as_str) {
+                Some(kind) if kind.eq_ignore_ascii_case("inline") => {
+                    nodes += entry
+                        .get("payload")
+                        .and_then(Value::as_sequence)
+                        .map_or(0, Vec::len);
+                }
+                Some(kind) if kind.eq_ignore_ascii_case("http") => {
+                    http_providers += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    (nodes, http_providers)
+}
+
+pub(crate) fn raw_profile_counts(raw: &str) -> Option<(usize, usize)> {
+    let mut v: Value = serde_yaml::from_str(raw).ok()?;
+    let _ = v.apply_merge();
+    Some(profile_counts(&v))
+}
+
+pub(crate) fn inspect_profile(
+    exe: &Path,
+    dir: &Path,
+    raw: &str,
+    routes: &crate::routing::Routes,
+) -> Result<(usize, usize)> {
+    let mut v = sanitized(raw, 1, "validation")?;
+    crate::routing::overlay(&mut v, routes)?;
+    crate::geo::stage(exe, dir)?;
+    validated(exe, dir, &v)?;
+    Ok(profile_counts(&v))
+}
+
 pub fn inspect(
     exe: &Path,
     dir: &Path,
     raw: &str,
     routes: &crate::routing::Routes,
 ) -> Result<usize> {
-    let mut v = sanitized(raw, 1, "validation")?;
-    crate::routing::overlay(&mut v, routes)?;
-    crate::geo::stage(exe, dir)?;
-    validated(exe, dir, &v)?;
-    Ok(v["proxies"].as_sequence().map_or(0, Vec::len))
+    inspect_profile(exe, dir, raw, routes).map(|(nodes, _)| nodes)
 }
 impl Core {
     #[cfg(target_os = "macos")]
@@ -1547,5 +1588,33 @@ rules:
             sanitized(&custom, 9090, "secret").unwrap()["find-process-mode"],
             "off"
         );
+    }
+
+    #[test]
+    fn counts_inline_and_http_proxy_providers_with_yaml_anchors() {
+        let yaml = "\
+p: &p
+  type: http
+  interval: 3600
+proxies: []
+proxy-providers:
+  ProviderA:
+    <<: *p
+    url: https://example.com/a.yaml
+  ProviderB:
+    <<: *p
+    url: https://example.com/b.yaml
+  ProviderC:
+    type: http
+    url: https://example.com/c.yaml
+  LocalInline:
+    type: inline
+    payload:
+      - {name: HK 01, type: vless, server: 127.0.0.1, port: 443}
+      - {name: JP 01, type: trojan, server: 127.0.0.1, port: 443}
+rules:
+  - MATCH,DIRECT
+";
+        assert_eq!(raw_profile_counts(yaml), Some((2, 3)));
     }
 }

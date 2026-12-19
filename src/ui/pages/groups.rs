@@ -395,7 +395,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
         );
     }
     if !running {
-        out = out.child(empty(page, gt.preview));
+        out = out.child(preview_banner(page, &s));
     } else if mode == ProxyMode::Direct {
         let warn = warn_color();
         out = out.child(
@@ -593,7 +593,11 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                             members.truncate(cols * 10);
                         }
                         if members.is_empty() {
-                            tile = tile.child(subtle(gt.no_nodes));
+                            tile = tile.child(subtle(if running {
+                                gt.no_nodes
+                            } else {
+                                gt.providers_idle
+                            }));
                         }
                         for chunk in members.chunks(cols) {
                             let mut row = view().flex_row().gap_2();
@@ -760,6 +764,40 @@ fn probe_settings(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
                     .into_element(),
                 )),
         )
+}
+
+fn preview_banner(page: Signal<Page>, s: &crate::service::Status) -> impl IntoElement {
+    let gt = &t().groups;
+    let starting = s.phase == Phase::Starting;
+    card(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_3()
+            .items_center()
+            .child(icon_badge(Page::Proxy, accent(), ICON_BADGE_SIZE))
+            .child(view().flex_1().min_w(px(180.)).child(subtle(if starting {
+                t().home.hint_starting
+            } else {
+                gt.preview
+            })))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(action(t().common.back_home, true, move || {
+                        navigate(page, Page::Home)
+                    }))
+                    .child(task_action(
+                        gt.start_service,
+                        can_start(s),
+                        starting,
+                        true,
+                        || session::send(Message::Run(Action::Start)),
+                    )),
+            ),
+    )
 }
 
 fn no_subscription(page: Signal<Page>) -> impl IntoElement {

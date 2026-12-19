@@ -12,7 +12,7 @@ pub(super) use custom::CustomForm;
 pub(super) use home::home;
 #[cfg(test)]
 pub(super) use home::system_proxy_status;
-pub(super) use library::{Editor, age, files, profile_columns, usage_line};
+pub(super) use library::{Editor, age, card_nodes_summary, files, profile_columns, usage_line};
 pub(super) use links::links;
 pub(super) use logs::logs;
 pub(super) use probes::{Checks, SITES, site_columns, tests};

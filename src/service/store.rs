@@ -31,8 +31,11 @@ pub(super) fn load_files(path: &Path) -> (Files, Option<String>) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Files::default(), None),
         Err(_) => return (Files::default(), Some(quarantine(path))),
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(files) => (files, None),
+    match serde_json::from_slice::<Files>(&bytes) {
+        Ok(mut files) => {
+            files.profiles.backfill_counts();
+            (files, None)
+        }
         Err(_) => (Files::default(), Some(quarantine(path))),
     }
 }

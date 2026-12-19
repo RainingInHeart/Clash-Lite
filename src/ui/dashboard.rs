@@ -412,7 +412,8 @@ fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
     let mut body = view().gap_2().child(header).child(profile_control);
     if let Some(c) = current {
         let source = if c.remote { d.remote } else { d.local };
-        let nodes = c.nodes.map_or(String::new(), |n| d.nodes(n));
+        let nodes = card_nodes_summary(c, s.phase == Phase::Running)
+            .map_or(String::new(), |summary| format!("  ·  {summary}"));
         body = body.child(
             text(format!("{source}{nodes}  ·  {}", age(c.updated)))
                 .tabular_nums()

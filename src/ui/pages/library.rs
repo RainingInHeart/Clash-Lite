@@ -222,6 +222,42 @@ pub(in crate::ui) fn usage_line(u: &crate::subscriptions::Usage, now: u64) -> St
     }
     parts.join("  ·  ")
 }
+fn format_card_counts(
+    static_nodes: Option<usize>,
+    providers: usize,
+    live_nodes: Option<usize>,
+) -> Option<String> {
+    let f = &t().files;
+    if let Some(live) = live_nodes.filter(|&n| n > 0) {
+        return Some(if providers > 0 {
+            f.nodes_and_providers(live, providers)
+        } else {
+            f.nodes(live)
+        });
+    }
+    match (static_nodes, providers) {
+        (Some(n), p) if n > 0 && p > 0 => Some(f.nodes_and_providers(n, p)),
+        (None | Some(0), p) if p > 0 => Some(f.providers(p)),
+        (Some(n), _) => Some(f.nodes(n)),
+        (None, _) => None,
+    }
+}
+pub(in crate::ui) fn card_nodes_summary(
+    c: &crate::subscriptions::Card,
+    running: bool,
+) -> Option<String> {
+    let live_nodes = (c.active && running)
+        .then(session::groups)
+        .flatten()
+        .map(|snap| {
+            snap.nodes
+                .iter()
+                .filter(|(name, node)| regions::node_region(name, Some(&node.kind)).is_some())
+                .count()
+        })
+        .filter(|&n| n > 0);
+    format_card_counts(c.nodes, c.providers, live_nodes)
+}
 fn interval(s: &str) -> Result<Option<u32>, &'static str> {
     if s.trim().is_empty() {
         return Ok(None);
@@ -368,6 +404,7 @@ pub(in crate::ui) fn files(i: Inputs) -> impl IntoElement {
             .child(view().pt_2().child(backup(i, ready)));
     }
     let columns = i.profile_cols.get();
+    let running = s.phase == Phase::Running;
     let now = crate::subscriptions::now();
     let mut grid = view().gap_3();
     for chunk in s.library.cards.chunks(columns) {
@@ -469,10 +506,13 @@ pub(in crate::ui) fn files(i: Inputs) -> impl IntoElement {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    text(p.nodes.map_or_else(|| "YAML".into(), |n| f.nodes(n)))
-                                        .tabular_nums()
-                                        .text_size(px(TEXT_SMALL))
-                                        .text_color(rgb(muted())),
+                                    text(
+                                        card_nodes_summary(p, running)
+                                            .unwrap_or_else(|| "YAML".into()),
+                                    )
+                                    .tabular_nums()
+                                    .text_size(px(TEXT_SMALL))
+                                    .text_color(rgb(muted())),
                                 )
                                 .when_some(minutes, |v, m| {
                                     v.child(
@@ -784,4 +824,21 @@ fn interval_bounds() {
     assert_eq!(interval("60"), Ok(Some(60)));
     assert!(interval("0").is_err());
     assert!(interval("10081").is_err());
+}
+#[test]
+fn provider_only_and_hybrid_node_summaries_never_report_zero_nodes() {
+    let f = &t().files;
+    assert_eq!(format_card_counts(None, 0, None), None);
+    assert_eq!(format_card_counts(Some(12), 0, None), Some(f.nodes(12)));
+    assert_eq!(format_card_counts(Some(0), 3, None), Some(f.providers(3)));
+    assert_eq!(format_card_counts(None, 3, None), Some(f.providers(3)));
+    assert_eq!(
+        format_card_counts(Some(2), 3, None),
+        Some(f.nodes_and_providers(2, 3))
+    );
+    assert_eq!(
+        format_card_counts(Some(0), 3, Some(48)),
+        Some(f.nodes_and_providers(48, 3))
+    );
+    assert_eq!(format_card_counts(Some(2), 0, Some(48)), Some(f.nodes(48)));
 }

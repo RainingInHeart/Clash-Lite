@@ -260,8 +260,9 @@ pub fn read_profile(path: &Path, rules: bool) -> Reply {
     if buf.len() > 8388608 {
         return Err(crate::i18n::t().proxy.too_large.into());
     }
-    let value: Value =
+    let mut value: Value =
         serde_yaml::from_slice(&buf).map_err(|_| crate::i18n::t().proxy.parse_failed)?;
+    let _ = value.apply_merge();
     let mut data = Snapshot {
         rules: rules.then(|| crate::routing::imported(&value)),
         mode: value["mode"]
@@ -270,6 +271,35 @@ pub fn read_profile(path: &Path, rules: bool) -> Reply {
             .unwrap_or_default(),
         ..Default::default()
     };
+    let mut inline_providers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (prov_key, prov) in value["proxy-providers"].as_mapping().into_iter().flatten() {
+        let Some(prov_name) = prov_key.as_str() else {
+            continue;
+        };
+        if !prov["type"]
+            .as_str()
+            .is_some_and(|t| t.eq_ignore_ascii_case("inline"))
+        {
+            continue;
+        }
+        let mut names = Vec::new();
+        for p in prov["payload"].as_array().into_iter().flatten() {
+            let Some(name) = p["name"].as_str() else {
+                continue;
+            };
+            let kind = p["type"].as_str().unwrap_or("—").to_owned();
+            data.nodes.insert(
+                name.to_owned(),
+                Node {
+                    kind,
+                    udp: p["udp"].as_bool().unwrap_or_default(),
+                    delay: None,
+                },
+            );
+            names.push(name.to_owned());
+        }
+        inline_providers.insert(prov_name.to_owned(), names);
+    }
     for key in ["proxies", "proxy-groups"] {
         for p in value[key].as_array().into_iter().flatten() {
             let Some(name) = p["name"].as_str() else {
@@ -285,12 +315,22 @@ pub fn read_profile(path: &Path, rules: bool) -> Reply {
                 },
             );
             if key == "proxy-groups" {
+                let mut members = strings(&p["proxies"]);
+                for used in strings(&p["use"]) {
+                    if let Some(extra) = inline_providers.get(&used) {
+                        for item in extra {
+                            if !members.contains(item) {
+                                members.push(item.clone());
+                            }
+                        }
+                    }
+                }
                 data.groups.push(Group {
                     name: name.to_owned(),
                     kind,
                     now: String::new(),
                     fixed: false,
-                    members: strings(&p["proxies"]),
+                    members,
                 });
             }
         }
@@ -1221,5 +1261,35 @@ mod tests {
                 m.as_str()
             );
         }
+    }
+
+    #[test]
+    fn preview_expands_inline_proxy_providers_into_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gist.yaml");
+        std::fs::write(
+            &file,
+            "\
+proxies: []
+proxy-providers:
+  RemoteA:
+    type: http
+    url: https://example.com/a.yaml
+  InlineSelf:
+    type: inline
+    payload:
+      - {name: Self HK, type: vless, udp: true}
+proxy-groups:
+  - name: Select
+    type: select
+    use: [RemoteA, InlineSelf]
+",
+        )
+        .unwrap();
+        let snap = preview(&file).unwrap();
+        assert_eq!(snap.groups.len(), 1);
+        assert_eq!(snap.groups[0].members, vec!["Self HK"]);
+        assert_eq!(snap.nodes["Self HK"].kind, "vless");
+        assert!(snap.nodes["Self HK"].udp);
     }
 }

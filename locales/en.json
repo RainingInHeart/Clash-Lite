@@ -761,6 +761,8 @@
     "edit_file": "Edit file",
     "auto_every": "Updates every {n} min",
     "nodes": "Nodes: {n}",
+    "providers": "{n} providers",
+    "nodes_and_providers": "Nodes: {nodes} · {providers} providers",
     "manage_title": "Manage subscription",
     "show_link": "Show link",
     "hide_link": "Hide link",
@@ -869,7 +871,6 @@
     "not_imported": "Not imported yet",
     "remote": "Remote subscription",
     "local": "Local file",
-    "nodes": "  ·  Nodes: {n}",
     "manage_hint": "Go to Subscriptions to manage links and local files",
     "no_groups": "No proxy groups",
     "groups_idle": "Current nodes appear after starting",
@@ -932,7 +933,9 @@
     "global_mode_hint": "In Global mode all traffic uses the GLOBAL group; rule groups below are inactive.",
     "direct_mode_hint": "Direct mode is active; all connections bypass the proxy.",
     "switch_to_rule": "Switch to Rule mode",
-    "other_groups": "Rule-mode groups"
+    "other_groups": "Rule-mode groups",
+    "start_service": "Start proxy service",
+    "providers_idle": "Nodes load from proxy providers once the service starts"
   },
   "macos_tun": {
     "ipc": "Unable to establish a secure Concord session. Check the core version.",
