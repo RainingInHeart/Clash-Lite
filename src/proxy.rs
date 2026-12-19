@@ -260,9 +260,11 @@ pub fn read_profile(path: &Path, rules: bool) -> Reply {
     if buf.len() > 8388608 {
         return Err(crate::i18n::t().proxy.too_large.into());
     }
-    let mut value: Value =
+    let mut yaml: serde_yaml::Value =
         serde_yaml::from_slice(&buf).map_err(|_| crate::i18n::t().proxy.parse_failed)?;
-    let _ = value.apply_merge();
+    let _ = yaml.apply_merge();
+    let value: Value =
+        serde_yaml::from_value(yaml).map_err(|_| crate::i18n::t().proxy.parse_failed)?;
     let mut data = Snapshot {
         rules: rules.then(|| crate::routing::imported(&value)),
         mode: value["mode"]
@@ -272,10 +274,7 @@ pub fn read_profile(path: &Path, rules: bool) -> Reply {
         ..Default::default()
     };
     let mut inline_providers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (prov_key, prov) in value["proxy-providers"].as_mapping().into_iter().flatten() {
-        let Some(prov_name) = prov_key.as_str() else {
-            continue;
-        };
+    for (prov_name, prov) in value["proxy-providers"].as_object().into_iter().flatten() {
         if !prov["type"]
             .as_str()
             .is_some_and(|t| t.eq_ignore_ascii_case("inline"))
@@ -298,7 +297,7 @@ pub fn read_profile(path: &Path, rules: bool) -> Reply {
             );
             names.push(name.to_owned());
         }
-        inline_providers.insert(prov_name.to_owned(), names);
+        inline_providers.insert(prov_name.clone(), names);
     }
     for key in ["proxies", "proxy-groups"] {
         for p in value[key].as_array().into_iter().flatten() {
@@ -1270,10 +1269,12 @@ mod tests {
         std::fs::write(
             &file,
             "\
+p: &p
+  type: http
 proxies: []
 proxy-providers:
   RemoteA:
-    type: http
+    <<: *p
     url: https://example.com/a.yaml
   InlineSelf:
     type: inline
