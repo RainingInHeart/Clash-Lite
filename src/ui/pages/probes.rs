@@ -126,6 +126,7 @@ impl Checks {
         self.result.set(Default::default());
         self.busy.set([false; SITES.len()]);
         self.all.set(false);
+        self.diagnosis.set(None);
         self.generation
             .set(self.generation.get_untracked().wrapping_add(1));
     }
@@ -156,7 +157,7 @@ impl Checks {
             }
         });
     }
-    fn diagnose(self) {
+    pub(in crate::ui) fn diagnose(self) {
         if self.diagnosing.get_untracked() {
             return;
         }
@@ -251,6 +252,25 @@ fn site_tile_slot() -> View {
     view().flex_1().min_w(px(0.))
 }
 
+fn probe_badge(label: String, color: u32, with_dot: bool) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(PILL_RADIUS))
+        .bg(rgba((color << 8) | 28))
+        .when(with_dot, |v| v.child(status_dot(color, 7.)))
+        .child(
+            text(label)
+                .tabular_nums()
+                .text_size(px(TEXT_CAPTION))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(color)),
+        )
+}
+
 pub(in crate::ui) fn site_columns(width: usize) -> usize {
     // 8 probe targets divide evenly into 1, 2, or 4 columns; skipping 3 avoids
     // leaving an empty trailing slot on the last row, while staying clear of the
@@ -288,9 +308,8 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 .p_3()
                 .gap_2()
                 .rounded(px(SUBCARD_RADIUS))
+                .border_curve(BorderCurve::Continuous)
                 .bg(rgb(surface_alt()))
-                .border_1()
-                .border_color(rgb(edge()))
                 .child(
                     view()
                         .flex_row()
@@ -318,7 +337,7 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                             checks.run(index)
                         })),
                 )
-                .child(view().flex_row().child(status_badge(
+                .child(view().flex_row().child(probe_badge(
                     label,
                     color,
                     busy[index] || results[index].is_some(),
@@ -487,34 +506,6 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .text_size(px(TEXT_SMALL))
             .text_color(rgb(muted())),
     );
-    let local = card(
-        view()
-            .gap_3()
-            .child(section_header(
-                p.local_title,
-                Some(p.local_hint.into()),
-                None,
-            ))
-            .child(info_row(
-                p.yaml,
-                if s.yaml.is_empty() {
-                    p.unselected
-                } else {
-                    p.selected
-                },
-                true,
-            ))
-            .child(info_row(p.service_status, commands::phase_label(&s), true))
-            .child(info_row(
-                p.traffic,
-                if s.rate.is_some() {
-                    p.received
-                } else {
-                    p.waiting
-                },
-                true,
-            )),
-    );
     let shown = i.test_view.get();
     let tabs = view().flex_row().child(segmented_bar(
         [p.tab_sites, p.tab_speed, p.tab_diagnose, p.tab_traffic]
@@ -529,14 +520,8 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             })
             .collect(),
     ));
-    let split = columns >= 3;
     let body = match shown {
-        1 => view()
-            .gap_4()
-            .when(split, |v| v.flex_row().items_start())
-            .child(card(rows).when(split, |v| v.flex_1().min_w(px(0.))))
-            .child(local.when(split, |v| v.w(px(350.))))
-            .into_element(),
+        1 => card(rows).into_element(),
         2 => diagnosis(i).into_element(),
         3 => crate::ui::dashboard::history(&s).into_element(),
         _ => view()
@@ -609,6 +594,9 @@ fn http_latency() {
 fn diagnosis(i: Inputs) -> impl IntoElement {
     use crate::diagnose::Level;
     let c = i.checks;
+    if c.diagnosis.get_untracked().is_none() && !c.diagnosing.get_untracked() {
+        c.diagnose();
+    }
     let d = &t().diagnose;
     let busy = c.diagnosing.get();
     let result = c.diagnosis.get();
@@ -662,7 +650,12 @@ fn diagnosis(i: Inputs) -> impl IntoElement {
                     view()
                         .flex_1()
                         .child(text(check.name).font_weight(FontWeight::SEMIBOLD))
-                        .child(subtle(check.detail)),
+                        .child(
+                            text(check.detail)
+                                .tabular_nums()
+                                .text_color(rgb(muted()))
+                                .text_size(px(TEXT_SMALL)),
+                        ),
                 ),
         );
     }

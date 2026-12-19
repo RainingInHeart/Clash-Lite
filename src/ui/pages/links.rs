@@ -80,6 +80,7 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         let speed = |v: Option<u64>| v.map_or("—".into(), |n| format!("{}/s", bytes(n)));
         let value = |s: String, color: u32| {
             text(s)
+                .tabular_nums()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(color))
                 .into_element()
@@ -111,7 +112,13 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let table_ref = element_ref();
     let details = i.flow_detail.get().map(|flow| {
         let close = move || i.flow_detail.set(None);
-        popup(flow_detail(&flow, close), close)
+        modal_shell(
+            580.,
+            None,
+            true,
+            close,
+            flow_detail(i, page, running, &flow, close),
+        )
     });
     view()
         .flex_1()
@@ -197,9 +204,11 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             let table = view()
                 .flex_1()
                 .border_1()
-                .border_color(rgb(edge()))
+                .border_color(card_edge())
                 .rounded(px(CARD_RADIUS))
+                .border_curve(BorderCurve::Continuous)
                 .bg(rgb(surface()))
+                .shadow(card_shadow())
                 .overflow_hidden()
                 .child(head);
             let message = dynamic(move || {
@@ -233,18 +242,9 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                         let Some(flow) = data.with(|d| d.0.get(at.index()).cloned()) else {
                             return view();
                         };
-                        let detail = |content: View| {
-                            let flow = flow.clone();
-                            button()
-                                .flex_1()
-                                .cursor_pointer()
-                                .accessibility_label(t().links.open_detail)
-                                .on_press(move || i.flow_detail.set(Some(flow.clone())))
-                                .child(content)
-                        };
                         let proc = flow.process.clone();
                         let context = proc.clone();
-                        let open = move || {
+                        let open_route = move || {
                             if !context.is_empty() {
                                 i.edit_app(&context);
                                 navigate(page, Page::Rules);
@@ -255,37 +255,49 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                                 .number_of_lines(1)
                                 .text_size(px(TEXT_CAPTION))
                         };
-                        let number =
-                            |val: String| view().w(px(metric_width)).items_end().child(cell(&val));
+                        let number = |val: String| {
+                            view()
+                                .w(px(metric_width))
+                                .items_end()
+                                .child(cell(&val).tabular_nums())
+                        };
                         let speed =
                             |r: Option<u64>| r.map_or("—".into(), |v| format!("{}/s", bytes(v)));
-                        let on_click = open.clone();
-                        let mut row = view()
+                        let detail_flow = flow.clone();
+                        let mut cells = button()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .px_3()
-                            .h(px(if wide { 41. } else { 54. }))
-                            .hover(|v| v.bg(rgb(hover_fill())))
-                            .on_context_menu(move |_: &nsh_core::element::ContextMenuEvent| open())
+                            .cursor_pointer()
+                            .accessibility_label(t().links.open_detail)
+                            .on_press(move || i.flow_detail.set(Some(detail_flow.clone())))
                             .child(
-                                button()
+                                view()
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
                                     .w(px(process_width))
-                                    .on_press(on_click)
-                                    .when(!proc.is_empty(), |v| v.cursor_pointer())
                                     .child(icons::mark(i, &proc, &flow.path, "", 19.))
                                     .child(
                                         cell(if proc.is_empty() { "—" } else { &proc }).flex_1(),
                                     ),
                             )
-                            .child(detail(view().child(cell(&flow.host)).when(!wide, |v| {
-                                v.child(cell(&flow.network).text_color(rgb(muted())))
-                            })))
-                            .child(detail(
+                            .child(
                                 view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(cell(&flow.host))
+                                    .when(!wide, |v| {
+                                        v.child(cell(&flow.network).text_color(rgb(muted())))
+                                    }),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
                                     .child(cell(&flow.chain).text_color(rgb(
                                         if flow.chain == "DIRECT" {
                                             accent()
@@ -296,14 +308,14 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                                     .when(!wide, |v| {
                                         v.child(cell(&flow.rule).text_color(rgb(muted())))
                                     }),
-                            ));
+                            );
                         if wide {
-                            row = row
-                                .child(view().flex_1().child(cell(&flow.rule)))
+                            cells = cells
+                                .child(view().flex_1().min_w(px(0.)).child(cell(&flow.rule)))
                                 .child(number(bytes(flow.down)))
                                 .child(number(bytes(flow.up)));
                         }
-                        row = row
+                        cells = cells
                             .child(
                                 view()
                                     .child(
@@ -320,22 +332,33 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                                     .when(!wide, |v| v.child(number(bytes(flow.up)))),
                             );
                         let id = flow.id.clone();
-                        row = row.child(
-                            button()
-                                .cursor_pointer()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(CHIP_RADIUS))
-                                .hover(|v| v.bg(rgb(danger_soft())))
-                                .accessibility_label(t().links.close)
-                                .disabled(id.is_empty())
-                                .on_press(move || {
-                                    session::send(Message::CloseConnections(Some(id.clone())))
-                                })
-                                .child(symbol(WIN_CLOSE, 14., muted())),
-                        );
+                        let row = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .h(px(if wide { 41. } else { 54. }))
+                            .hover(|v| v.bg(rgb(hover_fill())))
+                            .on_context_menu(move |_: &nsh_core::element::ContextMenuEvent| {
+                                open_route()
+                            })
+                            .child(cells)
+                            .child(
+                                button()
+                                    .cursor_pointer()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(CHIP_RADIUS))
+                                    .hover(|v| v.bg(rgb(danger_soft())))
+                                    .accessibility_label(t().links.close)
+                                    .disabled(id.is_empty())
+                                    .on_press(move || {
+                                        session::send(Message::CloseConnections(Some(id.clone())))
+                                    })
+                                    .child(symbol(WIN_CLOSE, 14., muted())),
+                            );
                         view().child(divider()).child(row)
                     })
                 })
@@ -349,7 +372,13 @@ pub(in crate::ui) fn links(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         }))
 }
 /// Every field the core reports for one connection, as it was when opened.
-fn flow_detail<F: Fn() + 'static>(flow: &Flow, close: F) -> impl IntoElement + use<F> {
+fn flow_detail<F: Fn() + Copy + 'static>(
+    i: Inputs,
+    page: Signal<Page>,
+    running: bool,
+    flow: &Flow,
+    close: F,
+) -> impl IntoElement + use<F> {
     let l = &t().links;
     let or_dash = |s: &str| {
         if s.is_empty() {
@@ -364,7 +393,9 @@ fn flow_detail<F: Fn() + 'static>(flow: &Flow, close: F) -> impl IntoElement + u
         .collect::<Vec<_>>()
         .join(" · ");
     let id = flow.id.clone();
-    view()
+    let proc = flow.process.clone();
+    let can_route = !proc.is_empty();
+    let details = view()
         .gap_2()
         .child(title(l.detail_title))
         .child(info_row(l.process, or_dash(&flow.process), false))
@@ -377,13 +408,25 @@ fn flow_detail<F: Fn() + 'static>(flow: &Flow, close: F) -> impl IntoElement + u
         .child(info_row(l.rule, or_dash(&flow.rule), true))
         .child(info_row(l.download, bytes(flow.down), true))
         .child(info_row(l.upload, bytes(flow.up), true))
-        .child(info_row(l.started, or_dash(&flow.start), true))
+        .child(info_row(l.started, or_dash(&flow.start), true));
+    view()
+        .gap_3()
+        .child(scroll().child(details))
         .child(dialog_footer(vec![
-            danger_action(l.close, !id.is_empty(), move || {
+            action(l.route_process, can_route, move || {
+                if !proc.is_empty() {
+                    close();
+                    i.edit_app(&proc);
+                    navigate(page, Page::Rules);
+                }
+            })
+            .into_element(),
+            danger_action(l.close, running && !id.is_empty(), move || {
                 session::send(Message::CloseConnections(Some(id.clone())));
                 close();
             })
             .into_element(),
+            action(t().common.close, true, close).into_element(),
         ]))
 }
 /// A header cycles through descending, ascending and the core's own order.
