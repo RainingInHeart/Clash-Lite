@@ -542,61 +542,55 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
             b.child(
                 view()
                     .flex_1()
-                    .gap(px(3.))
+                    .min_w(px(0.))
+                    .gap(px(4.))
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                text(label)
-                                    .flex_1()
-                                    .number_of_lines(2)
-                                    .text_size(px(TEXT_CAPTION))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(color)),
-                            )
-                            .when(running, |v| {
-                                v.child(
-                                    text(mode_label)
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(CHIP_RADIUS - 1.))
-                                        .bg(rgba((color << 8) | 0x1c))
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(color)),
-                                )
-                            }),
+                        text(label)
+                            .number_of_lines(2)
+                            .text_size(px(TEXT_CAPTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(color)),
                     )
-                    .when_some(status.rate.filter(|_| running), |v, r| {
-                        let figure = |icon, down: bool| {
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(symbol(icon, 11., faint()))
-                                .child(
-                                    text(move || {
-                                        let _ = home_tick.get();
-                                        let rate = session::rate().unwrap_or(r);
-                                        dashboard::rate(if down { rate.down } else { rate.up })
-                                    })
-                                    .tabular_nums()
-                                    .number_of_lines(1)
-                                    .text_size(px(TEXT_CAPTION))
-                                    .text_color(rgb(muted())),
-                                )
-                        };
-                        v.child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_x(px(8.))
+                    .when(running, |v| {
+                        let mode_badge = text(mode_label)
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(CHIP_RADIUS - 1.))
+                            .bg(rgba((color << 8) | 0x1e))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(color));
+                        let mut meta = view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(6.))
+                            .gap_y(px(2.))
+                            .child(mode_badge);
+                        if let Some(r) = status.rate {
+                            let figure = |icon, down: bool| {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(symbol(icon, 11., faint()))
+                                    .child(
+                                        text(move || {
+                                            let _ = home_tick.get();
+                                            let rate = session::rate().unwrap_or(r);
+                                            dashboard::rate(if down { rate.down } else { rate.up })
+                                        })
+                                        .tabular_nums()
+                                        .number_of_lines(1)
+                                        .text_size(px(11.))
+                                        .text_color(rgb(muted())),
+                                    )
+                            };
+                            meta = meta
                                 .child(figure(ARROW_DOWN, true))
-                                .child(figure(ARROW_UP, false)),
-                        )
+                                .child(figure(ARROW_UP, false));
+                        }
+                        v.child(meta)
                     }),
             )
         })
@@ -727,7 +721,7 @@ fn page_body(page: Signal<Page>, inputs: Inputs) -> AnyElement {
         Page::Rules => rules(inputs, page).into_element(),
         Page::Logs => logs(inputs).into_element(),
         Page::Test => tests(inputs, page).into_element(),
-        Page::Settings => settings(inputs).into_element(),
+        Page::Settings => settings(inputs, page).into_element(),
     }
 }
 

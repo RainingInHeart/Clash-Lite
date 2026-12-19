@@ -1,6 +1,6 @@
 use super::*;
-pub(in crate::ui) fn settings(i: Inputs) -> impl IntoElement {
-    dynamic(move || settings_content(i))
+pub(in crate::ui) fn settings(i: Inputs, page: Signal<Page>) -> impl IntoElement {
+    dynamic(move || settings_content(i, page))
 }
 type Build = Box<dyn FnOnce() -> AnyElement>;
 struct Section {
@@ -12,7 +12,7 @@ struct Section {
 fn hint(text: &str) -> Option<String> {
     Some(text.to_owned())
 }
-fn settings_content(i: Inputs) -> impl IntoElement {
+fn settings_content(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let s = session::status();
     let query = i.settings_query.get().trim().to_lowercase();
     let show = |words: &[&str]| words.join(" ").to_lowercase().contains(&query);
@@ -69,7 +69,10 @@ fn settings_content(i: Inputs) -> impl IntoElement {
                 t().common.tun_mode,
                 st.system.keywords,
             ]),
-            build: state(network),
+            build: {
+                let s = s.clone();
+                Box::new(move || network(i, page, &s))
+            },
         },
         Section {
             label: st.security.title,
@@ -409,7 +412,7 @@ fn startup(i: Inputs, s: &crate::service::Status) -> AnyElement {
     ])
     .into_element()
 }
-fn network(i: Inputs, s: &crate::service::Status) -> AnyElement {
+fn network(i: Inputs, page: Signal<Page>, s: &crate::service::Status) -> AnyElement {
     let st = &t().settings;
     let sys_on = s.network.system();
     let tun_on = s.network.tun();
@@ -445,7 +448,10 @@ fn network(i: Inputs, s: &crate::service::Status) -> AnyElement {
                 if tun_on { mint() } else { muted() },
                 tun_on,
             ))
-        });
+        })
+        .child(compact(st.network.go_home, true, move || {
+            navigate(page, Page::Home)
+        }));
     let mut takeover = vec![
         setting_row(
             st.network.takeover,
@@ -516,7 +522,7 @@ fn network(i: Inputs, s: &crate::service::Status) -> AnyElement {
         });
     view()
         .pb_1()
-        .child(sub_group(st.network.takeover, takeover))
+        .child(rows_body(takeover))
         .child(divider())
         .child(sub_group(
             st.network.ports,

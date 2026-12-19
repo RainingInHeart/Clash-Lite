@@ -113,9 +113,6 @@ pub(super) fn rail_hover() -> u32 {
 pub(super) fn selected_fill() -> u32 {
     tone(0x21314f, 0xebf2ff)
 }
-pub(super) fn selected_edge() -> u32 {
-    tone(0x38548a, 0xbfd3fb)
-}
 pub(super) fn danger_fill() -> u32 {
     0xc73742
 }
