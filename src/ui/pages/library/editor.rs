@@ -187,9 +187,10 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
                     .test_id("document-text")
                     .flex_1()
                     .min_h(px(100.))
-                    .rounded(px(CONTROL_RADIUS))
+                    .rounded(px(SUBCARD_RADIUS))
+                    .border_curve(BorderCurve::Continuous)
                     .border_1()
-                    .border_color(rgb(edge()))
+                    .border_color(control_edge())
                     .overflow_hidden()
                     .bg(rgb(control()))
                     .child(
@@ -216,7 +217,10 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
             )
             .child(dynamic(move || {
                 let cursor = e.cursor.get();
-                subtle(e.body.with(|s| line_hint(s, cursor)))
+                text(e.body.with(|s| line_hint(s, cursor)))
+                    .tabular_nums()
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(rgb(muted()))
             }))
             .when(!e.notice.get().is_empty(), |v| {
                 v.child(warning(e.notice.get()))

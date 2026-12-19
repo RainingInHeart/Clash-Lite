@@ -149,21 +149,31 @@ fn progress(received: u64, speed: Option<u64>, package: &Package) -> impl IntoEl
     view()
         .gap_2()
         .child(
-            view().h(px(6.)).rounded(px(3.)).bg(rgb(edge())).child(
-                view()
-                    .w(relative(percent))
-                    .h(px(6.))
-                    .rounded(px(3.))
-                    .bg(rgb(accent())),
-            ),
+            view()
+                .h(px(6.))
+                .rounded(px(PILL_RADIUS))
+                .bg(inset_bg())
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w(relative(percent))
+                        .h(px(6.))
+                        .rounded(px(PILL_RADIUS))
+                        .bg(rgb(accent())),
+                ),
         )
-        .child(subtle(format!(
-            "{:.1}%   {} / {}    {}/s",
-            percent * 100.,
-            bytes(received),
-            bytes(package.size),
-            bytes(speed.unwrap_or_default())
-        )))
+        .child(
+            text(format!(
+                "{:.1}%   {} / {}    {}/s",
+                percent * 100.,
+                bytes(received),
+                bytes(package.size),
+                bytes(speed.unwrap_or_default())
+            ))
+            .tabular_nums()
+            .text_size(px(TEXT_SMALL))
+            .text_color(rgb(muted())),
+        )
 }
 /// The hint and button label for handing a downloaded package to the system installer.
 fn installer(pkg: &Package) -> Option<(&'static str, &'static str)> {
@@ -412,15 +422,17 @@ pub(in crate::ui) fn update_dialog() -> impl IntoElement {
             .flex_shrink(1.)
             .child(header)
             .when_some(notes, |v, notes| {
-                v.child(divider())
-                    .child(
-                        scroll()
-                            .test_id("update-details")
-                            .flex_shrink(1.)
-                            .scrollbar(true)
-                            .child(release_notes(notes)),
-                    )
-                    .child(divider())
+                v.child(
+                    scroll()
+                        .test_id("update-details")
+                        .flex_shrink(1.)
+                        .scrollbar(true)
+                        .rounded(px(SUBCARD_RADIUS))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(inset_bg())
+                        .px_3()
+                        .child(release_notes(notes)),
+                )
             })
             .when_some(status, |v, status| v.child(status))
             .child(dialog_footer(buttons)),
