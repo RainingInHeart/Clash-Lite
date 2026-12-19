@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const API: &str = "https://api.github.com/repos/ClashLite/Clash-Lite/releases/latest";
+const API: &str = "https://api.github.com/repos/RainingInHeart/Clash-Lite/releases/latest";
 const DISCARD: u8 = 1;
 const EXIT: u8 = 2;
 // Failures the transfer logic matches on are fixed codes; describe() words them.
@@ -25,10 +25,10 @@ const RANGE: &str = "range";
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 const CHECK_EVERY: Duration = Duration::from_secs(3 * 3600);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
-const BETA_API: &str = "https://api.github.com/repos/ClashLite/Clash-Lite/releases?per_page=8";
-const LATEST_PAGE: &str = "https://github.com/ClashLite/Clash-Lite/releases/latest";
-// Published with the website. GitHub stays the fallback whenever it is missing or has no match.
-const MANIFEST: &str = "https://clashlite.github.io/ClashLite-web/update.json";
+const BETA_API: &str = "https://api.github.com/repos/RainingInHeart/Clash-Lite/releases?per_page=8";
+const LATEST_PAGE: &str = "https://github.com/RainingInHeart/Clash-Lite/releases/latest";
+// Disabled for the custom fork so checks go directly to GitHub Releases.
+const MANIFEST: &str = "";
 const IO: &str = "io";
 const NETWORK: &str = "network";
 const BAD_FILE: &str = "bad-file";
@@ -92,6 +92,8 @@ pub struct Package {
     sha256: String,
     #[serde(default)]
     format: Format,
+    #[serde(default)]
+    asset: String,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +143,61 @@ struct Asset {
     digest: Option<String>,
 }
 
-fn filename(version: &str, installer: bool) -> Result<String> {
+fn encode_url_segment(value: &str) -> String {
+    value.replace('+', "%2B")
+}
+
+fn decode_url_segment(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn ui_revision(build: &semver::BuildMetadata) -> Option<u64> {
+    let raw = build.as_str();
+    let rest = raw
+        .strip_prefix("ui.")
+        .or_else(|| raw.split('.').skip_while(|s| *s != "ui").nth(1))?;
+    rest.split('.').next()?.parse().ok()
+}
+
+fn compare_build(a: &semver::BuildMetadata, b: &semver::BuildMetadata) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    match (a.is_empty(), b.is_empty()) {
+        (true, false) => return std::cmp::Ordering::Less,
+        (false, true) => return std::cmp::Ordering::Greater,
+        _ => {}
+    }
+    if let (Some(ra), Some(rb)) = (ui_revision(a), ui_revision(b))
+        && ra != rb
+    {
+        return ra.cmp(&rb);
+    }
+    for (ta, tb) in a.as_str().split('.').zip(b.as_str().split('.')) {
+        let ord = match (ta.parse::<u64>(), tb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            _ => ta.cmp(tb),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.as_str()
+        .split('.')
+        .count()
+        .cmp(&b.as_str().split('.').count())
+}
+
+/// Compares SemVer precedence first, then orders `+ui.<N>` build revisions numerically
+/// so `0.5.0+ui.2 > 0.5.0+ui.1 > 0.5.0` while any `0.5.1` bump supersedes `0.5.0+ui.*`.
+fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
+    a.cmp_precedence(b)
+        .then_with(|| compare_build(&a.build, &b.build))
+}
+
+fn filename_for(version: &str, installer: bool) -> Result<String> {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -171,6 +227,23 @@ fn filename(version: &str, installer: bool) -> Result<String> {
         "ClashLite-{version}-{}-{arch}.zip",
         std::env::consts::OS
     ))
+}
+
+/// GitHub Release asset filenames sanitize `+` to `.` server-side.
+fn filename(version: &str, installer: bool) -> Result<String> {
+    filename_for(&version.replace('+', "."), installer)
+}
+
+fn candidate_filenames(version: &str, installer: bool) -> Result<Vec<String>> {
+    let primary = filename(version, installer)?;
+    let mut out = vec![primary];
+    if version.contains('+') {
+        let raw = filename_for(version, installer)?;
+        if !out.contains(&raw) {
+            out.push(raw);
+        }
+    }
+    Ok(out)
 }
 
 // Older releases separated the bold heading from the description with spaces.
@@ -239,19 +312,25 @@ fn select(body: &[u8], current: &str) -> Result<State> {
     if release.draft || release.prerelease || !version.pre.is_empty() {
         return Ok(State::Empty);
     }
-    if !version.cmp_precedence(&parse(current)?).is_gt() {
+    if !compare_versions(&version, &parse(current)?).is_gt() {
         return Ok(State::Current);
     }
     package_from(release, version.to_string())
 }
 
 fn package_from(release: Release, version: String) -> Result<State> {
-    let native = filename(&version, true).ok();
-    let zip = filename(&version, false).ok();
-    let installer = native
-        .as_ref()
-        .is_some_and(|name| release.assets.iter().any(|a| &a.name == name));
-    let name = if installer { native } else { zip }.ok_or(t().updater.arch)?;
+    let native = candidate_filenames(&version, true).ok().and_then(|names| {
+        names
+            .into_iter()
+            .find(|n| release.assets.iter().any(|a| &a.name == n))
+    });
+    let zip = candidate_filenames(&version, false).ok().and_then(|names| {
+        names
+            .into_iter()
+            .find(|n| release.assets.iter().any(|a| &a.name == n))
+            .or_else(|| filename(&version, false).ok())
+    });
+    let name = native.or(zip).ok_or(t().updater.arch)?;
     let Some(asset) = release.assets.into_iter().find(|a| a.name == name) else {
         return Ok(State::Missing(version));
     };
@@ -275,6 +354,7 @@ fn package_from(release: Release, version: String) -> Result<State> {
         size: asset.size,
         sha256: sha256.to_ascii_lowercase(),
         format,
+        asset: asset.name,
     }))
 }
 
@@ -312,16 +392,22 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
             continue;
         }
         let normalized = version.to_string();
-        let url = |installer| {
-            filename(&normalized, installer).ok().map(|name| {
-                format!(
-                    "{}/releases/download/v{normalized}/{name}",
-                    repository.trim_end_matches('/')
-                )
-            })
+        let encoded_tag = encode_url_segment(&format!("v{normalized}"));
+        let matches_url = |installer| {
+            candidate_filenames(&normalized, installer)
+                .ok()
+                .is_some_and(|names| {
+                    names.into_iter().any(|name| {
+                        let encoded_name = encode_url_segment(&name);
+                        let base = repository.trim_end_matches('/');
+                        entry.url
+                            == format!("{base}/releases/download/{encoded_tag}/{encoded_name}")
+                            || entry.url == format!("{base}/releases/download/v{normalized}/{name}")
+                    })
+                })
         };
-        let native = url(true).is_some_and(|u| u == entry.url);
-        if !native && url(false).is_none_or(|u| u != entry.url) {
+        let native = matches_url(true);
+        if !native && !matches_url(false) {
             continue;
         }
         if entry.sha256.len() != 64
@@ -331,12 +417,13 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
             continue;
         }
         known = true;
-        if version <= current {
+        if compare_versions(&version, &current).is_le() {
             continue;
         }
-        let better = best
-            .as_ref()
-            .is_none_or(|(v, n, _)| version > *v || (version == *v && native && !n));
+        let better = best.as_ref().is_none_or(|(v, n, _)| {
+            let ord = compare_versions(&version, v);
+            ord.is_gt() || (ord.is_eq() && native && !n)
+        });
         if better {
             best = Some((version, native, entry));
         }
@@ -344,8 +431,8 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
     let Some((version, _, entry)) = best else {
         return known.then_some(State::Current);
     };
-    let name = entry.url.rsplit('/').next().unwrap_or_default();
-    let format = Format::of(name);
+    let name = decode_url_segment(entry.url.rsplit('/').next().unwrap_or_default());
+    let format = Format::of(&name);
     Some(State::Available(Package {
         tag: format!("v{version}"),
         version: version.to_string(),
@@ -354,6 +441,7 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
         size: entry.size,
         sha256: entry.sha256.to_ascii_lowercase(),
         format,
+        asset: name,
     }))
 }
 
@@ -362,6 +450,16 @@ fn list_candidate<'a>(
     current: &Version,
     beta: bool,
 ) -> Option<(&'a Release, Version)> {
+    let is_compatible = |r: &Release, v: &Version| {
+        !cfg!(target_os = "macos")
+            || [true, false].into_iter().any(|native| {
+                candidate_filenames(&v.to_string(), native).is_ok_and(|names| {
+                    names
+                        .iter()
+                        .any(|name| r.assets.iter().any(|a| &a.name == name))
+                })
+            })
+    };
     releases
         .iter()
         .filter_map(|r| {
@@ -377,19 +475,16 @@ fn list_candidate<'a>(
                 &r.tag_name
             };
             let v = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
-            if !v.cmp_precedence(current).is_gt() || (!beta && !v.pre.is_empty()) {
+            if !compare_versions(&v, current).is_gt() || (!beta && !v.pre.is_empty()) {
                 return None;
             }
             Some((r, v))
         })
-        .max_by_key(|(r, v)| {
+        .max_by(|(r1, v1), (r2, v2)| {
             // Desktop-only releases can precede an experimental Mac build in the same feed.
-            let compatible = !cfg!(target_os = "macos")
-                || [true, false].into_iter().any(|native| {
-                    filename(&v.to_string(), native)
-                        .is_ok_and(|name| r.assets.iter().any(|a| a.name == name))
-                });
-            (compatible, r.prerelease, v.clone())
+            (is_compatible(r1, v1), r1.prerelease)
+                .cmp(&(is_compatible(r2, v2), r2.prerelease))
+                .then_with(|| compare_versions(v1, v2))
         })
 }
 
@@ -661,8 +756,9 @@ impl Worker {
         tag: &str,
     ) -> Option<std::collections::BTreeMap<String, String>> {
         let url = format!(
-            "{}/releases/download/{tag}/SHA256SUMS.txt",
-            self.repository.trim_end_matches('/')
+            "{}/releases/download/{}/SHA256SUMS.txt",
+            self.repository.trim_end_matches('/'),
+            encode_url_segment(tag)
         );
         let tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
         if self.fetch(&url, tmp.path(), None, 0, false).ok()? != 200 {
@@ -746,7 +842,7 @@ impl Worker {
         let Some(tag) = page
             .split("/tag/")
             .nth(1)
-            .map(|s| s.trim_end_matches('/').to_owned())
+            .map(|s| decode_url_segment(s.trim_end_matches('/')))
         else {
             return Ok(None);
         };
@@ -754,17 +850,22 @@ impl Worker {
             return Ok(None);
         };
         let version = tag.trim_start_matches('v');
-        let name = filename(version, true)
+        let name = candidate_filenames(version, true)
             .ok()
-            .filter(|name| sums.contains_key(name))
-            .or_else(|| filename(version, false).ok())
-            .filter(|name| sums.contains_key(name));
+            .and_then(|names| names.into_iter().find(|n| sums.contains_key(n)))
+            .or_else(|| {
+                candidate_filenames(version, false)
+                    .ok()
+                    .and_then(|names| names.into_iter().find(|n| sums.contains_key(n)))
+            });
         let Some(name) = name else {
             return Ok(None);
         };
         let url = format!(
-            "{}/releases/download/{tag}/{name}",
-            self.repository.trim_end_matches('/')
+            "{}/releases/download/{}/{}",
+            self.repository.trim_end_matches('/'),
+            encode_url_segment(&tag),
+            encode_url_segment(&name)
         );
         let Ok(size) = self.content_length(&url) else {
             return Ok(None);
@@ -869,9 +970,9 @@ impl Worker {
     fn download(&self, dir: &Path, p: &Package) -> Result<State> {
         let url = format!(
             "{}/releases/download/{}/{}",
-            self.repository,
-            p.tag,
-            filename(&p.version, p.installer)?
+            self.repository.trim_end_matches('/'),
+            encode_url_segment(&p.tag),
+            encode_url_segment(&p.asset_name()?)
         );
         self.download_from(dir, p, &url)
     }
@@ -961,14 +1062,23 @@ impl Package {
     pub fn appimage(&self) -> bool {
         self.format == Format::AppImage
     }
+    fn asset_name(&self) -> Result<String> {
+        if self.asset.is_empty() {
+            filename(&self.version, self.installer)
+        } else {
+            Ok(self.asset.clone())
+        }
+    }
     fn partial(&self, dir: &Path) -> PathBuf {
         dir.join(format!(
             "v{}-{}-{}.part",
-            self.version, self.size, self.sha256
+            self.version.replace('+', "."),
+            self.size,
+            self.sha256
         ))
     }
     fn path(&self, dir: &Path) -> Result<PathBuf> {
-        Ok(dir.join(filename(&self.version, self.installer)?))
+        Ok(dir.join(self.asset_name()?.replace('+', ".")))
     }
 }
 

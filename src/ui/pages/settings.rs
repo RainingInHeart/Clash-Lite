@@ -896,8 +896,8 @@ fn section_icon(path: &str) -> impl IntoElement {
 }
 /// Wide enough for the longest page and language names in every locale.
 const SETTING_CHOICE_WIDTH: f32 = 168.;
-const SOURCE_URL: &str = "https://github.com/ClashLite/Clash-Lite";
-const RELEASES_URL: &str = "https://github.com/ClashLite/Clash-Lite/releases";
+const SOURCE_URL: &str = env!("CARGO_PKG_REPOSITORY");
+const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 const WEBSITE_URL: &str = "https://clashlite.github.io/ClashLite-web/";
 const COMMUNITY_URL: &str = "https://t.me/+aDylVteIMMJhZGU1";
 /// Bundled programs and assets whose licenses ask to be credited where users can see them.

@@ -41,7 +41,13 @@ TAG = VERSION.replace("+", "%2B")
 GEO_SOURCE = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/ad186cc553e5e0a9158cc2cb0174d50696516b9d"
 GEO = [tuple(line.split()) for line in (ROOT / "scripts/geodata.lock").read_text(encoding="utf-8").splitlines()]
 
+def asset_version(version):
+    """GitHub Release asset filenames sanitize '+' to '.' server-side."""
+    return version.replace("+", ".")
+
+
 APP_VERSION = re.search(r'^version = "([^"]+)"', (ROOT / "Cargo.toml").read_text(encoding="utf-8"), re.M)[1]
+ASSET_VERSION = asset_version(APP_VERSION)
 OS_NAME = "macos" if SYSTEM == "darwin" else SYSTEM
 ARCH_NAME = "x64" if ARCH == "amd64-v1" else ARCH
 
@@ -340,7 +346,7 @@ def package(output_dir=None, skip_build=False):
         subprocess.run(args, cwd=ROOT, env=build_env, check=True)
     if SYSTEM != "darwin":
         core = prepare(folder)
-    output = out_dir / f"ClashLite-{APP_VERSION}-{OS_NAME}-{ARCH_NAME}.zip"
+    output = out_dir / f"ClashLite-{asset_version(APP_VERSION)}-{OS_NAME}-{ARCH_NAME}.zip"
     if SYSTEM == "darwin":
         with tempfile.TemporaryDirectory() as tmp:
             app, core_signed_sha = mac_bundle(folder, core, tmp, core_signed_sha=core_signed_sha)

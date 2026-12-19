@@ -1,0 +1,492 @@
+name: Custom UI Sync & Windows Release
+
+on:
+  schedule:
+    - cron: '20 19 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force build and publish even when already synced with latest upstream tag'
+        required: false
+        default: false
+        type: boolean
+      ui_rev:
+        description: 'Explicit UI revision N for <upstream>+ui.N (leave empty for automatic)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: custom-sync-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync-and-release:
+    name: Sync upstream & release Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install Python packaging dependencies
+        shell: bash
+        run: python -m pip install Pillow
+
+      - name: Sync upstream tag & compute release plan
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+          UI_REV: ${{ inputs.ui_rev }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          force_build = os.environ.get("FORCE_BUILD", "").lower() == "true"
+          ui_rev_raw = os.environ.get("UI_REV", "").strip()
+          out_path = Path(os.environ["GITHUB_OUTPUT"])
+
+          def emit(key, val):
+              with out_path.open("a", encoding="utf-8") as f:
+                  f.write(f"{key}={val}\n")
+
+          def run(cmd, *, check=True):
+              return subprocess.run(cmd, text=True, capture_output=True, check=check)
+
+          def rewrite_cargo_version(ver):
+              cargo_toml = Path("Cargo.toml")
+              text = cargo_toml.read_text(encoding="utf-8")
+              text, n1 = re.subn(r'(?m)^version = "[^"]+"', f'version = "{ver}"', text, count=1)
+              text, n2 = re.subn(
+                  r'(?m)^repository = "[^"]+"',
+                  f'repository = "https://github.com/{repo}"',
+                  text,
+                  count=1,
+              )
+              if n1 != 1 or n2 != 1:
+                  raise RuntimeError("Failed to update version/repository in Cargo.toml")
+              cargo_toml.write_text(text, encoding="utf-8")
+
+              cargo_lock = Path("Cargo.lock")
+              lock_text = cargo_lock.read_text(encoding="utf-8")
+              lock_text, n3 = re.subn(
+                  r'(name = "clashlite"\r?\nversion = )"[^"]+"',
+                  rf'\1"{ver}"',
+                  lock_text,
+                  count=1,
+              )
+              if n3 != 1:
+                  raise RuntimeError("Failed to update clashlite version in Cargo.lock")
+              cargo_lock.write_text(lock_text, encoding="utf-8")
+
+          run(["git", "config", "user.name", "github-actions[bot]"])
+          run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+
+          remotes = run(["git", "remote"]).stdout.splitlines()
+          upstream_url = "https://github.com/ClashLite/Clash-Lite.git"
+          if "upstream" in remotes:
+              run(["git", "remote", "set-url", "upstream", upstream_url])
+          else:
+              run(["git", "remote", "add", "upstream", upstream_url])
+          run(["git", "fetch", "upstream", "--tags", "--force"])
+          run(["git", "fetch", "origin", "--tags", "--force"], check=False)
+
+          ls_tags = run(["git", "ls-remote", "--tags", "--refs", "upstream"]).stdout.splitlines()
+          stable_tags = []
+          for line in ls_tags:
+              parts = line.split()
+              if len(parts) != 2:
+                  continue
+              m = re.fullmatch(r"refs/tags/(v(\d+)\.(\d+)\.(\d+))", parts[1])
+              if m:
+                  stable_tags.append(((int(m.group(2)), int(m.group(3)), int(m.group(4))), m.group(1)))
+          if not stable_tags:
+              raise RuntimeError("No stable upstream vX.Y.Z tags found")
+          stable_tags.sort()
+          _, upstream_tag = stable_tags[-1]
+          upstream_ver = upstream_tag[1:]
+          emit("upstream_tag", upstream_tag)
+
+          is_ancestor = run(["git", "merge-base", "--is-ancestor", upstream_tag, "HEAD"], check=False).returncode == 0
+
+          rel_res = run(["gh", "api", f"repos/{repo}/releases?per_page=50"], check=False)
+          published_tags = set()
+          if rel_res.returncode == 0 and rel_res.stdout.strip():
+              for item in json.loads(rel_res.stdout):
+                  if not item.get("draft"):
+                      published_tags.add(item.get("tag_name", ""))
+
+          local_tags = set(run(["git", "tag", "-l"]).stdout.splitlines())
+          rev_pattern = re.compile(rf"^v{re.escape(upstream_ver)}\+ui\.(\d+)$")
+          existing_revs = [
+              int(m.group(1))
+              for t in (published_tags | local_tags)
+              if (m := rev_pattern.fullmatch(t))
+          ]
+          max_rev = max(existing_revs, default=0)
+
+          cargo_text = Path("Cargo.toml").read_text(encoding="utf-8")
+          current_ver = re.search(r'(?m)^version = "([^"]+)"', cargo_text).group(1)
+
+          merged_upstream = False
+          if not is_ancestor:
+              print(f"Merging newer upstream tag {upstream_tag} into HEAD...")
+              merge_proc = run(["git", "merge", "--no-commit", "--no-ff", upstream_tag], check=False)
+              unmerged = [
+                  p.strip()
+                  for p in run(["git", "diff", "--name-only", "--diff-filter=U"]).stdout.splitlines()
+                  if p.strip()
+              ]
+              non_manifest = [p for p in unmerged if p not in ("Cargo.toml", "Cargo.lock")]
+              if non_manifest or (merge_proc.returncode != 0 and not unmerged):
+                  detail = (
+                      f"Conflicts in: {', '.join(non_manifest)}"
+                      if non_manifest
+                      else (merge_proc.stderr.strip() or merge_proc.stdout.strip() or "git merge failed")
+                  )
+                  run(["git", "merge", "--abort"], check=False)
+                  print(f"::error::Upstream merge conflict with {upstream_tag}: {detail}")
+                  emit("fuse_tripped", "true")
+                  emit("fuse_detail", detail.replace("\n", " "))
+                  emit("should_release", "false")
+                  sys.exit(0)
+              if unmerged:
+                  run(["git", "checkout", "--theirs", "--", *unmerged])
+              merged_upstream = True
+
+          if ui_rev_raw:
+              if not ui_rev_raw.isdigit() or int(ui_rev_raw) < 1:
+                  raise ValueError(f"Invalid ui_rev input: {ui_rev_raw!r} (must be positive integer)")
+              target_ver = f"{upstream_ver}+ui.{int(ui_rev_raw)}"
+              should_release = True
+          elif merged_upstream:
+              target_ver = f"{upstream_ver}+ui.{max_rev + 1 if max_rev >= 1 else 1}"
+              should_release = True
+          else:
+              current_matches_base = current_ver.startswith(f"{upstream_ver}+ui.")
+              current_tag = f"v{current_ver}"
+              if current_matches_base and current_tag not in published_tags:
+                  target_ver = current_ver
+                  should_release = True
+              elif force_build:
+                  next_rev = max_rev + 1 if max_rev >= 1 else 1
+                  target_ver = f"{upstream_ver}+ui.{next_rev}"
+                  should_release = True
+              else:
+                  print(f"Already up to date with {upstream_tag} and {current_tag} is published. Skipping.")
+                  emit("fuse_tripped", "false")
+                  emit("should_release", "false")
+                  sys.exit(0)
+
+          rewrite_cargo_version(target_ver)
+          merge_head = Path(".git/MERGE_HEAD").exists()
+          dirty = run(["git", "status", "--porcelain", "--", "Cargo.toml", "Cargo.lock"]).stdout.strip()
+          if merge_head or dirty:
+              run(["git", "add", "Cargo.toml", "Cargo.lock"])
+              msg = (
+                  f"chore(sync): merge upstream {upstream_tag} as v{target_ver}"
+                  if merge_head
+                  else f"chore(release): bump custom UI version to v{target_ver}"
+              )
+              run(["git", "commit", "-m", msg])
+
+          tag = f"v{target_ver}"
+          asset_ver = target_ver.replace("+", ".")
+          print(f"Planned release: tag={tag} version={target_ver} asset_version={asset_ver}")
+          emit("fuse_tripped", "false")
+          emit("should_release", "true")
+          emit("tag", tag)
+          emit("version", target_ver)
+          emit("asset_version", asset_ver)
+          PY
+
+      - name: Ensure Rust toolchain is healthy
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          if ! rustc -vV >/dev/null 2>&1; then
+            channel="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+            rustup toolchain uninstall "$channel" || true
+            rm -rf "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/${channel}"*
+            rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+          fi
+
+      - name: Cache Rust dependencies
+        if: steps.sync.outputs.should_release == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: custom-ui-windows-x64
+
+      - name: Run packaging unit tests & static analysis
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: |
+          python -m unittest scripts/test_packaging.py
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build & verify portable Windows ZIP
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        env:
+          ASSET_VERSION: ${{ steps.sync.outputs.asset_version }}
+        run: |
+          python scripts/package.py
+          python scripts/package.py --verify "target/ClashLite-${ASSET_VERSION}-windows-x64.zip"
+
+      - name: Run Rust release test suite
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        run: cargo test --release --locked
+
+      - name: Ensure Inno Setup 6 & build Windows installer
+        if: steps.sync.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
+          python scripts/installer.py
+
+      - name: Verify artifacts, push sync commit/tag, & publish GitHub Release
+        if: steps.sync.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          TAG: ${{ steps.sync.outputs.tag }}
+          VERSION: ${{ steps.sync.outputs.version }}
+          ASSET_VERSION: ${{ steps.sync.outputs.asset_version }}
+          UPSTREAM_TAG: ${{ steps.sync.outputs.upstream_tag }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import time
+          from urllib.parse import quote
+
+          repo = os.environ["REPO"]
+          branch = os.environ["BRANCH"]
+          tag = os.environ["TAG"]
+          asset_ver = os.environ["ASSET_VERSION"]
+          upstream_tag = os.environ["UPSTREAM_TAG"]
+          encoded_tag = quote(tag, safe="")
+
+          setup_exe = Path(f"target/ClashLite-{asset_ver}-windows-x64-setup.exe")
+          portable_zip = Path(f"target/ClashLite-{asset_ver}-windows-x64.zip")
+          sums_file = Path("target/SHA256SUMS.txt")
+          notes_file = Path("target/release-notes.md")
+
+          def sha256_of(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 256), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          expected_hashes = {}
+          for artifact, magic in ((setup_exe, b"MZ"), (portable_zip, b"PK\x03\x04")):
+              if not artifact.is_file():
+                  raise FileNotFoundError(f"Missing built artifact: {artifact}")
+              if artifact.stat().st_size < 1024 * 1024:
+                  raise ValueError(f"Artifact unexpectedly small: {artifact}")
+              with artifact.open("rb") as f:
+                  if f.read(len(magic)) != magic:
+                      raise ValueError(f"Invalid header magic for {artifact}")
+              expected_hashes[artifact.name] = sha256_of(artifact)
+
+          sums_lines = [f"{digest}  {name}" for name, digest in expected_hashes.items()]
+          sums_file.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+
+          base_dl = f"https://github.com/{repo}/releases/download/{encoded_tag}"
+          notes = f"""## 下载 Clash Lite {tag}
+
+          | 平台 | 架构 | 安装包 |
+          | --- | --- | --- |
+          | Windows 10 / 11 | x64 | [安装程序 EXE]({base_dl}/{setup_exe.name}) · [便携版 ZIP]({base_dl}/{portable_zip.name}) |
+
+          ## 本版更新
+
+          - **界面与体验重构**：采用连续曲率圆角（Continuous Squircle）卡片、柔和微边框层次与等宽实时数字，优化首页双栏驾驶舱与快捷操作。
+          - **节点与订阅增强**：支持嵌套代理组实际出口与延迟解析、全局模式置顶提示、订阅弹窗管理与可视化流量进度条。
+          - **规则、连接与诊断**：修复规则页本地应用分页饥饿并支持输入域名直接添加分流；连接点击统一查看详情并提供进程分流快捷入口；日志支持按当前页签独立清空。
+          - **上游同步基线**：同步上游 Clash Lite `{upstream_tag}`（内置已校验的 Concord 内核与 GeoData 规则数据）。
+
+          ## 安装与升级
+
+          - **应用内更新**：已安装此定制版的客户端可在「设置 → 版本与更新」直接检查更新、校验 SHA-256 并一键下载安装向导升级。
+          - **覆盖安装**：运行 `{setup_exe.name}` 会自动升级程序文件并保留原有的订阅、分流配置与本地数据目录。
+
+          [SHA-256 校验文件]({base_dl}/SHA256SUMS.txt)
+          """
+          notes = "\n".join(line[10:] if line.startswith("          ") else line for line in notes.splitlines())
+          notes_file.write_text(notes.strip() + "\n", encoding="utf-8")
+
+          if branch:
+              subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], check=True)
+          subprocess.run(["git", "tag", "-f", tag, "HEAD"], check=True)
+          subprocess.run(["git", "push", "origin", f"refs/tags/{tag}", "--force"], check=True)
+
+          exists = subprocess.run(["gh", "release", "view", tag], capture_output=True).returncode == 0
+          assets = [str(setup_exe), str(portable_zip), str(sums_file)]
+          if exists:
+              subprocess.run(["gh", "release", "upload", tag, *assets, "--clobber"], check=True)
+              subprocess.run(
+                  [
+                      "gh",
+                      "release",
+                      "edit",
+                      tag,
+                      "--title",
+                      f"Clash Lite {tag}",
+                      "--notes-file",
+                      str(notes_file),
+                      "--draft=false",
+                      "--prerelease=false",
+                      "--latest",
+                  ],
+                  check=True,
+              )
+          else:
+              subprocess.run(
+                  [
+                      "gh",
+                      "release",
+                      "create",
+                      tag,
+                      *assets,
+                      "--title",
+                      f"Clash Lite {tag}",
+                      "--notes-file",
+                      str(notes_file),
+                      "--latest",
+                  ],
+                  check=True,
+              )
+
+          release_json = None
+          for attempt in range(10):
+              api_out = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/releases/tags/{encoded_tag}"],
+                  check=True,
+                  text=True,
+                  capture_output=True,
+              ).stdout
+              release_json = json.loads(api_out)
+              by_name = {a["name"]: a for a in release_json.get("assets", [])}
+              if all(
+                  name in by_name and (by_name[name].get("digest") or "").startswith("sha256:")
+                  for name in expected_hashes
+              ):
+                  break
+              time.sleep(3)
+
+          if release_json.get("draft") or release_json.get("prerelease"):
+              raise RuntimeError("Release must be published as non-draft and non-prerelease")
+          by_name = {a["name"]: a for a in release_json.get("assets", [])}
+          for name, expected_sha in expected_hashes.items():
+              if name not in by_name:
+                  raise RuntimeError(f"Uploaded asset missing from GitHub Release: {name}")
+              actual_digest = by_name[name].get("digest")
+              if actual_digest != f"sha256:{expected_sha}":
+                  raise RuntimeError(
+                      f"GitHub Release digest mismatch for {name}: {actual_digest!r} != 'sha256:{expected_sha}'"
+                  )
+
+          summary = [
+              f"### Published Release `{tag}`",
+              "",
+              "| Asset | Size | SHA-256 (`digest`) |",
+              "| --- | ---: | --- |",
+          ]
+          for name, expected_sha in expected_hashes.items():
+              mib = by_name[name]["size"] / (1024 * 1024)
+              summary.append(f"| `{name}` | {mib:.2f} MiB | `sha256:{expected_sha}` |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(summary) + "\n")
+          print(f"Successfully verified GitHub Release {tag} with sha256 digests.")
+          PY
+
+      - name: Fuse alert — open or update GitHub Issue on sync/build failure
+        if: failure() || steps.sync.outputs.fuse_tripped == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPSTREAM_TAG: ${{ steps.sync.outputs.upstream_tag }}
+          FUSE_TRIPPED: ${{ steps.sync.outputs.fuse_tripped }}
+          FUSE_DETAIL: ${{ steps.sync.outputs.fuse_detail }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          run_url = os.environ["RUN_URL"]
+          upstream_tag = os.environ.get("UPSTREAM_TAG") or "unknown"
+          fuse_tripped = os.environ.get("FUSE_TRIPPED") == "true"
+          fuse_detail = os.environ.get("FUSE_DETAIL") or "Build, test, or release verification step failed."
+
+          title = f"[Auto-Sync Fuse] Upstream sync/build failed for {upstream_tag}"
+          body = (
+              f"Automated sync/release fuse tripped while processing upstream `{upstream_tag}`.\n\n"
+              f"- **Reason**: {fuse_detail}\n"
+              f"- **Workflow Run**: {run_url}\n\n"
+              f"No broken binary or release was published. Resolve the conflict or test failure on the default branch and re-run `Custom UI Sync & Windows Release`."
+          )
+
+          issues_proc = subprocess.run(
+              ["gh", "api", f"repos/{repo}/issues?state=open&per_page=30"],
+              text=True,
+              capture_output=True,
+              check=False,
+          )
+          existing_num = None
+          if issues_proc.returncode == 0 and issues_proc.stdout.strip():
+              for item in json.loads(issues_proc.stdout):
+                  if "pull_request" not in item and item.get("title", "").startswith("[Auto-Sync Fuse]"):
+                      existing_num = item["number"]
+                      break
+
+          if existing_num is not None:
+              subprocess.run(
+                  ["gh", "issue", "comment", str(existing_num), "--repo", repo, "--body", body],
+                  check=False,
+              )
+          else:
+              subprocess.run(
+                  ["gh", "issue", "create", "--repo", repo, "--title", title, "--body", body],
+                  check=False,
+              )
+
+          if fuse_tripped:
+              sys.exit(1)
+          PY

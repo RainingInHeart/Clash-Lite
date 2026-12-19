@@ -19,6 +19,39 @@ import package
 import release_matrix
 import verify_release
 
+try:
+    import PIL  # noqa: F401
+
+    HAS_PILLOW = True
+except ImportError:
+    HAS_PILLOW = False
+
+
+def _can_symlink():
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "target"
+        link = Path(tmp) / "link"
+        target.write_bytes(b"x")
+        try:
+            link.symlink_to(target)
+            return True
+        except OSError:
+            return False
+
+
+CAN_SYMLINK = _can_symlink()
+
+
+def _symlink_compat():
+    if CAN_SYMLINK:
+        return mock.MagicMock(wraps=None)
+    return mock.patch.object(
+        Path,
+        "symlink_to",
+        autospec=True,
+        side_effect=lambda self, target, *a, **kw: self.write_text(str(target), encoding="utf-8"),
+    )
+
 
 def make_synthetic_linux_zip(dest, *, executable=True, tamper_core=False):
     core_bytes = b"\x7fELFfake-concord-tampered" if tamper_core else b"\x7fELFfake-concord"
@@ -216,6 +249,7 @@ class PackageVerificationTests(unittest.TestCase):
                 return mock.Mock(returncode=0)
 
             with (
+                _symlink_compat() if not CAN_SYMLINK else tempfile.TemporaryDirectory(),
                 mock.patch.object(package, "BINARY_SHA", upstream_sha),
                 mock.patch.object(package, "build_mac_icns"),
                 mock.patch.object(package.subprocess, "run", side_effect=fake_run),
@@ -252,6 +286,7 @@ class PackageVerificationTests(unittest.TestCase):
                 return mock.Mock(returncode=0)
 
             with (
+                _symlink_compat() if not CAN_SYMLINK else tempfile.TemporaryDirectory(),
                 mock.patch.object(package, "BINARY_SHA", upstream_sha),
                 mock.patch.object(package, "build_mac_icns"),
                 mock.patch.object(package.subprocess, "run", side_effect=fake_run),
@@ -381,7 +416,8 @@ class InstallerBuilderTests(unittest.TestCase):
             self.assertTrue((root / "opt/clashlite/clashlite").is_file())
             self.assertTrue((root / "opt/clashlite/concord").is_file())
             self.assertTrue((root / "usr/bin/clashlite").is_file())
-            for sz in (16, 32, 48, 128, 256, 512):
+            expected_sizes = (16, 32, 48, 128, 256, 512) if HAS_PILLOW else (512,)
+            for sz in expected_sizes:
                 self.assertTrue(
                     (root / f"usr/share/icons/hicolor/{sz}x{sz}/apps/clashlite.png").is_file()
                 )
@@ -411,12 +447,15 @@ class InstallerBuilderTests(unittest.TestCase):
     def test_pre_release_versions_fit_each_package_format(self):
         for version, package_version, file_version in [
             ("0.4.2", "0.4.2", "0.4.2.0"),
+            ("0.5.0+ui.1", "0.5.0+ui.1", "0.5.0.0"),
             ("0.5.0-alpha.1", "0.5.0~alpha.1", "0.5.0.0"),
             ("0.5.0-beta.2+build.7", "0.5.0~beta.2+build.7", "0.5.0.0"),
         ]:
             with self.subTest(version):
                 self.assertEqual(installer.package_version(version), package_version)
                 self.assertEqual(installer.file_version(version), file_version)
+        self.assertEqual(package.asset_version("0.5.0+ui.1"), "0.5.0.ui.1")
+        self.assertEqual(package.asset_version("0.5.0"), "0.5.0")
         control = installer.render_deb_control("0.5.0-alpha.1", "amd64", 1)
         self.assertIn("Version: 0.5.0~alpha.1\n", control)
         spec = installer.render_rpm_spec("0.5.0-alpha.1", "x86_64", Path("."))
@@ -475,10 +514,14 @@ class InstallerBuilderTests(unittest.TestCase):
             (stage / "LICENSE").write_text("license", encoding="utf-8")
             (stage / "NOTICE").write_text("notice", encoding="utf-8")
 
-            dmg_root = installer.stage_macos_dmg_root(stage, tmp_path / "dmg")
+            with _symlink_compat() if not CAN_SYMLINK else tempfile.TemporaryDirectory():
+                dmg_root = installer.stage_macos_dmg_root(stage, tmp_path / "dmg")
             entries = sorted(p.name for p in dmg_root.iterdir())
             self.assertEqual(entries, [".background", "Applications", "Clash Lite.app"])
-            self.assertTrue((dmg_root / "Applications").is_symlink())
+            if CAN_SYMLINK:
+                self.assertTrue((dmg_root / "Applications").is_symlink())
+            else:
+                self.assertTrue((dmg_root / "Applications").exists())
             bg_files = list((dmg_root / ".background").iterdir())
             self.assertEqual(len(bg_files), 1)
             self.assertTrue(bg_files[0].name in ("background.tiff", "background.png"))
@@ -515,6 +558,7 @@ class InstallerBuilderTests(unittest.TestCase):
         self.assertIn("App Paths\\clashlite.exe", iss)
         self.assertIn("创建桌面快捷方式", iss)
         self.assertIn("VersionInfoVersion={#FileVersion}", iss)
+        self.assertIn("https://github.com/RainingInHeart/Clash-Lite/releases", iss)
 
 
 class ReleaseMatrixTests(unittest.TestCase):
@@ -543,8 +587,9 @@ class ReleaseMatrixTests(unittest.TestCase):
 
 class ReleaseVerificationTests(unittest.TestCase):
     def _populate_release_dir(self, directory, version):
+        safe = version.replace("+", ".")
         for suffix in verify_release.EXPECTED_SUFFIXES:
-            path = directory / f"ClashLite-{version}-{suffix}"
+            path = directory / f"ClashLite-{safe}-{suffix}"
             if suffix.endswith(".zip"):
                 with zipfile.ZipFile(path, "w") as z:
                     z.writestr("dummy.txt", b"hello" * 64)
@@ -596,12 +641,37 @@ class ReleaseVerificationTests(unittest.TestCase):
 
     def test_verify_release_rejects_bad_magic(self):
         version = verify_release.cargo_version()
+        safe = version.replace("+", ".")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             self._populate_release_dir(tmp_path, version)
-            (tmp_path / f"ClashLite-{version}-linux-x64.rpm").write_bytes(b"NOTRPM" * 64)
+            (tmp_path / f"ClashLite-{safe}-linux-x64.rpm").write_bytes(b"NOTRPM" * 64)
             with self.assertRaisesRegex(ValueError, "Invalid file header"):
                 verify_release.verify_release(tmp_path, f"v{version}", min_size=64)
+
+    def test_verify_release_supports_ui_build_metadata(self):
+        version = "0.5.0+ui.2"
+        tag = f"v{version}"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "repo"
+            root.mkdir()
+            (root / "Cargo.toml").write_text(f'version = "{version}"\n', encoding="utf-8")
+            artifacts = tmp_path / "artifacts"
+            artifacts.mkdir()
+            self._populate_release_dir(artifacts, version)
+            sums = artifacts / "SHA256SUMS.txt"
+            files = verify_release.verify_release(
+                artifacts,
+                tag,
+                root=root,
+                check_version=True,
+                check_release_notes=False,
+                write_sums=sums,
+                min_size=64,
+            )
+            self.assertEqual(len(files), len(verify_release.EXPECTED_SUFFIXES))
+            self.assertIn("ClashLite-0.5.0.ui.2-windows-x64-setup.exe", sums.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -14,9 +14,9 @@ import time
 import zipfile
 import zlib
 
-from package import APP_VERSION, ARCH_NAME, GEO, OS_NAME, ROOT, SYSTEM, TARGET
+from package import APP_VERSION, ARCH_NAME, GEO, OS_NAME, ROOT, SYSTEM, TARGET, asset_version
 
-REPO_URL = "https://github.com/ClashLite/Clash-Lite"
+REPO_URL = "https://github.com/RainingInHeart/Clash-Lite"
 
 PLATFORM_FORMATS = {
     "windows": ("exe",),
@@ -886,7 +886,7 @@ if __name__ == "__main__":
         help="Comma-separated formats to build, or 'all' (windows: exe; macos: dmg; linux: deb,rpm,AppImage,tar.gz).",
     )
     args = parser.parse_args()
-    default_stem = f"ClashLite-{APP_VERSION}-{OS_NAME}-{ARCH_NAME}"
+    default_stem = f"ClashLite-{asset_version(APP_VERSION)}-{OS_NAME}-{ARCH_NAME}"
     archive_path = args.archive or (TARGET / f"{default_stem}.zip")
     output_dir = args.output_dir or TARGET
     build_installers(archive_path, output_dir, formats=args.formats)

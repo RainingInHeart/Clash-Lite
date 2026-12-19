@@ -144,10 +144,32 @@ fn main() {
     println!("cargo:rustc-env=CONCORD_VERSION={version}");
     println!("cargo:rustc-env=CONCORD_SHA256={sha}");
     #[cfg(windows)]
-    println!("cargo:rerun-if-changed=icons/icon.ico");
-    #[cfg(windows)]
-    winresource::WindowsResource::new()
-        .set_icon("icons/icon.ico")
-        .compile()
-        .unwrap();
+    {
+        println!("cargo:rerun-if-changed=icons/icon.ico");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("icons/icon.ico");
+        let part = |key| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let ui_rev = std::env::var("CARGO_PKG_VERSION")
+            .ok()
+            .and_then(|v| {
+                v.split_once('+')
+                    .and_then(|(_, meta)| meta.strip_prefix("ui."))
+                    .and_then(|n| n.split('.').next())
+                    .and_then(|n| n.parse::<u16>().ok())
+            })
+            .map(u64::from)
+            .unwrap_or(0);
+        let packed = (part("CARGO_PKG_VERSION_MAJOR") << 48)
+            | (part("CARGO_PKG_VERSION_MINOR") << 32)
+            | (part("CARGO_PKG_VERSION_PATCH") << 16)
+            | ui_rev;
+        res.set_version_info(winresource::VersionInfo::FILEVERSION, packed);
+        res.set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed);
+        res.compile().unwrap();
+    }
 }

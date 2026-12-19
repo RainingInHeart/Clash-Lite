@@ -117,10 +117,10 @@ pub(super) fn update_controls() -> impl IntoElement {
             .flex_row()
             .gap_2()
             .child(action(u.releases, true, || {
-                crate::commands::open_url("https://github.com/ClashLite/Clash-Lite/releases");
+                crate::commands::open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"));
             }))
             .child(action(u.repository, true, || {
-                crate::commands::open_url("https://github.com/ClashLite/ClashLite-web");
+                crate::commands::open_url(env!("CARGO_PKG_REPOSITORY"));
             })),
     )
 }

@@ -40,7 +40,8 @@ def sha256_file(path):
 
 
 def expected_filenames(version):
-    return [f"ClashLite-{version}-{suffix}" for suffix in EXPECTED_SUFFIXES]
+    safe = version.replace("+", ".")
+    return [f"ClashLite-{safe}-{suffix}" for suffix in EXPECTED_SUFFIXES]
 
 
 def verify_artifact_file(path, *, min_size=1024 * 1024):
