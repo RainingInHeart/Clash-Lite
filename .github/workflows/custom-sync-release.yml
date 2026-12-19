@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 90
     env:
       GH_REPO: ${{ github.repository }}
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: 'utf-8'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -74,7 +76,14 @@ jobs:
                   f.write(f"{key}={val}\n")
 
           def run(cmd, *, check=True):
-              return subprocess.run(cmd, text=True, capture_output=True, check=check)
+              return subprocess.run(
+                  cmd,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  capture_output=True,
+                  check=check,
+              )
 
           def rewrite_cargo_version(ver):
               cargo_toml = Path("Cargo.toml")
@@ -412,6 +421,8 @@ jobs:
                   ["gh", "api", f"repos/{repo}/releases/tags/{encoded_tag}"],
                   check=True,
                   text=True,
+                  encoding="utf-8",
+                  errors="replace",
                   capture_output=True,
               ).stdout
               release_json = json.loads(api_out)
@@ -483,6 +494,8 @@ jobs:
           issues_proc = subprocess.run(
               ["gh", "api", f"repos/{repo}/issues?state=open&per_page=30"],
               text=True,
+              encoding="utf-8",
+              errors="replace",
               capture_output=True,
               check=False,
           )
