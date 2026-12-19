@@ -29,6 +29,8 @@ jobs:
     name: Sync upstream & release Windows x64
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -237,6 +239,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: custom-ui-windows-x64
+          cache-on-failure: true
 
       - name: Run packaging unit tests & static analysis
         if: steps.sync.outputs.should_release == 'true'
@@ -274,6 +277,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           REPO: ${{ github.repository }}
           BRANCH: ${{ github.ref_name }}
           TAG: ${{ steps.sync.outputs.tag }}
@@ -352,16 +356,27 @@ jobs:
           subprocess.run(["git", "tag", "-f", tag, "HEAD"], check=True)
           subprocess.run(["git", "push", "origin", f"refs/tags/{tag}", "--force"], check=True)
 
-          exists = subprocess.run(["gh", "release", "view", tag], capture_output=True).returncode == 0
+          exists = (
+              subprocess.run(
+                  ["gh", "release", "view", tag, "--repo", repo],
+                  capture_output=True,
+              ).returncode
+              == 0
+          )
           assets = [str(setup_exe), str(portable_zip), str(sums_file)]
           if exists:
-              subprocess.run(["gh", "release", "upload", tag, *assets, "--clobber"], check=True)
+              subprocess.run(
+                  ["gh", "release", "upload", tag, *assets, "--clobber", "--repo", repo],
+                  check=True,
+              )
               subprocess.run(
                   [
                       "gh",
                       "release",
                       "edit",
                       tag,
+                      "--repo",
+                      repo,
                       "--title",
                       f"Clash Lite {tag}",
                       "--notes-file",
@@ -380,6 +395,8 @@ jobs:
                       "create",
                       tag,
                       *assets,
+                      "--repo",
+                      repo,
                       "--title",
                       f"Clash Lite {tag}",
                       "--notes-file",
