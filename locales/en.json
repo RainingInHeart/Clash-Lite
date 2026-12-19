@@ -22,6 +22,8 @@
     "core_logs": "Core logs",
     "search": "Search logs",
     "clear": "Clear",
+    "clear_core": "Clear core logs",
+    "clear_events": "Clear app events",
     "record_level": "Log level",
     "not_running": "Logging starts once the service is running. Up to 1000 entries are kept.",
     "off": "Core logging is off.",
@@ -407,7 +409,12 @@
       "mac_tun": "TUN is on and controls routing and DNS. It will be restored at the next launch.",
       "experimental": "System proxy (experimental): writes the GNOME proxy settings, which only reach apps that read them (such as Firefox and GTK apps), and restores them on quit. Terminal programs can use the local mixed port directly, or turn on TUN. Turning on TUN for the first time needs system authorization."
     },
-    "waiting_auth": "Waiting for authorization"
+    "waiting_auth": "Waiting for authorization",
+    "running_local_only": "Local port only",
+    "copy_endpoint": "Copy proxy address",
+    "endpoint_copied": "Copied local proxy address",
+    "diagnose_now": "Diagnose",
+    "view_logs": "View logs"
   },
   "system_proxy": {
     "current": "Current system proxy {list}",
@@ -448,7 +455,7 @@
     "system_needs_profile": "System proxy (import a subscription first)",
     "system_takeover": "System proxy takeover",
     "tun_needs_profile": "TUN mode (import a subscription first)",
-    "lite": "Lite mode",
+    "lite": "Hide window",
     "open_folder": "Open folder",
     "data_folder": "Data folder",
     "profiles_folder": "Subscriptions folder",
@@ -477,6 +484,7 @@
       "fail_closed_hint": "Keeps the system proxy when the service fails. Only affects apps that follow this setting. Quitting still restores it.",
       "secure_dns": "Encrypted DNS",
       "secure_dns_hint": "Uses Cloudflare DoH / DoT and keeps the subscription's domain policies. Changing it restarts the service.",
+      "secure_dns_overridden": "Custom DNS is active and currently overrides Encrypted DNS.",
       "startup_proxy": "Restore system proxy at startup",
       "startup_proxy_hint": "Turning the system proxy on or off from Home or the tray updates this setting to match.",
       "auto_restart": "Restart the core after a crash",
@@ -495,6 +503,8 @@
       "fallback": "Use the next port if busy",
       "allow_lan": "Allow LAN connections",
       "takeover": "Takeover",
+      "takeover_on_home": "Live System Proxy and TUN switches are on Home for quick access.",
+      "go_home": "Switch on Home",
       "ports": "Ports & connections",
       "proxy_windows": "Changes the Windows proxy settings. Browsers and most apps follow them.",
       "proxy_mac": "Changes the proxy settings of the active network service. Asks for permission the first time.",
@@ -544,7 +554,8 @@
       "keywords": "kill switch protection encrypted doh dot keyring keychain subscription link"
     },
     "folders": {
-      "title": "Data & storage"
+      "title": "Data & storage",
+      "backup_hint": "Export or restore a backup of settings, routing rules and subscriptions."
     },
     "dns": {
       "custom": "Custom DNS",
@@ -565,7 +576,7 @@
       "title": "Advanced",
       "keywords": "log level probe url timeout reset default uwp loopback",
       "core_log_hint": "How much detail the core writes to its log. View it on the Logs page.",
-      "probe_hint": "The URL and timeout for latency tests on the Proxies page.",
+      "probe_hint": "The URL and timeout for latency tests on the Server Nodes page.",
       "reset": "Reset settings",
       "reset_hint": "Puts the options on this page, including custom DNS, back to their defaults. Subscriptions, rules, traffic history and launch at login stay as they are.",
       "reset_action": "Reset",
@@ -666,7 +677,8 @@
     "ip": "Destination IP",
     "source": "Source",
     "inbound": "Inbound",
-    "started": "Started"
+    "started": "Started",
+    "route_process": "Set route for process"
   },
   "rules": {
     "running": "Running",
@@ -691,8 +703,13 @@
     "hint_running": "App rules take priority over website and subscription rules. Changes restart the service automatically, which may briefly interrupt connections.",
     "hint_idle": "App rules take priority over website and subscription rules. Changes take effect at the next start.",
     "from_profile": "From subscription",
-    "unset": "Not set",
+    "unset": "Local apps",
     "custom": "Custom",
+    "filter_custom": "Configured",
+    "filter_apps": "Local apps",
+    "filter_profile": "Profile rules",
+    "route_domain_hint": "Assign an outbound route for this website domain",
+    "route_site_cta": "Route website",
     "title": "App and website routing",
     "add": "Add route",
     "summary": "{name}  ·  Custom {custom} / Subscription {rules}",
@@ -744,6 +761,10 @@
     "edit_file": "Edit file",
     "auto_every": "Updates every {n} min",
     "nodes": "Nodes: {n}",
+    "manage_title": "Manage subscription",
+    "show_link": "Show link",
+    "hide_link": "Hide link",
+    "quota_title": "Quota",
     "backup": {
       "title": "Backup and restore",
       "hint": "Backups include settings, DNS, routing and each subscription's configuration. Node passwords in configurations are included, so keep backups safe. Link protection keys are not exported. Restoring adds to existing subscriptions, checks each one, and never overwrites existing content.",
@@ -865,7 +886,11 @@
     "live_down": "Live download",
     "live_up": "Live upload",
     "ago": "{n}s ago",
-    "now": "Now"
+    "now": "Now",
+    "history_entry": "30-day stats",
+    "custom_dns_active": "Custom DNS",
+    "switch_profile": "Switch subscription",
+    "test_exit": "Test"
   },
   "groups": {
     "search": "Search proxy groups or nodes",
@@ -896,7 +921,18 @@
     "rule_count": "Rules: {n}",
     "not_downloaded": "Not downloaded yet",
     "updated": "Updated {time}",
-    "stale": "{error} Showing the last successful snapshot. Node delays may be out of date. Click Refresh to retry."
+    "stale": "{error} Showing the last successful snapshot. Node delays may be out of date. Click Refresh to retry.",
+    "kind_select": "Manual",
+    "kind_urltest": "Auto (URLTest)",
+    "kind_fallback": "Fallback",
+    "kind_loadbalance": "Load balance",
+    "kind_relay": "Relay",
+    "expand_all": "Expand all",
+    "collapse_all": "Collapse all",
+    "global_mode_hint": "In Global mode all traffic uses the GLOBAL group; rule groups below are inactive.",
+    "direct_mode_hint": "Direct mode is active; all connections bypass the proxy.",
+    "switch_to_rule": "Switch to Rule mode",
+    "other_groups": "Rule-mode groups"
   },
   "macos_tun": {
     "ipc": "Unable to establish a secure Concord session. Check the core version.",

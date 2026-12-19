@@ -487,7 +487,7 @@ impl Inputs {
             rules_view: signal(0),
             custom: CustomForm::new(),
             logs: Filter::new(),
-            log_core: signal(false),
+            log_core: signal(true),
             node_sort: signal(0),
             hide_timeouts: signal(false),
             region: signal(None),
@@ -510,7 +510,7 @@ impl Inputs {
             narrow: signal(false),
             dashboard: signal(None),
             settings_query: signal(String::new()),
-            settings_open: signal((1 << 0) | (1 << 9)),
+            settings_open: signal((1 << 0) | (1 << 2) | (1 << 9)),
             speed_group: signal(String::new()),
             test_view: signal(0),
             sort: signal((0, true)),
@@ -614,7 +614,7 @@ fn traffic_plot(
     upload: u32,
 ) -> String {
     let mut plot = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 120" preserveAspectRatio="none"><path stroke="#{grid:06x}" stroke-dasharray="4 6" fill="none" d="M0 60.5H600"/><path stroke="#{grid:06x}" fill="none" d="M0 119.5H600"/>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 120" preserveAspectRatio="none"><path stroke="#{grid:06x}" stroke-opacity="0.55" stroke-dasharray="4 6" fill="none" d="M0 60.5H600"/><path stroke="#{grid:06x}" stroke-opacity="0.65" fill="none" d="M0 119.5H600"/>"##
     );
     let peak = samples
         .iter()
@@ -670,7 +670,7 @@ fn smooth(points: &[(f64, f64)]) -> Option<String> {
 /// Daily bars, download left and upload right within each day, scaled to the busiest day.
 fn history_plot(days: &[(i64, u64, u64)], grid: u32, download: u32, upload: u32) -> String {
     let mut plot = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 96" preserveAspectRatio="none"><path stroke="#{grid:06x}" fill="none" d="M0 95.5H600"/>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 96" preserveAspectRatio="none"><path stroke="#{grid:06x}" stroke-opacity="0.65" fill="none" d="M0 95.5H600"/>"##
     );
     let peak = days
         .iter()
@@ -684,7 +684,7 @@ fn history_plot(days: &[(i64, u64, u64)], grid: u32, download: u32, upload: u32)
             let h = 90. * value as f64 / peak;
             if h > 0. {
                 plot.push_str(&format!(
-                    r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{h:.1}" fill="#{color:06x}"/>"##,
+                    r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{h:.1}" fill="#{color:06x}" rx="2"/>"##,
                     slot * (k as f64 + offset),
                     95. - h,
                     slot * 0.35

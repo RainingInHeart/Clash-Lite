@@ -96,9 +96,9 @@ fn blank_state(icon: Page, msg: impl Into<String>) -> View {
         .items_center()
         .justify_center()
         .gap_3()
-        .py(px(40.))
+        .py(px(44.))
         .px_4()
-        .child(icon_badge(icon, muted(), ICON_BADGE_SIZE))
+        .child(icon_badge(icon, faint(), ICON_BADGE_SIZE))
         .child(
             text(msg.into())
                 .text_center()
@@ -136,6 +136,8 @@ fn popup(content: impl IntoElement, close: impl Fn() + Copy + 'static) -> impl I
         view()
             .gap_3()
             .child(scroll().child(content))
-            .child(action(t().common.close, true, close)),
+            .child(dialog_footer(vec![
+                action(t().common.close, true, close).into_element(),
+            ])),
     )
 }

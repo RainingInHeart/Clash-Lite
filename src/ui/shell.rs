@@ -122,12 +122,18 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
         let _ = rev.get();
         let current = page.get();
         let status = session::status();
-        let title = pages().iter().find(|p| p.0 == current).unwrap().1;
-        let subtitle = match current {
-            Page::Home | Page::Logs | Page::Settings => None,
-            Page::Files => Some(t().shell.profile_count(status.library.cards.len())),
-            _ if status.yaml.is_empty() => Some(t().dashboard.not_imported.to_owned()),
-            _ => Some(status.yaml.clone()),
+        let title = pages()
+            .into_iter()
+            .find_map(|(id, name)| (id == current).then_some(name))
+            .unwrap_or("");
+        let (subtitle, jump_files) = match current {
+            Page::Home | Page::Logs | Page::Settings => (None, false),
+            Page::Files => (
+                Some(t().shell.profile_count(status.library.cards.len())),
+                false,
+            ),
+            _ if status.yaml.is_empty() => (Some(t().dashboard.not_imported.to_owned()), true),
+            _ => (Some(status.yaml.clone()), true),
         };
         view()
             .flex_row()
@@ -137,25 +143,40 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
             .child(
                 text(title)
                     .number_of_lines(1)
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::BOLD)
                     .text_size(px(TEXT_PAGE)),
             )
             .child(
                 view()
                     .flex_1()
                     .flex_row()
+                    .items_center()
                     .min_w(px(0.))
                     .when_some(subtitle, |v, s| {
-                        v.child(
-                            text(s)
-                                .number_of_lines(1)
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(CHIP_RADIUS))
-                                .bg(rgb(control()))
-                                .text_size(px(TEXT_CAPTION))
-                                .text_color(rgb(muted())),
-                        )
+                        if jump_files {
+                            v.child(
+                                pill_chip(false, move || navigate(page, Page::Files))
+                                    .h(px(24.))
+                                    .px(px(10.))
+                                    .child(
+                                        text(s)
+                                            .number_of_lines(1)
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(rgb(muted())),
+                                    ),
+                            )
+                        } else {
+                            v.child(
+                                text(s)
+                                    .number_of_lines(1)
+                                    .px(px(10.))
+                                    .py(px(2.))
+                                    .rounded(px(PILL_RADIUS))
+                                    .bg(inset_bg())
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(rgb(muted())),
+                            )
+                        }
                     }),
             )
             .when(matches!(current, Page::Settings | Page::Home), |v| {
@@ -197,7 +218,7 @@ pub(super) fn shell(
                     // Update each page's breakpoint signal independently so dragging
                     // or gliding the sidebar never triggers pixel-by-pixel page rebuilds.
                     set_bool(inputs.home_two_col, dashboard::is_two_columns(width));
-                    set_bool(inputs.home_top_split, width >= 1000);
+                    set_bool(inputs.home_top_split, width >= 780);
                     set_usize(inputs.probe_cols, pages::site_columns(width));
                     set_usize(inputs.profile_cols, pages::profile_columns(width));
                     // Keep the compact process column switch below the 860px
@@ -285,8 +306,9 @@ pub(super) fn shell(
             .bg(rgb(backdrop()))
             .border_t_1()
             .border_l_1()
-            .border_color(rgb(edge()))
-            .rounded_tl(px(14.))
+            .border_color(card_edge())
+            .rounded_tl(px(SHELL_RADIUS))
+            .border_curve(BorderCurve::Continuous)
             .child(
                 view().items_center().px_5().pt_4().pb_2().child(
                     view()
@@ -390,10 +412,11 @@ fn with_overlays(root: View, page: Signal<Page>, rev: Signal<u64>, inputs: Input
                     .items_center()
                     .child(
                         view()
-                            .bg(rgb(surface_alt()))
+                            .bg(rgb(surface_elevated()))
                             .rounded(px(PILL_RADIUS))
                             .border_1()
-                            .border_color(rgb(edge()))
+                            .border_color(card_edge())
+                            .shadow_lg()
                             .px_4()
                             .py_2()
                             .child(text(msg).text_color(rgb(ink())).text_size(px(TEXT_SMALL))),
@@ -460,14 +483,17 @@ fn page_content(current: Page, content: AnyElement, save_failed: bool) -> AnyEle
 fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> impl IntoElement {
     let status = session::status();
     let running = status.phase == Phase::Running;
-    let color = if status.error.is_some() || status.network_error.is_some() {
+    let has_error = status.error.is_some() || status.network_error.is_some();
+    let empty = status.yaml.is_empty();
+    let takeover = status.network.system() || status.network.tun();
+    let color = if has_error {
         danger_color()
     } else if commands::takeover_warning(&status).is_some() {
         warn_color()
-    } else if running && (status.network.system() || status.network.tun()) {
+    } else if running && takeover {
         mint()
     } else if running {
-        accent()
+        warn_color()
     } else {
         muted()
     };
@@ -477,18 +503,34 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
         .strip_prefix(prefix.as_str())
         .unwrap_or(&label)
         .to_owned();
+    let mode_label = status.mode.label();
     button()
         .cursor_pointer()
         .active(|s| s.opacity(PRESSED_OPACITY))
         .accessibility_label(label.clone())
-        .on_press(move || navigate(page, Page::Home))
+        .on_press(move || {
+            if page.get_untracked() != Page::Home {
+                navigate(page, Page::Home);
+            } else if empty && !running {
+                navigate(page, Page::Files);
+            } else if has_error {
+                navigate(page, Page::Logs);
+            }
+        })
         .flex_row()
         .items_center()
         .gap_2()
         .min_h(px(36.))
         .rounded(px(CONTROL_RADIUS))
+        .border_curve(BorderCurve::Continuous)
         .when(small, |b| b.justify_center())
-        .when(!small, |b| b.px_3().py(px(6.)).bg(rgba((color << 8) | 24)))
+        .when(!small, |b| {
+            b.px_3()
+                .py(px(7.))
+                .bg(rgba((color << 8) | 0x16))
+                .border_1()
+                .border_color(rgba((color << 8) | 0x2a))
+        })
         .child(
             view()
                 .w(px(18.))
@@ -500,13 +542,33 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
             b.child(
                 view()
                     .flex_1()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .child(
-                        text(label)
-                            .number_of_lines(2)
-                            .text_size(px(TEXT_CAPTION))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(color)),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                text(label)
+                                    .flex_1()
+                                    .number_of_lines(2)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(color)),
+                            )
+                            .when(running, |v| {
+                                v.child(
+                                    text(mode_label)
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(CHIP_RADIUS - 1.))
+                                        .bg(rgba((color << 8) | 0x1c))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(color)),
+                                )
+                            }),
                     )
                     .when_some(status.rate.filter(|_| running), |v, r| {
                         let figure = |icon, down: bool| {
@@ -514,13 +576,14 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .child(symbol(icon, 12., muted()))
+                                .child(symbol(icon, 11., faint()))
                                 .child(
                                     text(move || {
                                         let _ = home_tick.get();
                                         let rate = session::rate().unwrap_or(r);
                                         dashboard::rate(if down { rate.down } else { rate.up })
                                     })
+                                    .tabular_nums()
                                     .number_of_lines(1)
                                     .text_size(px(TEXT_CAPTION))
                                     .text_color(rgb(muted())),

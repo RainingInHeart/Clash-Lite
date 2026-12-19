@@ -22,6 +22,8 @@
     "core_logs": "内核日志",
     "search": "搜索日志",
     "clear": "清空",
+    "clear_core": "清空内核日志",
+    "clear_events": "清空应用事件",
     "record_level": "记录级别",
     "not_running": "服务启动后开始记录，最多保留 1000 条。",
     "off": "已关闭内核日志。",
@@ -407,7 +409,12 @@
       "mac_tun": "TUN 已开启，正在接管路由和 DNS。下次启动时会自动恢复。",
       "experimental": "系统代理（实验性）：写入 GNOME 代理设置，只影响读取该设置的程序（如 Firefox、GTK 应用），退出后恢复。终端程序可直接使用本机混合端口，或开启 TUN。首次开启 TUN 需通过系统授权。"
     },
-    "waiting_auth": "等待授权"
+    "waiting_auth": "等待授权",
+    "running_local_only": "仅本地端口运行",
+    "copy_endpoint": "点击复制代理地址",
+    "endpoint_copied": "已复制本地代理地址",
+    "diagnose_now": "一键诊断",
+    "view_logs": "查看日志"
   },
   "system_proxy": {
     "current": "当前系统代理 {list}",
@@ -448,7 +455,7 @@
     "system_needs_profile": "系统代理（请先导入订阅）",
     "system_takeover": "系统代理接管",
     "tun_needs_profile": "TUN 模式（请先导入订阅）",
-    "lite": "轻量模式",
+    "lite": "隐藏主窗口",
     "open_folder": "打开目录",
     "data_folder": "数据目录",
     "profiles_folder": "订阅目录",
@@ -477,6 +484,7 @@
       "fail_closed_hint": "服务异常时保留系统代理，仅影响遵循该设置的应用。主动退出仍恢复。",
       "secure_dns": "加密 DNS",
       "secure_dns_hint": "使用 Cloudflare DoH / DoT，保留订阅域名策略。修改会重启服务。",
+      "secure_dns_overridden": "已启用「自定义 DNS」，当前解析由自定义 DNS 接管。",
       "startup_proxy": "启动时恢复系统代理",
       "startup_proxy_hint": "在首页或托盘切换系统代理时，此项会同步为当时的状态。",
       "auto_restart": "内核崩溃后自动重启",
@@ -495,6 +503,8 @@
       "fallback": "端口占用时顺延",
       "allow_lan": "允许局域网连接",
       "takeover": "接管方式",
+      "takeover_on_home": "系统代理与 TUN 实时开关位于首页，便于随时一键切换。",
+      "go_home": "前往首页切换",
       "ports": "端口与连接",
       "proxy_windows": "修改 Windows 代理设置，浏览器和大多数应用会遵循。",
       "proxy_mac": "修改当前网络服务的代理设置，首次开启需授权。",
@@ -544,7 +554,8 @@
       "keywords": "断网 保护 加密 doh dot 密钥 钥匙串 订阅链接"
     },
     "folders": {
-      "title": "数据与存储"
+      "title": "数据与存储",
+      "backup_hint": "导出或恢复设置、分流规则与订阅配置备份。"
     },
     "dns": {
       "custom": "自定义 DNS",
@@ -565,7 +576,7 @@
       "title": "高级",
       "keywords": "日志 级别 测速 地址 超时 log 重置 默认 uwp 回环 loopback",
       "core_log_hint": "内核写入日志的详细程度，在「日志」页查看。",
-      "probe_hint": "代理页测试节点延迟时使用的地址和超时。",
+      "probe_hint": "节点页测试延迟时使用的测速地址和超时时间。",
       "reset": "恢复默认设置",
       "reset_hint": "设置页中的选项（含自定义 DNS）恢复为默认值。订阅、规则、流量记录和开机自启不受影响。",
       "reset_action": "恢复默认",
@@ -666,7 +677,8 @@
     "ip": "目标 IP",
     "source": "来源地址",
     "inbound": "入站类型",
-    "started": "开始时间"
+    "started": "开始时间",
+    "route_process": "为此进程设置分流"
   },
   "rules": {
     "running": "运行中",
@@ -691,8 +703,13 @@
     "hint_running": "应用规则优先于网站和订阅规则。修改后会自动重启服务，已有连接可能短暂中断。",
     "hint_idle": "应用规则优先于网站和订阅规则。保存后将在下次启动时生效。",
     "from_profile": "订阅已有",
-    "unset": "未设置",
+    "unset": "本机应用",
     "custom": "自定义",
+    "filter_custom": "已设分流",
+    "filter_apps": "本机应用",
+    "filter_profile": "订阅规则",
+    "route_domain_hint": "直接为输入的网站域名指定分流出口",
+    "route_site_cta": "添加网站分流",
     "title": "应用与网站分流",
     "add": "添加分流",
     "summary": "{name}  ·  自定义 {custom} / 订阅 {rules}",
@@ -744,6 +761,10 @@
     "edit_file": "编辑文件",
     "auto_every": "每 {n} 分钟自动更新",
     "nodes": "{n} 个节点",
+    "manage_title": "管理订阅",
+    "show_link": "显示链接",
+    "hide_link": "隐藏链接",
+    "quota_title": "流量额度",
     "backup": {
       "title": "备份与恢复",
       "hint": "备份包含设置、DNS、分流和各订阅的配置内容，配置中的节点密码会一并保存，请妥善保管。链接保护密钥不会导出。恢复时追加到现有订阅，逐份校验，不覆盖已有内容。",
@@ -865,7 +886,11 @@
     "live_down": "实时下载",
     "live_up": "实时上传",
     "ago": "{n} 秒前",
-    "now": "现在"
+    "now": "现在",
+    "history_entry": "30 天统计",
+    "custom_dns_active": "自定义 DNS",
+    "switch_profile": "切换订阅",
+    "test_exit": "测速"
   },
   "groups": {
     "search": "搜索代理组或节点",
@@ -896,7 +921,18 @@
     "rule_count": "{n} 条规则",
     "not_downloaded": "尚未下载",
     "updated": "更新于 {time}",
-    "stale": "{error} 当前显示上次成功读取的旧快照，节点延迟可能已过期，请点击「刷新」重试。"
+    "stale": "{error} 当前显示上次成功读取的旧快照，节点延迟可能已过期，请点击「刷新」重试。",
+    "kind_select": "手动选择",
+    "kind_urltest": "自动测速",
+    "kind_fallback": "故障转移",
+    "kind_loadbalance": "负载均衡",
+    "kind_relay": "链式代理",
+    "expand_all": "全部展开",
+    "collapse_all": "全部收起",
+    "global_mode_hint": "全局模式下所有流量统一走 GLOBAL 分组，以下规则分组暂不生效。",
+    "direct_mode_hint": "当前为直连模式，所有连接将绕过代理直接联网。",
+    "switch_to_rule": "切换到规则模式",
+    "other_groups": "规则模式分组"
   },
   "macos_tun": {
     "ipc": "无法建立 Concord 安全会话，请检查内核版本。",

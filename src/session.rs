@@ -306,12 +306,21 @@ impl State {
 pub(crate) fn events() -> Vec<(u64, &'static str, String)> {
     state().lock().unwrap().events.iter().cloned().collect()
 }
-pub(crate) fn clear() {
-    let mut state = state().lock().unwrap();
+pub(crate) fn clear_events() {
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
     state.events.clear();
+    drop(state);
+    poke();
+}
+pub(crate) fn clear_core_logs() {
+    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
     state.core_logs.clear();
     drop(state);
     poke();
+}
+pub(crate) fn clear() {
+    clear_events();
+    clear_core_logs();
 }
 const CORE_LOG_LIMIT: usize = 1000;
 pub(crate) fn note_core_logs(entries: Vec<crate::logs::Entry>) {
