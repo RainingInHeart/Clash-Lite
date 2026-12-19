@@ -125,11 +125,15 @@ fn settings_content(i: Inputs) -> impl IntoElement {
             icon: ICON_STORAGE,
             shown: show(&[
                 st.folders.title,
+                st.folders.backup_hint,
                 t().tray.data_folder,
                 t().tray.profiles_folder,
                 t().tray.app_folder,
+                t().files.backup.title,
+                t().files.backup.export,
+                t().files.backup.restore,
             ]),
-            build: state(|_, _| storage().into_element()),
+            build: state(|i, s| storage(i, s).into_element()),
         },
         Section {
             label: t().update.title,
@@ -164,7 +168,7 @@ fn settings_content(i: Inputs) -> impl IntoElement {
     let searching = !query.is_empty();
     let open_mask = i.settings_open.get();
     // Render each settings section as its own collapsible card; search auto-expands matches.
-    let mut panel = view().w_full().max_w(px(760.)).gap_3();
+    let mut panel = view().w_full().max_w(px(820.)).gap_3();
     let mut marked_card = false;
     let mut marked_divider = false;
     for (k, section) in sections.into_iter().enumerate() {
@@ -177,20 +181,34 @@ fn settings_content(i: Inputs) -> impl IntoElement {
             let current = i.settings_open.get_untracked();
             i.settings_open.set(current ^ (1 << k));
         };
+        let badge_bg = if expanded {
+            alpha(accent(), 0x1a)
+        } else {
+            inset_bg()
+        };
         let header = button()
             .on_press(toggle)
             .accessibility_label(section.label)
             .cursor_pointer()
             .flex_row()
             .items_center()
-            .gap_2()
-            .h(px(48.))
+            .gap_3()
+            .h(px(52.))
             .px_4()
             .text_color(rgb(ink()))
+            .transition()
+            .duration(MOTION_FAST)
             .hover(|v| v.bg(rgb(hover_fill())))
             .active(|v| v.opacity(PRESSED_OPACITY))
             .child(
                 view()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(8.))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(badge_bg)
+                    .items_center()
+                    .justify_center()
                     .text_color(rgb(if expanded { accent() } else { muted() }))
                     .child(section_icon(section.icon)),
             )
@@ -204,9 +222,11 @@ fn settings_content(i: Inputs) -> impl IntoElement {
             .child(chevron(expanded));
         let mut section_card = view()
             .rounded(px(CARD_RADIUS))
+            .border_curve(BorderCurve::Continuous)
             .border_1()
-            .border_color(rgb(edge()))
+            .border_color(card_edge())
             .bg(rgb(surface()))
+            .shadow(card_shadow())
             .overflow_hidden()
             .child(header);
         if expanded {
@@ -389,61 +409,51 @@ fn startup(i: Inputs, s: &crate::service::Status) -> AnyElement {
     ])
     .into_element()
 }
-/// What the system proxy switch changes on this platform and desktop.
-fn proxy_hint() -> &'static str {
-    let n = &t().settings.network;
-    if cfg!(windows) {
-        n.proxy_windows
-    } else if cfg!(target_os = "macos") {
-        n.proxy_mac
-    } else if crate::network::experimental() {
-        n.proxy_experimental
-    } else if crate::network::supported() {
-        n.proxy_linux
-    } else {
-        n.proxy_unsupported
-    }
-}
-fn tun_hint() -> &'static str {
-    let n = &t().settings.network;
-    if cfg!(windows) {
-        n.tun_windows
-    } else if cfg!(target_os = "macos") {
-        n.tun_mac
-    } else {
-        n.tun_linux
-    }
-}
 fn network(i: Inputs, s: &crate::service::Status) -> AnyElement {
     let st = &t().settings;
-    let mut takeover = Vec::new();
-    for (key, label, active, detail) in [
-        (
-            "system",
-            t().common.system_proxy,
-            s.network.system(),
-            proxy_hint(),
-        ),
-        ("tun", st.system.tun, s.network.tun(), tun_hint()),
-    ] {
-        if key == "tun" && !crate::network::tun_supported() {
-            continue;
-        }
-        takeover.push(
-            setting_toggle(
-                label,
-                hint(detail),
-                active,
-                commands::can_toggle(s, key, active),
-                move || {
-                    if let Some(msg) = commands::command(key, &session::status()) {
-                        session::send(msg);
+    let sys_on = s.network.system();
+    let tun_on = s.network.tun();
+    let takeover_badges = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(status_badge(
+            format!(
+                "{} · {}",
+                t().common.system_proxy,
+                if sys_on {
+                    t().common.on
+                } else {
+                    t().common.off
+                }
+            ),
+            if sys_on { mint() } else { muted() },
+            sys_on,
+        ))
+        .when(crate::network::tun_supported(), |v| {
+            v.child(status_badge(
+                format!(
+                    "{} · {}",
+                    t().common.tun_mode,
+                    if tun_on {
+                        t().common.on
+                    } else {
+                        t().common.off
                     }
-                },
-            )
-            .into_element(),
-        );
-    }
+                ),
+                if tun_on { mint() } else { muted() },
+                tun_on,
+            ))
+        });
+    let mut takeover = vec![
+        setting_row(
+            st.network.takeover,
+            hint(st.network.takeover_on_home),
+            takeover_badges,
+        )
+        .into_element(),
+    ];
     if cfg!(not(target_os = "macos")) && crate::network::supported() {
         takeover.push(bypass_row(i, s));
     }
@@ -605,8 +615,14 @@ fn confirm(
     ok: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
+        .mb_2()
+        .p_3()
         .gap_2()
-        .pb_2()
+        .rounded(px(SUBCARD_RADIUS))
+        .border_curve(BorderCurve::Continuous)
+        .bg(rgb(warn_soft()))
+        .border_1()
+        .border_color(alpha(warn_color(), 0x42))
         .child(
             text(message)
                 .text_size(px(TEXT_CAPTION))
@@ -653,8 +669,12 @@ fn security(i: Inputs, s: &crate::service::Status) -> AnyElement {
             .into_element(),
         setting_toggle(
             st.secure_dns,
-            hint(st.secure_dns_hint),
-            s.prefs.secure_dns,
+            hint(if s.dns.custom {
+                st.secure_dns_overridden
+            } else {
+                st.secure_dns_hint
+            }),
+            s.prefs.secure_dns && !s.dns.custom,
             !s.library.busy && s.phase != Phase::Starting && !s.dns.custom,
             || {
                 session::send(Message::Set(Change::SecureDns(
@@ -816,7 +836,8 @@ fn advanced(i: Inputs, s: &crate::service::Status) -> AnyElement {
     rows.push(reset.into_element());
     rows_body(rows).into_element()
 }
-fn storage() -> impl IntoElement {
+fn storage(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
+    let ready = !s.library.busy && s.phase != Phase::Starting;
     let rows = [
         (t().tray.data_folder, "data"),
         (t().tray.profiles_folder, "profiles"),
@@ -825,7 +846,27 @@ fn storage() -> impl IntoElement {
     .into_iter()
     .map(|(label, key)| setting_nav(label, move || reveal(key)).into_element())
     .collect();
-    rows_body(rows)
+    view().pb_3().child(rows_body(rows)).child(divider()).child(
+        view()
+            .pt_3()
+            .gap_2()
+            .child(
+                view()
+                    .gap(px(2.))
+                    .child(
+                        text(t().files.backup.title)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(rgb(muted())),
+                    )
+                    .child(
+                        text(t().settings.folders.backup_hint)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(muted())),
+                    ),
+            )
+            .child(super::library::backup_controls(i, ready)),
+    )
 }
 const ICON_GENERAL: &str =
     "M4 21V14M4 10V3M12 21V12M12 8V3M20 21V16M20 12V3M1 14H7M9 8H15M17 16H23";

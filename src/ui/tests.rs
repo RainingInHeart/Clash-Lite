@@ -221,7 +221,7 @@ fn edit_local_and_navigate() {
         (p.proxy, tr.groups.test_delay),
         (p.links, tr.links.pause),
         (p.rules, tr.rules.title),
-        (p.logs, tr.logs.clear),
+        (p.logs, tr.logs.clear_core),
         (p.test, tr.probes.sites),
         (p.settings, tr.settings.network.title),
         (p.files, tr.files.edit_file),
@@ -259,10 +259,8 @@ fn edit_local_and_navigate() {
                 assert!((bounds(&app, tile).size.width.0 - first).abs() <= 1.);
             }
             app.press(tr.probes.tab_speed).unwrap();
-            app.wait_for(tr.probes.local_title).unwrap();
-            let speed = bounds(&app, tr.probes.speed_title);
-            let local = bounds(&app, tr.probes.local_title);
-            assert!(local.origin.x > speed.origin.x);
+            app.wait_for(tr.probes.speed_title).unwrap();
+            assert!(!app.shows(tr.probes.local_title));
         }
         if page == p.settings {
             assert!(app.shows(tr.language.title));
@@ -344,6 +342,12 @@ fn edit_local_and_navigate() {
             assert_eq!(session::flows().0.len(), 5000);
             app.press(tr.links.resume).unwrap();
             app.wait_for(tr.links.pause).unwrap();
+            app.press("text:row-4999.test").unwrap();
+            app.wait_for(tr.links.detail_title).unwrap();
+            assert!(app.shows(tr.links.route_process));
+            app.press(tr.common.close).unwrap();
+            app.wait_for_gone(tr.links.detail_title, std::time::Duration::from_secs(2))
+                .unwrap();
         }
         if page == p.proxy {
             app.press(tr.groups.test_delay).unwrap();
@@ -352,8 +356,18 @@ fn edit_local_and_navigate() {
             app.press("ERROR").unwrap();
             app.wait_for(tr.common.no_records).unwrap();
             app.press(tr.common.all).unwrap();
+            assert!(!session::events().is_empty());
+            app.press(tr.logs.clear_core).unwrap();
+            assert!(!session::events().is_empty());
+            app.press(tr.logs.app_events).unwrap();
+            app.wait_for(tr.logs.clear_events).unwrap();
+            app.press(tr.logs.core_logs).unwrap();
+            app.wait_for(tr.logs.clear_core).unwrap();
         }
         if page == p.rules {
+            assert!(app.shows(tr.rules.filter_custom));
+            assert!(app.shows(tr.rules.filter_apps));
+            assert!(app.shows(tr.rules.filter_profile));
             let scroll = app
                 .screen()
                 .layout("id:rules-scroll")

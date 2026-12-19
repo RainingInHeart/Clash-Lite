@@ -3,6 +3,18 @@ fn is_website(name: &str) -> bool {
     name == crate::routing::GITHUB
         || (!name.to_ascii_lowercase().ends_with(".exe") && crate::routing::domain(name).is_some())
 }
+fn website_target(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case(crate::routing::GITHUB) {
+        return Some(crate::routing::GITHUB.to_owned());
+    }
+    (!trimmed.to_ascii_lowercase().ends_with(".exe"))
+        .then(|| crate::routing::domain(trimmed))
+        .flatten()
+}
 fn rule_target(rule: &crate::routing::Rule) -> String {
     let mut parts = rule.line.split(',').map(str::trim);
     let index = if matches!(
@@ -21,6 +33,7 @@ fn rule_target(rule: &crate::routing::Rule) -> String {
 }
 impl Inputs {
     pub(super) fn edit_app(self, exe: &str) {
+        self.rules_view.set(0);
         self.manual_route.set(false);
         self.retarget.set(None);
         self.site.set(false);
@@ -32,6 +45,7 @@ impl Inputs {
 }
 fn app_row(i: Inputs, app: &apps::Application) -> impl IntoElement {
     let exe = app.exe.clone();
+    let has_label = !app.label.is_empty() && !app.label.eq_ignore_ascii_case(&exe);
     view()
         .flex_row()
         .gap_2()
@@ -39,9 +53,30 @@ fn app_row(i: Inputs, app: &apps::Application) -> impl IntoElement {
         .items_center()
         .child(icons::mark(i, &exe, &app.shortcut, "", 20.))
         .child(
-            text(format!("{}  {}", app.label, exe))
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
                 .flex_1()
-                .number_of_lines(2),
+                .min_w(px(0.))
+                .child(
+                    text(if has_label {
+                        app.label.clone()
+                    } else {
+                        exe.clone()
+                    })
+                    .text_size(px(TEXT_SMALL))
+                    .number_of_lines(1)
+                    .flex_shrink(1.),
+                )
+                .when(has_label, |v| {
+                    v.child(
+                        text(exe.clone())
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(faint()))
+                            .number_of_lines(1),
+                    )
+                }),
         )
         .child(status_badge(
             if app.running {
@@ -50,7 +85,7 @@ fn app_row(i: Inputs, app: &apps::Application) -> impl IntoElement {
                 t().rules.installed
             }
             .into(),
-            if app.running { accent() } else { muted() },
+            if app.running { mint() } else { muted() },
             app.running,
         ))
         .child(compact(t().rules.set_route, true, move || {
@@ -239,7 +274,12 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let mut editor = Some(editor);
     let rules = session::rules();
     let tab = f.tab.get();
-    let labels = [t().common.all, r.from_profile, r.unset, r.custom];
+    let filter_tabs = [
+        (3, r.filter_custom),
+        (2, r.filter_apps),
+        (1, r.filter_profile),
+        (0, t().common.all),
+    ];
     let count =
         routes.apps.len() + routes.sites.len() + routes.overrides.len() + routes.custom.len();
     let header = view()
@@ -268,23 +308,18 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         .gap_2()
         .flex_wrap()
         .child(f.search(r.search))
-        .child(
-            dropdown(move || labels[tab].to_owned())
-                .items(
-                    labels
-                        .iter()
-                        .map(|label| nsh_base::SelectItem::new(*label, *label))
-                        .collect::<Vec<_>>(),
-                )
-                .value(Some(SharedString::from(labels[tab])))
-                .w(px(150.))
-                .on_change(move |v: &Option<SharedString>| {
-                    if let Some(k) = labels.iter().position(|l| Some(*l) == v.as_deref()) {
+        .child(segmented_bar(
+            filter_tabs
+                .into_iter()
+                .map(|(k, label)| {
+                    segment_button(label, tab == k, true, move || {
                         f.tab.set(k);
                         f.page.set(0);
-                    }
-                }),
-        )
+                    })
+                    .into_element()
+                })
+                .collect(),
+        ))
         .child(compact(
             if i.scanning.get() {
                 t().common.loading
@@ -309,9 +344,11 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     out = out
         .p_5()
         .rounded(px(CARD_RADIUS))
+        .border_curve(BorderCurve::Continuous)
         .bg(rgb(surface()))
         .border_1()
-        .border_color(rgb(edge()))
+        .border_color(card_edge())
+        .shadow(card_shadow())
         .gap_3()
         .child(header)
         .when(
@@ -340,8 +377,55 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             }))
         });
     let list = out.child(dynamic(move || {
-        let q = f.query.get().trim().to_lowercase();
+        enum Entry<'a> {
+            Custom { site: bool, name: String },
+            App(&'a apps::Application),
+            Rule(&'a crate::routing::Rule),
+        }
+        let raw_query = f.query.get();
+        let trimmed = raw_query.trim();
+        let q = trimmed.to_lowercase();
         let mut list = view();
+        let site_cta = website_target(trimmed).filter(|host| !routes.sites.contains_key(host));
+        if let Some(host) = site_cta.clone() {
+            let cta_host = host.clone();
+            list = list.child(
+                view()
+                    .mb_2()
+                    .px_3()
+                    .py(px(10.))
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(SUBCARD_RADIUS))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(rgb(selected_fill()))
+                    .border_1()
+                    .border_color(selected_ring())
+                    .child(icons::mark(i, "", "", &host, 20.))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                text(host)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(TEXT_SMALL))
+                                    .number_of_lines(1),
+                            )
+                            .child(
+                                text(r.route_domain_hint)
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(rgb(muted())),
+                            ),
+                    )
+                    .child(primary_action(r.route_site_cta, ready, move || {
+                        i.edit_app(&cta_host);
+                        i.site.set(true);
+                    })),
+            );
+        }
         let catalog = i.catalog.get();
         let known: std::collections::HashSet<_> = rules
             .iter()
@@ -357,57 +441,79 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .iter()
             .map(|a| (a.exe.to_lowercase(), &a.search))
             .collect();
-        let mut rows = Vec::new();
-        for (site, map) in [(false, &routes.apps), (true, &routes.sites)] {
-            for (name, dest) in map {
-                let label = format!(
-                    "{}   {}  →  {dest}",
-                    if site { r.kind_site } else { r.kind_app },
-                    name
-                );
-                if matches!(tab, 0 | 3)
-                    && (label.to_lowercase().contains(&q)
-                        || (!site
-                            && aliases
-                                .get(&name.to_lowercase())
-                                .is_some_and(|v| v.contains(&q))))
-                {
-                    rows.push((label, None, Some((site, name.clone()))));
-                }
-            }
-        }
-        for rule in &rules {
-            let dest = routes.target(rule);
-            if tab == 2 || (tab == 3 && dest.is_none()) {
-                continue;
-            }
+        let matches_rule = |rule: &crate::routing::Rule, dest: Option<&str>| {
             let label = format!(
                 "{}  {}{}",
                 rule.index,
                 rule.line,
                 dest.map_or(String::new(), |d| format!("  →  {d}"))
             );
-            if label.to_lowercase().contains(&q)
+            label.to_lowercase().contains(&q)
                 || rule.process().is_some_and(|p| {
                     aliases
                         .get(&p.to_lowercase())
                         .is_some_and(|v| v.contains(&q))
                 })
-            {
-                rows.push((label, Some(rule), None));
+        };
+        let mut entries = Vec::new();
+        if matches!(tab, 0 | 3) {
+            for (site, map) in [(false, &routes.apps), (true, &routes.sites)] {
+                for (name, dest) in map {
+                    let label = format!(
+                        "{}   {}  →  {dest}",
+                        if site { r.kind_site } else { r.kind_app },
+                        name
+                    );
+                    if label.to_lowercase().contains(&q)
+                        || (!site
+                            && aliases
+                                .get(&name.to_lowercase())
+                                .is_some_and(|v| v.contains(&q)))
+                    {
+                        entries.push(Entry::Custom {
+                            site,
+                            name: name.clone(),
+                        });
+                    }
+                }
+            }
+            for rule in &rules {
+                let dest = routes.target(rule);
+                if dest.is_some() && matches_rule(rule, dest) {
+                    entries.push(Entry::Rule(rule));
+                }
             }
         }
-        let apps: Vec<_> = catalog
-            .iter()
-            .filter(|a| {
-                matches!(tab, 0 | 2)
-                    && a.search.contains(&q)
-                    && !known.contains(&a.exe.to_lowercase())
-            })
-            .collect();
-        let total = rows.len() + apps.len();
+        if matches!(tab, 0 | 2) {
+            let mut apps: Vec<_> = catalog
+                .iter()
+                .filter(|a| a.search.contains(&q) && !known.contains(&a.exe.to_lowercase()))
+                .collect();
+            apps.sort_by_key(|a| !a.running);
+            entries.extend(apps.into_iter().map(Entry::App));
+        }
+        if matches!(tab, 0 | 1) {
+            for rule in &rules {
+                let dest = routes.target(rule);
+                if tab == 0 && dest.is_some() {
+                    continue;
+                }
+                if matches_rule(rule, dest) {
+                    entries.push(Entry::Rule(rule));
+                }
+            }
+        }
+        let total = entries.len();
         let limit = (f.page.get() + 1) * 20;
-        for (_, rule, custom) in rows.iter().take(limit) {
+        for entry in entries.into_iter().take(limit) {
+            let (rule, custom) = match entry {
+                Entry::App(app) => {
+                    list = list.child(divider()).child(app_row(i, app));
+                    continue;
+                }
+                Entry::Custom { site, name } => (None, Some((site, name))),
+                Entry::Rule(rule) => (Some(rule), None),
+            };
             let key = custom.as_ref().map_or_else(
                 || {
                     rule.map(|r| r.line.split(',').nth(1).unwrap_or_default().trim())
@@ -440,12 +546,14 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 .min_w(px(0.))
                 .items_center()
                 .gap_2();
-            if let Some((website, name)) = custom {
+            if let Some((website, name)) = &custom {
                 let dest = if *website {
-                    &routes.sites[name]
+                    routes.sites.get(name)
                 } else {
-                    &routes.apps[name]
-                };
+                    routes.apps.get(name)
+                }
+                .cloned()
+                .unwrap_or_default();
                 content = content
                     .child(tag(
                         if *website { r.kind_site } else { r.kind_app },
@@ -454,7 +562,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                     .when(!website, |v| v.child(icons::mark(i, exe, path, "", 18.)))
                     .child(name_text(name))
                     .child(arrow())
-                    .child(tag(dest.clone(), accent()));
+                    .child(tag(dest, accent()));
             } else if let Some(rule) = rule {
                 let parts: Vec<&str> = rule.line.split(',').map(str::trim).collect();
                 let kind = parts.first().copied().unwrap_or_default();
@@ -469,9 +577,10 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 content = content
                     .child(
                         text(rule.index.to_string())
-                            .w(px(24.))
+                            .tabular_nums()
+                            .min_w(px(26.))
                             .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(muted())),
+                            .text_color(rgb(faint())),
                     )
                     .child(tag(kind, muted()))
                     .when(rule.process().is_some(), |v| {
@@ -488,12 +597,14 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 .py(px(6.))
                 .items_center()
                 .child(content);
-            if let Some((website, name)) = custom.clone() {
+            if let Some((website, name)) = custom {
                 let dest = if website {
-                    routes.sites[&name].clone()
+                    routes.sites.get(&name)
                 } else {
-                    routes.apps[&name].clone()
-                };
+                    routes.apps.get(&name)
+                }
+                .cloned()
+                .unwrap_or_default();
                 let key = name.clone();
                 row = row
                     .child(compact(t().common.edit, ready, move || {
@@ -553,22 +664,22 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             }
             list = list.child(divider()).child(row);
         }
-        for app in apps.into_iter().take(limit.saturating_sub(rows.len())) {
-            list = list.child(divider()).child(app_row(i, app));
-        }
-        list.when(total == 0, |v| v.child(subtle(t().common.no_records)))
-            .when(total > limit, |v| {
-                v.child(
-                    view()
-                        .flex_row()
-                        .justify_between()
-                        .items_center()
-                        .child(subtle(t().common.showing(limit, total)))
-                        .child(compact(t().common.show_more, true, move || {
-                            f.page.set(f.page.get_untracked() + 1)
-                        })),
-                )
-            })
+        list.when(total == 0 && site_cta.is_none(), |v| {
+            v.child(subtle(t().common.no_records))
+        })
+        .when(total > limit, |v| {
+            v.child(divider()).child(
+                view()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .pt_2()
+                    .child(subtle(t().common.showing(limit, total)))
+                    .child(compact(t().common.show_more, true, move || {
+                        f.page.set(f.page.get_untracked() + 1)
+                    })),
+            )
+        })
     }));
     if !wide {
         return view().gap_4().child(tabs).child(list);
@@ -607,4 +718,17 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .child(list.flex_1())
             .child(view().w(px(340.)).child(side)),
     )
+}
+
+#[test]
+fn website_query_extracts_canonical_domain_and_rejects_executables() {
+    assert_eq!(website_target("claude.ai").as_deref(), Some("claude.ai"));
+    assert_eq!(
+        website_target("https://Claude.ai/new").as_deref(),
+        Some("claude.ai")
+    );
+    assert_eq!(website_target("github").as_deref(), Some("GitHub"));
+    assert_eq!(website_target("chrome.exe"), None);
+    assert_eq!(website_target("192.168.1.1"), None);
+    assert_eq!(website_target(""), None);
 }

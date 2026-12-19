@@ -203,13 +203,37 @@ pub(in crate::ui) fn rules_card(i: Inputs, ready: bool) -> impl IntoElement {
 }
 
 pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
+    use crate::proxy::ProviderKind;
     let c = i.custom;
     let ct = &t().custom;
+    let gt = &t().groups;
     let Some(lists) = Lists::active() else {
         return view().into_element();
     };
+    let running = session::status().phase == Phase::Running;
+    let providers = running.then(session::providers).flatten();
+    let loading_providers = running && providers.is_none();
+    let busy = session::provider_busy();
+    let rule_providers: Vec<_> = providers
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.kind == ProviderKind::Rule)
+        .collect();
+    let provider_status = |p: &crate::proxy::Provider| {
+        let count = gt.rule_count(p.count);
+        let updated = if p.updated.is_empty() {
+            gt.not_downloaded.to_owned()
+        } else {
+            gt.updated(&p.updated)
+        };
+        format!("{count}  ·  {updated}")
+    };
     let mut sets = view().gap_1();
     for (k, set) in lists.rule_sets.iter().enumerate() {
+        let live = rule_providers.iter().find(|p| p.name == set.name);
+        let updating = live.is_some_and(|p| busy.as_deref() == Some(p.name.as_str()));
+        let remote_name = live.filter(|p| p.vehicle == "HTTP").map(|p| p.name.clone());
+        let status_line = live.map(provider_status);
         sets = sets.child(divider()).child(
             view()
                 .flex_row()
@@ -219,12 +243,30 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
                 .child(
                     view()
                         .flex_1()
+                        .min_w(px(0.))
                         .child(text(set.name.clone()).number_of_lines(1))
                         .child(subtle(format!(
                             "{} · {} · {}",
                             set.behavior, set.format, set.url
                         ))),
                 )
+                .when_some(status_line, |v, status| {
+                    v.child(
+                        text(status)
+                            .tabular_nums()
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(rgb(muted())),
+                    )
+                })
+                .when_some(remote_name, |v, name| {
+                    v.child(task_action(
+                        t().common.update,
+                        busy.is_none(),
+                        updating,
+                        false,
+                        move || session::update_provider(ProviderKind::Rule, name.clone()),
+                    ))
+                })
                 .child(compact(t().common.remove, ready, move || {
                     if let Some(mut l) = Lists::active() {
                         if let Some(set) = l.rule_sets.get(k).cloned() {
@@ -237,6 +279,44 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
                     }
                 })),
         );
+    }
+    for p in rule_providers
+        .iter()
+        .filter(|p| !lists.rule_sets.iter().any(|s| s.name == p.name))
+    {
+        let status = provider_status(p);
+        let updating = busy.as_deref() == Some(p.name.as_str());
+        let remote = p.vehicle == "HTTP";
+        let name = p.name.clone();
+        sets = sets.child(divider()).child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .py_1()
+                .child(status_badge(gt.rule_provider.into(), muted(), false))
+                .child(text(p.name.clone()).number_of_lines(1).flex_1())
+                .child(
+                    text(status)
+                        .tabular_nums()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(rgb(muted())),
+                )
+                .when(remote, |v| {
+                    v.child(task_action(
+                        t().common.update,
+                        busy.is_none(),
+                        updating,
+                        false,
+                        move || session::update_provider(ProviderKind::Rule, name.clone()),
+                    ))
+                }),
+        );
+    }
+    if loading_providers {
+        sets = sets
+            .when(!lists.rule_sets.is_empty(), |v| v.child(divider()))
+            .child(subtle(gt.providers_loading));
     }
     let set_form = view()
         .flex_row()
@@ -278,15 +358,29 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
             l.rule_sets.push(set);
             l.save();
         }));
+    let header = view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(title(ct.sets_title))
+        .child(view().flex_1())
+        .when(running, |v| {
+            v.child(compact(
+                gt.reload,
+                busy.is_none(),
+                session::reload_providers,
+            ))
+        });
     card(
         view()
             .gap_3()
-            .child(title(ct.sets_title))
+            .child(header)
             .child(subtle(ct.sets_hint))
             .child(set_form)
-            .when(lists.rule_sets.is_empty(), |v| {
-                v.child(subtle(ct.sets_empty))
-            })
+            .when(
+                lists.rule_sets.is_empty() && rule_providers.is_empty() && !loading_providers,
+                |v| v.child(subtle(ct.sets_empty)),
+            )
             .child(sets)
             .when(!c.error.get().is_empty(), |v| {
                 v.child(warning(c.error.get()))

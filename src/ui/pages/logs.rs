@@ -1,5 +1,12 @@
 use super::*;
 const LOG_PAGE: usize = 200;
+fn clear_logs(core: Option<bool>) {
+    match core {
+        Some(true) => session::clear_core_logs(),
+        Some(false) => session::clear_events(),
+        None => session::clear(),
+    }
+}
 pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
     let f = i.logs;
     let core = i.log_core.get();
@@ -12,7 +19,7 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
     let tab = f.tab.get().min(levels.len() - 1);
     let q = f.query.get().trim().to_lowercase();
     let source = segmented_bar(
-        [(t().logs.app_events, false), (t().logs.core_logs, true)]
+        [(t().logs.core_logs, true), (t().logs.app_events, false)]
             .into_iter()
             .map(|(label, value)| {
                 segment_button(label, core == value, true, move || {
@@ -24,6 +31,11 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
             })
             .collect(),
     );
+    let clear_label = if core {
+        t().logs.clear_core
+    } else {
+        t().logs.clear_events
+    };
     let mut controls = view().gap_3().child(
         view()
             .flex_row()
@@ -34,7 +46,10 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
             .child(f.tabs(levels))
             .child(f.search(t().logs.search))
             .child(compact(t().logs.export, true, move || export(i, core)))
-            .child(compact(t().logs.clear, true, session::clear)),
+            .child(compact(clear_label, true, move || {
+                f.page.set(0);
+                clear_logs(Some(core));
+            })),
     );
     let entries: Vec<(u64, &'static str, String)> = if core {
         let s = session::status();
@@ -103,6 +118,7 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
                 .py(px(7.))
                 .child(
                     text(crate::traffic::clock(time))
+                        .tabular_nums()
                         .w(px(64.))
                         .text_size(px(TEXT_SMALL))
                         .text_color(rgb(muted())),
@@ -123,11 +139,12 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
             v.child(blank_state(Page::Logs, t().common.no_records))
         })
         .when(total > limit, |v| {
-            v.child(
+            v.child(divider()).child(
                 view()
                     .flex_row()
                     .justify_between()
                     .items_center()
+                    .pt_2()
                     .child(subtle(t().common.showing(limit, total)))
                     .child(compact(t().common.show_more, true, move || {
                         f.page.set(f.page.get_untracked() + 1)
@@ -138,9 +155,11 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
         view()
             .flex_1()
             .rounded(px(CARD_RADIUS))
+            .border_curve(BorderCurve::Continuous)
             .bg(rgb(surface()))
             .border_1()
-            .border_color(rgb(edge()))
+            .border_color(card_edge())
+            .shadow(card_shadow())
             .overflow_hidden()
             .child(scroll().flex_1().child(list)),
     )
