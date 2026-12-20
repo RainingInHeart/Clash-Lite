@@ -27,7 +27,7 @@ pub(super) const TEXT_SMALL: f32 = 13.;
 pub(super) const TEXT_BODY: f32 = 14.;
 /// Section and card headings.
 pub(super) const TEXT_TITLE: f32 = 15.5;
-pub(super) const TEXT_PAGE: f32 = 21.;
+pub(super) const TEXT_PAGE: f32 = 22.;
 
 pub(super) fn tone(night: u32, day: u32) -> u32 {
     if dark() { night } else { day }
@@ -1311,12 +1311,13 @@ pub(super) fn nav_button(
         .h(px(34.))
         .rounded(px(CONTROL_RADIUS))
         .border_curve(BorderCurve::Continuous)
-        .when(selected, |b| {
-            b.bg(rgb(active_bg))
-                .border_1()
-                .border_color(card_edge())
-                .shadow(thumb_shadow())
+        .border_1()
+        .border_color(if selected {
+            card_edge()
+        } else {
+            rgba(0x00000000)
         })
+        .when(selected, |b| b.bg(rgb(active_bg)).shadow(thumb_shadow()))
         .transition()
         .duration(MOTION_FAST)
         .text_color(rgb(if selected { ink() } else { muted() }))
@@ -1329,7 +1330,7 @@ pub(super) fn nav_button(
                 view()
                     .absolute()
                     .left(px(5.))
-                    .top(px(10.))
+                    .top(px(9.))
                     .w(px(2.5))
                     .h(px(14.))
                     .rounded(px(PILL_RADIUS))

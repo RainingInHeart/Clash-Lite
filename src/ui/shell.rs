@@ -160,7 +160,7 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
                 text(title)
                     .number_of_lines(1)
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(22.))
+                    .text_size(px(TEXT_PAGE))
                     .letter_spacing(px(-0.4))
                     .text_color(rgb(ink())),
             )
@@ -185,6 +185,7 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
                                     .bg(rgb(control()))
                                     .border_1()
                                     .border_color(card_edge())
+                                    .text_color(rgb(muted()))
                                     .transition()
                                     .duration(MOTION_FAST)
                                     .hover(move |st| st.bg(rgb(hover)).text_color(rgb(ink())))
@@ -194,8 +195,7 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
                                         text(s)
                                             .number_of_lines(1)
                                             .text_size(px(TEXT_CAPTION))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(muted())),
+                                            .font_weight(FontWeight::MEDIUM),
                                     ),
                             )
                         } else {
@@ -306,39 +306,41 @@ pub(super) fn shell(
             .child(make_toggle())
             .child(view().flex_1());
         #[cfg(not(target_os = "macos"))]
-        let rail_header = dynamic(move || {
-            let w = sidebar_anim.width.get();
-            let small = sidebar_anim.shown_small.get();
-            view()
-                .w(px(w))
-                .h_full()
-                .flex_row()
-                .items_center()
-                .overflow_hidden()
-                .when(small, |v| v.justify_center().px(px(6.)).gap(px(4.)))
-                // 23px padding + 20px logo / 2 = 33px, matching the nav icon column axis.
-                .when(!small, |v| v.pl(px(23.)).pr(px(12.)).gap_2())
-                .child(
-                    view().flex_shrink_0().text_color(rgb(accent())).child(
-                        svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
-                            .w(px(20.))
-                            .h(px(20.)),
-                    ),
-                )
-                .when(!small, |v| {
-                    v.child(
-                        text("Clash Lite")
-                            .number_of_lines(1)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_size(px(TEXT_SMALL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .letter_spacing(px(-0.2))
-                            .text_color(rgb(ink())),
+        let rail_header = view()
+            .w(move || px(sidebar_anim.width.get()))
+            .h_full()
+            .overflow_hidden()
+            .child(dynamic(move || {
+                let small = sidebar_anim.shown_small.get();
+                view()
+                    .w_full()
+                    .h_full()
+                    .flex_row()
+                    .items_center()
+                    .when(small, |v| v.justify_center().px(px(6.)).gap(px(4.)))
+                    // 23px padding + 20px logo / 2 = 33px, matching the nav icon column axis.
+                    .when(!small, |v| v.pl(px(23.)).pr(px(12.)).gap_2())
+                    .child(
+                        view().flex_shrink_0().text_color(rgb(accent())).child(
+                            svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
+                                .w(px(20.))
+                                .h(px(20.)),
+                        ),
                     )
-                })
-                .child(view().flex_shrink_0().child(make_toggle()))
-        });
+                    .when(!small, |v| {
+                        v.child(
+                            text("Clash Lite")
+                                .number_of_lines(1)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .letter_spacing(px(-0.2))
+                                .text_color(rgb(ink())),
+                        )
+                    })
+                    .child(view().flex_shrink_0().child(make_toggle()))
+            }));
         #[cfg(not(target_os = "macos"))]
         let top_bar = title_bar()
             .test_id("content-title-bar")
@@ -587,7 +589,21 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
     button()
         .cursor_pointer()
         .accessibility_label(full_label.clone())
-        .tooltip(full_label)
+        .tooltip(
+            view()
+                .px_2()
+                .py_1()
+                .rounded(px(CHIP_RADIUS))
+                .bg(rgb(surface_elevated()))
+                .border_1()
+                .border_color(card_edge())
+                .shadow(thumb_shadow())
+                .child(
+                    text(full_label)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(rgb(ink())),
+                ),
+        )
         .on_press(move || {
             if page.get_untracked() != Page::Home {
                 navigate(page, Page::Home);
@@ -673,7 +689,8 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
                         .items_center()
                         .gap(px(2.))
                         .min_w(px(0.))
-                        .child(symbol(icon, 10., tint))
+                        .overflow_hidden()
+                        .child(view().flex_shrink_0().child(symbol(icon, 10., tint)))
                         .child(
                             text(move || {
                                 let _ = home_tick.get();
@@ -682,6 +699,7 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
                             })
                             .tabular_nums()
                             .number_of_lines(1)
+                            .truncate()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(muted())),
