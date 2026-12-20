@@ -3,6 +3,61 @@
 use super::*;
 use crate::routing::{BEHAVIORS, Custom, FORMATS, GROUP_KINDS, Group, KINDS, RuleSet};
 
+const ROUTE_ICON: &str = include_str!("../../../assets/ui/route.svg");
+const ARROW_RIGHT_ICON: &str = include_str!("../../../assets/ui/arrow-right.svg");
+const REFRESH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>"#;
+const TRASH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>"#;
+const LAYERS_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>"#;
+
+fn tip(label: impl Into<String>) -> View {
+    view()
+        .px_2()
+        .py_1()
+        .rounded(px(CHIP_RADIUS))
+        .bg(rgb(surface_elevated()))
+        .border_1()
+        .border_color(card_edge())
+        .shadow(thumb_shadow())
+        .child(
+            text(label.into())
+                .text_size(px(TEXT_CAPTION))
+                .text_color(rgb(ink())),
+        )
+}
+
+fn inline_badge(label: impl Into<String>, color: u32) -> View {
+    view()
+        .flex_shrink_0()
+        .justify_center()
+        .child(semantic_badge(label, color))
+}
+
+fn target_color(target: &str) -> u32 {
+    let upper = target.trim().to_ascii_uppercase();
+    if upper == "DIRECT" || upper.starts_with("DIRECT") {
+        mint()
+    } else if upper == "REJECT" || upper.starts_with("REJECT") {
+        danger_color()
+    } else {
+        accent()
+    }
+}
+
+fn kind_color(kind: &str) -> u32 {
+    let upper = kind.trim().to_ascii_uppercase();
+    if upper.starts_with("PROCESS") {
+        accent()
+    } else if upper.starts_with("DOMAIN") || upper == "GEOSITE" {
+        upload_tint()
+    } else if upper.starts_with("IP-") || upper == "GEOIP" {
+        warn_color()
+    } else if upper == "RULE-SET" {
+        mint()
+    } else {
+        muted()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::ui) struct CustomForm {
     kind: Signal<String>,
@@ -21,6 +76,7 @@ pub(in crate::ui) struct CustomForm {
     interval: Signal<String>,
     error: Signal<String>,
 }
+
 impl CustomForm {
     pub(in crate::ui) fn new() -> Self {
         Self {
@@ -48,6 +104,7 @@ struct Lists {
     rule_sets: Vec<RuleSet>,
     groups: Vec<Group>,
 }
+
 impl Lists {
     fn active() -> Option<Self> {
         let s = session::status();
@@ -121,79 +178,123 @@ pub(in crate::ui) fn rules_card(i: Inputs, ready: bool) -> impl IntoElement {
     let Some(lists) = Lists::active() else {
         return view().into_element();
     };
-    let mut rows = view().gap_1();
+    let row_hover = tone(0x1e212a, 0xf4f6fa);
+    let mut rows = view().gap(px(2.));
     for (k, rule) in lists.rules.iter().enumerate() {
         rows = rows.child(divider()).child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .py_1()
+                .px_2()
+                .mx(px(-8.))
+                .py(px(8.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_curve(BorderCurve::Continuous)
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(rgb(row_hover)))
                 .child(
-                    text(format!("{},{}  →  {}", rule.kind, rule.value, rule.target))
-                        .flex_1()
-                        .number_of_lines(2),
+                    text((k + 1).to_string())
+                        .tabular_nums()
+                        .min_w(px(24.))
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(rgb(faint())),
                 )
-                .child(compact(t().common.remove, ready, move || {
-                    if let Some(mut l) = Lists::active() {
-                        if k < l.rules.len() {
-                            l.rules.remove(k);
+                .child(inline_badge(rule.kind.as_str(), kind_color(&rule.kind)))
+                .child(
+                    text(rule.value.clone())
+                        .flex_1()
+                        .min_w(px(0.))
+                        .number_of_lines(1)
+                        .font_family(nsh_core::element::FONT_MONO)
+                        .text_size(px(TEXT_SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ink())),
+                )
+                .child(symbol(ARROW_RIGHT_ICON, 13., faint()))
+                .child(inline_badge(
+                    rule.target.as_str(),
+                    target_color(&rule.target),
+                ))
+                .child(
+                    icon_action_btn(TRASH_ICON, ready, move || {
+                        if let Some(mut l) = Lists::active() {
+                            if k < l.rules.len() {
+                                l.rules.remove(k);
+                            }
+                            l.save();
                         }
-                        l.save();
-                    }
-                })),
+                    })
+                    .accessibility_label(t().common.remove)
+                    .tooltip(tip(t().common.remove)),
+                ),
         );
     }
-    let rule_form = view()
+
+    let rule_form = toolbar_tray(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(choice(c.kind, plain(&KINDS), str::to_owned).w(px(188.)))
+            .child(
+                view()
+                    .min_w(px(180.))
+                    .flex_1()
+                    .flex_row()
+                    .child(field(c.value, ct.value)),
+            )
+            .child(
+                choice(c.target, targets(), |v| {
+                    if v.is_empty() {
+                        t().rules.choose_target.into()
+                    } else {
+                        v.to_owned()
+                    }
+                })
+                .searchable(true)
+                .w(px(180.)),
+            )
+            .child(primary_action(ct.add, ready, move || {
+                let rule = Custom {
+                    kind: c.kind.get_untracked(),
+                    value: c.value.get_untracked().trim().to_owned(),
+                    target: c.target.get_untracked(),
+                };
+                if rule.value.is_empty() || rule.target.is_empty() {
+                    c.error.set(t().rules.missing_fields.into());
+                    return;
+                }
+                let Some(mut l) = Lists::active() else {
+                    return;
+                };
+                c.error.set(String::new());
+                c.value.set(String::new());
+                l.rules.push(rule);
+                l.save();
+            })),
+    );
+
+    let header = view()
         .flex_row()
         .items_center()
-        .flex_wrap()
         .gap_2()
-        .child(choice(c.kind, plain(&KINDS), str::to_owned).w(px(196.)))
-        .child(
-            view()
-                .min_w(px(180.))
-                .flex_1()
-                .flex_row()
-                .child(field(c.value, ct.value)),
-        )
-        .child(
-            choice(c.target, targets(), |v| {
-                if v.is_empty() {
-                    t().rules.choose_target.into()
-                } else {
-                    v.to_owned()
-                }
-            })
-            .searchable(true)
-            .w(px(180.)),
-        )
-        .child(primary_action(ct.add, ready, move || {
-            let rule = Custom {
-                kind: c.kind.get_untracked(),
-                value: c.value.get_untracked().trim().to_owned(),
-                target: c.target.get_untracked(),
-            };
-            if rule.value.is_empty() || rule.target.is_empty() {
-                c.error.set(t().rules.missing_fields.into());
-                return;
-            }
-            let Some(mut l) = Lists::active() else {
-                return;
-            };
-            c.error.set(String::new());
-            c.value.set(String::new());
-            l.rules.push(rule);
-            l.save();
-        }));
+        .child(title(ct.rules_title))
+        .child(inline_badge(lists.rules.len().to_string(), muted()));
+
     card(
         view()
             .gap_3()
-            .child(title(ct.rules_title))
+            .child(header)
             .child(subtle(ct.rules_hint))
             .child(rule_form)
-            .when(lists.rules.is_empty(), |v| v.child(subtle(ct.rules_empty)))
-            .child(rows)
+            .when(lists.rules.is_empty(), |v| {
+                v.child(empty_state_panel(ROUTE_ICON, ct.rules_empty, ct.rules_hint))
+            })
+            .when(!lists.rules.is_empty(), |v| v.child(rows))
             .when(!c.error.get().is_empty(), |v| {
                 v.child(warning(c.error.get()))
             })
@@ -219,169 +320,249 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
         .into_iter()
         .filter(|p| p.kind == ProviderKind::Rule)
         .collect();
-    let provider_status = |p: &crate::proxy::Provider| {
-        let count = gt.rule_count(p.count);
-        let updated = if p.updated.is_empty() {
-            gt.not_downloaded.to_owned()
-        } else {
-            gt.updated(&p.updated)
-        };
-        format!("{count}  ·  {updated}")
+    let total_sets = lists.rule_sets.len()
+        + rule_providers
+            .iter()
+            .filter(|p| !lists.rule_sets.iter().any(|s| s.name == p.name))
+            .count();
+
+    let meta_well = |url: Option<&str>, live: Option<&crate::proxy::Provider>| {
+        let mut line = view().flex_row().items_center().flex_wrap().gap_3();
+        if let Some(p) = live {
+            let has_time = !p.updated.is_empty();
+            let updated = if has_time {
+                gt.updated(&p.updated)
+            } else {
+                gt.not_downloaded.to_owned()
+            };
+            line = line
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(status_dot(if has_time { mint() } else { warn_color() }, 6.))
+                        .child(
+                            text(gt.rule_count(p.count))
+                                .tabular_nums()
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_CAPTION))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ink())),
+                        ),
+                )
+                .child(view().w(px(1.)).h(px(12.)).bg(hairline()))
+                .child(
+                    text(updated)
+                        .tabular_nums()
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(rgb(muted())),
+                );
+        }
+        if let Some(raw_url) = url {
+            if live.is_some() {
+                line = line.child(view().w(px(1.)).h(px(12.)).bg(hairline()));
+            }
+            line = line.child(
+                text(raw_url.to_owned())
+                    .flex_1()
+                    .min_w(px(140.))
+                    .number_of_lines(1)
+                    .truncate()
+                    .font_family(nsh_core::element::FONT_MONO)
+                    .text_size(px(11.5))
+                    .text_color(rgb(faint())),
+            );
+        }
+        metric_well(line).px_3().py_2()
     };
-    let mut sets = view().gap_1();
+
+    let mut sets = view().gap_2();
     for (k, set) in lists.rule_sets.iter().enumerate() {
         let live = rule_providers.iter().find(|p| p.name == set.name);
         let updating = live.is_some_and(|p| busy.as_deref() == Some(p.name.as_str()));
         let remote_name = live.filter(|p| p.vehicle == "HTTP").map(|p| p.name.clone());
-        let status_line = live.map(provider_status);
-        sets = sets.child(divider()).child(
+        sets = sets.child(
             view()
-                .flex_row()
-                .items_center()
+                .p_3()
                 .gap_2()
-                .py_1()
+                .rounded(px(SUBCARD_RADIUS))
+                .border_curve(BorderCurve::Continuous)
+                .bg(rgb(surface_alt()))
+                .border_1()
+                .border_color(hairline())
                 .child(
                     view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(text(set.name.clone()).number_of_lines(1))
-                        .child(subtle(format!(
-                            "{} · {} · {}",
-                            set.behavior, set.format, set.url
-                        ))),
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            text(set.name.clone())
+                                .flex_1()
+                                .min_w(px(0.))
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ink())),
+                        )
+                        .child(inline_badge(set.behavior.as_str(), muted()))
+                        .child(inline_badge(set.format.to_ascii_uppercase(), accent()))
+                        .when_some(remote_name, |v, name| {
+                            v.child(task_action(
+                                t().common.update,
+                                busy.is_none(),
+                                updating,
+                                false,
+                                move || session::update_provider(ProviderKind::Rule, name.clone()),
+                            ))
+                        })
+                        .child(ghost_button(t().common.remove, ready, move || {
+                            if let Some(mut l) = Lists::active() {
+                                if let Some(set) = l.rule_sets.get(k).cloned() {
+                                    l.rule_sets.remove(k);
+                                    // Rules that point at a removed set would fail validation.
+                                    l.rules
+                                        .retain(|r| !(r.kind == "RULE-SET" && r.value == set.name));
+                                }
+                                l.save();
+                            }
+                        })),
                 )
-                .when_some(status_line, |v, status| {
-                    v.child(
-                        text(status)
-                            .tabular_nums()
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(rgb(muted())),
-                    )
-                })
-                .when_some(remote_name, |v, name| {
-                    v.child(task_action(
-                        t().common.update,
-                        busy.is_none(),
-                        updating,
-                        false,
-                        move || session::update_provider(ProviderKind::Rule, name.clone()),
-                    ))
-                })
-                .child(compact(t().common.remove, ready, move || {
-                    if let Some(mut l) = Lists::active() {
-                        if let Some(set) = l.rule_sets.get(k).cloned() {
-                            l.rule_sets.remove(k);
-                            // Rules that point at a removed set would fail validation.
-                            l.rules
-                                .retain(|r| !(r.kind == "RULE-SET" && r.value == set.name));
-                        }
-                        l.save();
-                    }
-                })),
+                .child(meta_well(Some(&set.url), live)),
         );
     }
+
     for p in rule_providers
         .iter()
         .filter(|p| !lists.rule_sets.iter().any(|s| s.name == p.name))
     {
-        let status = provider_status(p);
         let updating = busy.as_deref() == Some(p.name.as_str());
         let remote = p.vehicle == "HTTP";
         let name = p.name.clone();
-        sets = sets.child(divider()).child(
+        sets = sets.child(
+            view()
+                .p_3()
+                .gap_2()
+                .rounded(px(SUBCARD_RADIUS))
+                .border_curve(BorderCurve::Continuous)
+                .bg(rgb(surface_alt()))
+                .border_1()
+                .border_color(hairline())
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(inline_badge(gt.rule_provider, accent()))
+                        .child(
+                            text(p.name.clone())
+                                .flex_1()
+                                .min_w(px(0.))
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ink())),
+                        )
+                        .when(!p.vehicle.is_empty(), |v| {
+                            v.child(inline_badge(p.vehicle.as_str(), muted()))
+                        })
+                        .when(remote, |v| {
+                            v.child(task_action(
+                                t().common.update,
+                                busy.is_none(),
+                                updating,
+                                false,
+                                move || session::update_provider(ProviderKind::Rule, name.clone()),
+                            ))
+                        }),
+                )
+                .child(meta_well(None, Some(p))),
+        );
+    }
+
+    if loading_providers {
+        sets = sets.child(metric_well(
             view()
                 .flex_row()
                 .items_center()
-                .gap_3()
-                .py_1()
-                .child(status_badge(gt.rule_provider.into(), muted(), false))
-                .child(text(p.name.clone()).number_of_lines(1).flex_1())
-                .child(
-                    text(status)
-                        .tabular_nums()
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(rgb(muted())),
-                )
-                .when(remote, |v| {
-                    v.child(task_action(
-                        t().common.update,
-                        busy.is_none(),
-                        updating,
-                        false,
-                        move || session::update_provider(ProviderKind::Rule, name.clone()),
-                    ))
-                }),
-        );
+                .gap_2()
+                .child(status_dot(accent(), 6.5).animate_pulse())
+                .child(subtle(gt.providers_loading)),
+        ));
     }
-    if loading_providers {
-        sets = sets
-            .when(!lists.rule_sets.is_empty(), |v| v.child(divider()))
-            .child(subtle(gt.providers_loading));
-    }
-    let set_form = view()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap_2()
-        .child(
-            view()
-                .w(px(140.))
-                .flex_row()
-                .child(field(c.set_name, ct.set_name)),
-        )
-        .child(
-            view()
-                .min_w(px(220.))
-                .flex_1()
-                .flex_row()
-                .child(field(c.set_url, ct.set_url)),
-        )
-        .child(choice(c.behavior, plain(&BEHAVIORS), str::to_owned).w(px(120.)))
-        .child(choice(c.format, plain(&FORMATS), str::to_owned).w(px(96.)))
-        .child(primary_action(ct.add, ready, move || {
-            let set = RuleSet {
-                name: c.set_name.get_untracked().trim().to_owned(),
-                url: c.set_url.get_untracked().trim().to_owned(),
-                behavior: c.behavior.get_untracked(),
-                format: c.format.get_untracked(),
-            };
-            if set.name.is_empty() || set.url.is_empty() {
-                c.error.set(t().rules.missing_fields.into());
-                return;
-            }
-            let Some(mut l) = Lists::active() else {
-                return;
-            };
-            c.error.set(String::new());
-            c.set_name.set(String::new());
-            c.set_url.set(String::new());
-            l.rule_sets.push(set);
-            l.save();
-        }));
+
+    let set_form = toolbar_tray(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                view()
+                    .w(px(140.))
+                    .flex_row()
+                    .child(field(c.set_name, ct.set_name)),
+            )
+            .child(
+                view()
+                    .min_w(px(220.))
+                    .flex_1()
+                    .flex_row()
+                    .child(field(c.set_url, ct.set_url)),
+            )
+            .child(choice(c.behavior, plain(&BEHAVIORS), str::to_owned).w(px(120.)))
+            .child(choice(c.format, plain(&FORMATS), str::to_owned).w(px(96.)))
+            .child(primary_action(ct.add, ready, move || {
+                let set = RuleSet {
+                    name: c.set_name.get_untracked().trim().to_owned(),
+                    url: c.set_url.get_untracked().trim().to_owned(),
+                    behavior: c.behavior.get_untracked(),
+                    format: c.format.get_untracked(),
+                };
+                if set.name.is_empty() || set.url.is_empty() {
+                    c.error.set(t().rules.missing_fields.into());
+                    return;
+                }
+                let Some(mut l) = Lists::active() else {
+                    return;
+                };
+                c.error.set(String::new());
+                c.set_name.set(String::new());
+                c.set_url.set(String::new());
+                l.rule_sets.push(set);
+                l.save();
+            })),
+    );
+
     let header = view()
         .flex_row()
         .items_center()
         .gap_2()
         .child(title(ct.sets_title))
+        .child(inline_badge(total_sets.to_string(), muted()))
         .child(view().flex_1())
         .when(running, |v| {
-            v.child(compact(
-                gt.reload,
-                busy.is_none(),
-                session::reload_providers,
-            ))
+            v.child(
+                icon_action_btn(REFRESH_ICON, busy.is_none(), session::reload_providers)
+                    .accessibility_label(gt.reload)
+                    .tooltip(tip(gt.reload)),
+            )
         });
+
+    let is_empty = lists.rule_sets.is_empty() && rule_providers.is_empty() && !loading_providers;
+
     card(
         view()
             .gap_3()
             .child(header)
             .child(subtle(ct.sets_hint))
             .child(set_form)
-            .when(
-                lists.rule_sets.is_empty() && rule_providers.is_empty() && !loading_providers,
-                |v| v.child(subtle(ct.sets_empty)),
-            )
-            .child(sets)
+            .when(is_empty, |v| {
+                v.child(empty_state_panel(LAYERS_ICON, ct.sets_empty, ct.sets_hint))
+            })
+            .when(!is_empty, |v| v.child(sets))
             .when(!c.error.get().is_empty(), |v| {
                 v.child(warning(c.error.get()))
             })
@@ -421,6 +602,7 @@ pub(in crate::ui) fn groups_card(i: Inputs) -> impl IntoElement {
     let ct = &t().custom;
     let s = session::status();
     let ready = !s.library.busy;
+    let row_hover = tone(0x1e212a, 0xf4f6fa);
     let Some(lists) = Lists::active() else {
         return view().into_element();
     };
@@ -430,6 +612,7 @@ pub(in crate::ui) fn groups_card(i: Inputs) -> impl IntoElement {
             .items_center()
             .gap_2()
             .child(title(ct.groups_title))
+            .child(inline_badge(lists.groups.len().to_string(), muted()))
             .child(view().flex_1())
             .child(action(ct.new_group, ready, move || open_group(c, None))),
     );
@@ -441,17 +624,43 @@ pub(in crate::ui) fn groups_card(i: Inputs) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .py_1()
+                .px_2()
+                .mx(px(-8.))
+                .py(px(7.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_curve(BorderCurve::Continuous)
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(rgb(row_hover)))
                 .child(
                     view()
                         .flex_1()
-                        .child(text(g.name.clone()).number_of_lines(1))
-                        .child(subtle(format!("{} · {}", g.kind, g.members.join(", ")))),
+                        .min_w(px(0.))
+                        .gap(px(3.))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(g.name.clone())
+                                        .number_of_lines(1)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ink())),
+                                )
+                                .child(inline_badge(g.kind.as_str(), accent())),
+                        )
+                        .child(
+                            text(g.members.join(", "))
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(rgb(muted())),
+                        ),
                 )
-                .child(compact(t().common.edit, ready, move || {
+                .child(ghost_button(t().common.edit, ready, move || {
                     open_group(c, Some((k, &edit)))
                 }))
-                .child(compact(t().common.remove, ready, move || {
+                .child(ghost_button(t().common.remove, ready, move || {
                     if let Some(mut l) = Lists::active() {
                         if let Some(g) = l.groups.get(k).cloned() {
                             l.groups.remove(k);
@@ -530,13 +739,13 @@ fn group_editor(c: CustomForm, editing: Option<usize>, ready: bool) -> impl Into
                     ),
             )
         })
-        .child(subtle(ct.members(chosen.len())))
-        .child(chips)
+        .child(eyebrow_label(ct.members(chosen.len())))
+        .child(metric_well(chips))
         .when(!c.error.get().is_empty(), |v| {
             v.child(warning(c.error.get()))
         })
         .child(dialog_footer(vec![
-            action(t().common.cancel, true, move || c.group.set(None)).into_element(),
+            ghost_button(t().common.cancel, true, move || c.group.set(None)).into_element(),
             primary_action(t().rules.save, ready, move || {
                 let group = Group {
                     name: c.group_name.get_untracked().trim().to_owned(),

@@ -1,8 +1,64 @@
 use super::*;
+
+const ROUTE_ICON: &str = include_str!("../../../assets/ui/route.svg");
+const ARROW_RIGHT_ICON: &str = include_str!("../../../assets/ui/arrow-right.svg");
+const REFRESH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>"#;
+const LOADER_ICON: &str = include_str!("../../../assets/ui/loader-circle.svg");
+
+fn tip(label: impl Into<String>) -> View {
+    view()
+        .px_2()
+        .py_1()
+        .rounded(px(CHIP_RADIUS))
+        .bg(rgb(surface_elevated()))
+        .border_1()
+        .border_color(card_edge())
+        .shadow(thumb_shadow())
+        .child(
+            text(label.into())
+                .text_size(px(TEXT_CAPTION))
+                .text_color(rgb(ink())),
+        )
+}
+
+fn inline_badge(label: impl Into<String>, color: u32) -> View {
+    view()
+        .flex_shrink_0()
+        .justify_center()
+        .child(semantic_badge(label, color))
+}
+
+fn target_color(dest: &str) -> u32 {
+    let upper = dest.trim().to_ascii_uppercase();
+    if upper == "DIRECT" || upper.starts_with("DIRECT") {
+        mint()
+    } else if upper == "REJECT" || upper.starts_with("REJECT") {
+        danger_color()
+    } else {
+        accent()
+    }
+}
+
+fn kind_color(kind: &str) -> u32 {
+    let upper = kind.trim().to_ascii_uppercase();
+    if upper.starts_with("PROCESS") {
+        accent()
+    } else if upper.starts_with("DOMAIN") || upper == "GEOSITE" {
+        upload_tint()
+    } else if upper.starts_with("IP-") || upper == "GEOIP" {
+        warn_color()
+    } else if upper == "RULE-SET" {
+        mint()
+    } else {
+        muted()
+    }
+}
+
 fn is_website(name: &str) -> bool {
     name == crate::routing::GITHUB
         || (!name.to_ascii_lowercase().ends_with(".exe") && crate::routing::domain(name).is_some())
 }
+
 fn website_target(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -15,6 +71,7 @@ fn website_target(input: &str) -> Option<String> {
         .then(|| crate::routing::domain(trimmed))
         .flatten()
 }
+
 fn rule_target(rule: &crate::routing::Rule) -> String {
     let mut parts = rule.line.split(',').map(str::trim);
     let index = if matches!(
@@ -31,6 +88,7 @@ fn rule_target(rule: &crate::routing::Rule) -> String {
     };
     parts.nth(index).unwrap_or_default().to_owned()
 }
+
 impl Inputs {
     pub(super) fn edit_app(self, exe: &str) {
         self.rules_view.set(0);
@@ -43,15 +101,24 @@ impl Inputs {
         self.route_open.set(true);
     }
 }
-fn app_row(i: Inputs, app: &apps::Application) -> impl IntoElement {
+
+fn app_row(i: Inputs, app: &apps::Application) -> View {
     let exe = app.exe.clone();
     let has_label = !app.label.is_empty() && !app.label.eq_ignore_ascii_case(&exe);
+    let row_hover = tone(0x1e212a, 0xf4f6fa);
     view()
         .flex_row()
-        .gap_2()
-        .py(px(6.))
+        .gap_3()
+        .px_2()
+        .mx(px(-8.))
+        .py(px(7.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_curve(BorderCurve::Continuous)
         .items_center()
-        .child(icons::mark(i, &exe, &app.shortcut, "", 20.))
+        .transition()
+        .duration(MOTION_FAST)
+        .hover(move |s| s.bg(rgb(row_hover)))
+        .child(icons::mark(i, &exe, &app.shortcut, "", 22.))
         .child(
             view()
                 .flex_row()
@@ -66,6 +133,8 @@ fn app_row(i: Inputs, app: &apps::Application) -> impl IntoElement {
                         exe.clone()
                     })
                     .text_size(px(TEXT_SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(ink()))
                     .number_of_lines(1)
                     .flex_shrink(1.),
                 )
@@ -76,27 +145,37 @@ fn app_row(i: Inputs, app: &apps::Application) -> impl IntoElement {
                             .text_color(rgb(faint()))
                             .number_of_lines(1),
                     )
+                })
+                .when(app.running, |v| {
+                    v.child(
+                        view()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .pl_1()
+                            .child(status_dot(mint(), 6.))
+                            .child(
+                                text(t().rules.running)
+                                    .number_of_lines(1)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(faint())),
+                            ),
+                    )
                 }),
         )
-        .child(status_badge(
-            if app.running {
-                t().rules.running
-            } else {
-                t().rules.installed
-            }
-            .into(),
-            if app.running { mint() } else { muted() },
-            app.running,
-        ))
-        .child(compact(t().rules.set_route, true, move || {
+        .child(ghost_button(t().rules.set_route, true, move || {
             i.edit_app(&exe);
             i.site.set(false);
             i.target.set(String::new());
         }))
 }
+
 fn save(op: Operation) {
     session::send(Message::Subscription(op));
 }
+
 pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let s = session::status();
     let f = i.rules;
@@ -176,16 +255,21 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .find(|a| a.exe.eq_ignore_ascii_case(&i.process.get()))
         && !app.parents.is_empty()
     {
-        parents = parents.child(subtle(r.parents));
+        parents = parents.child(eyebrow_label(r.parents));
         for parent in &app.parents {
             let exe = parent.clone();
-            parents = parents.child(action(parent, ready, move || i.edit_app(&exe)));
+            parents = parents.child(ghost_button(parent, ready, move || i.edit_app(&exe)));
         }
     }
     let editor = view()
         .gap_3()
         .when_some(editing.clone(), |v, rule| {
-            v.child(title(r.retarget_title)).child(subtle(rule.line))
+            v.child(title(r.retarget_title)).child(metric_well(
+                text(rule.line)
+                    .font_family(nsh_core::element::FONT_MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(muted())),
+            ))
         })
         .when(editing.is_none(), |v| v.child(title(r.editor_title)))
         .child(
@@ -297,50 +381,79 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .accessibility_label(r.add),
         )
         .child(view().flex_1())
-        .child(status_badge(
+        .child(inline_badge(
             r.summary(&profile.name, count, rules.len()),
             muted(),
-            false,
         ));
-    let filters = view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .flex_wrap()
-        .child(f.search(r.search))
-        .child(segmented_bar(
-            filter_tabs
-                .into_iter()
-                .map(|(k, label)| {
-                    segment_button(label, tab == k, true, move || {
-                        f.tab.set(k);
-                        f.page.set(0);
+
+    let scanning = i.scanning.get();
+    let refresh_btn: AnyElement = if scanning {
+        button()
+            .disabled(true)
+            .w(px(BTN_H))
+            .h(px(BTN_H))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(CONTROL_RADIUS))
+            .border_curve(BorderCurve::Continuous)
+            .border_1()
+            .border_color(control_edge())
+            .bg(rgb(control()))
+            .opacity(DISABLED_OPACITY)
+            .accessibility_label(t().common.loading)
+            .child(
+                svg(nsh_core::element::ImageSrc::svg_markup(LOADER_ICON))
+                    .w(px(15.))
+                    .h(px(15.))
+                    .text_color(rgb(accent()))
+                    .animate_spin(),
+            )
+            .into_element()
+    } else {
+        icon_action_btn(REFRESH_ICON, true, move || {
+            i.scan_apps();
+            refresh(Page::Rules);
+        })
+        .accessibility_label(t().common.refresh)
+        .tooltip(tip(t().common.refresh))
+        .into_element()
+    };
+
+    let filters = toolbar_tray(
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(f.search(r.search))
+            .child(segmented_bar(
+                filter_tabs
+                    .into_iter()
+                    .map(|(k, label)| {
+                        segment_button(label, tab == k, true, move || {
+                            f.tab.set(k);
+                            f.page.set(0);
+                        })
+                        .into_element()
                     })
-                    .into_element()
-                })
-                .collect(),
-        ))
-        .child(compact(
-            if i.scanning.get() {
-                t().common.loading
-            } else {
-                t().common.refresh
-            },
-            !i.scanning.get(),
-            move || {
-                i.scan_apps();
-                refresh(Page::Rules);
-            },
-        ))
-        .child(compact(r.pick_app, ready, move || {
-            run_task(i.owner, async move {
-                if let Ok(Some(path)) = file_dialog().title(r.pick_app_title).open_file().await
-                    && let Some(name) = path.file_name().and_then(|s| s.to_str())
-                {
-                    i.edit_app(name);
-                }
-            });
-        }));
+                    .collect(),
+            ))
+            .child(view().w(px(1.)).h(px(20.)).bg(hairline()))
+            .child(refresh_btn)
+            .child(ghost_button(r.pick_app, ready, move || {
+                run_task(i.owner, async move {
+                    if let Ok(Some(path)) = file_dialog().title(r.pick_app_title).open_file().await
+                        && let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    {
+                        i.edit_app(name);
+                    }
+                });
+            })),
+    );
+
+    let row_hover = tone(0x1e212a, 0xf4f6fa);
     out = out
         .p_5()
         .rounded(px(CARD_RADIUS))
@@ -348,6 +461,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         .bg(rgb(surface()))
         .border_1()
         .border_color(card_edge())
+        .border_t_color(card_top_edge())
         .shadow(card_shadow())
         .gap_3()
         .child(header)
@@ -357,9 +471,22 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 v.child(
                     view()
                         .flex_row()
-                        .gap_2()
+                        .gap_3()
                         .items_center()
-                        .child(warning(r.rule_mode_only))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(SUBCARD_RADIUS))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(rgb(warn_soft()))
+                        .border_1()
+                        .border_color(rgb(warn_edge()))
+                        .child(status_dot(warn_color(), 6.5))
+                        .child(
+                            text(r.rule_mode_only)
+                                .flex_1()
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(rgb(warn_color())),
+                        )
                         .child(action(r.switch_rule_mode, ready, || {
                             session::send(Message::Proxy(crate::proxy::Request::Mode(
                                 crate::proxy::ProxyMode::Rule,
@@ -376,6 +503,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 i.route_open.set(false)
             }))
         });
+
     let list = out.child(dynamic(move || {
         enum Entry<'a> {
             Custom { site: bool, name: String },
@@ -412,6 +540,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                                 text(host)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(TEXT_SMALL))
+                                    .text_color(rgb(ink()))
                                     .number_of_lines(1),
                             )
                             .child(
@@ -527,17 +656,13 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             } else {
                 paths.get(&exe.to_lowercase()).copied().unwrap_or_default()
             };
-            let arrow = || {
-                symbol(
-                    include_str!("../../../assets/ui/arrow-right.svg"),
-                    14.,
-                    muted(),
-                )
-            };
+            let arrow = || symbol(ARROW_RIGHT_ICON, 13., faint());
             let name_text = |v: &str| {
                 text(v.to_owned())
                     .number_of_lines(1)
                     .flex_shrink(1.)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(ink()))
                     .text_size(px(TEXT_SMALL))
             };
             let mut content = view()
@@ -555,14 +680,14 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 .cloned()
                 .unwrap_or_default();
                 content = content
-                    .child(tag(
+                    .child(inline_badge(
                         if *website { r.kind_site } else { r.kind_app },
                         muted(),
                     ))
-                    .when(!website, |v| v.child(icons::mark(i, exe, path, "", 18.)))
+                    .when(!website, |v| v.child(icons::mark(i, exe, path, "", 19.)))
                     .child(name_text(name))
                     .child(arrow())
-                    .child(tag(dest, accent()));
+                    .child(inline_badge(dest.clone(), target_color(&dest)));
             } else if let Some(rule) = rule {
                 let parts: Vec<&str> = rule.line.split(',').map(str::trim).collect();
                 let kind = parts.first().copied().unwrap_or_default();
@@ -578,24 +703,33 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                     .child(
                         text(rule.index.to_string())
                             .tabular_nums()
-                            .min_w(px(26.))
+                            .min_w(px(28.))
                             .text_size(px(TEXT_CAPTION))
                             .text_color(rgb(faint())),
                     )
-                    .child(tag(kind, muted()))
+                    .child(inline_badge(kind, kind_color(kind)))
                     .when(rule.process().is_some(), |v| {
-                        v.child(icons::mark(i, exe, path, "", 18.))
+                        v.child(icons::mark(i, exe, path, "", 19.))
                     })
                     .when(!value.is_empty(), |v| v.child(name_text(value)))
                     .child(arrow())
-                    .child(tag(dest, accent()))
-                    .when(changed.is_some(), |v| v.child(tag(r.custom, warn_color())));
+                    .child(inline_badge(dest.clone(), target_color(&dest)))
+                    .when(changed.is_some(), |v| {
+                        v.child(inline_badge(r.custom, warn_color()))
+                    });
             }
             let mut row = view()
                 .flex_row()
                 .gap_2()
-                .py(px(6.))
+                .px_2()
+                .mx(px(-8.))
+                .py(px(7.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_curve(BorderCurve::Continuous)
                 .items_center()
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(rgb(row_hover)))
                 .child(content);
             if let Some((website, name)) = custom {
                 let dest = if website {
@@ -607,12 +741,12 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 .unwrap_or_default();
                 let key = name.clone();
                 row = row
-                    .child(compact(t().common.edit, ready, move || {
+                    .child(ghost_button(t().common.edit, ready, move || {
                         i.edit_app(&key);
                         i.site.set(website);
                         i.target.set(dest.clone());
                     }))
-                    .child(compact(t().common.remove, ready, move || {
+                    .child(ghost_button(t().common.remove, ready, move || {
                         save(if website {
                             Operation::Site {
                                 id,
@@ -635,7 +769,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                         .get(&name)
                         .cloned()
                         .unwrap_or_else(|| rule_target(r));
-                    row = row.child(compact(t().rules.apply, ready, move || {
+                    row = row.child(ghost_button(t().rules.apply, ready, move || {
                         i.edit_app(&name);
                         i.target.set(dest.clone());
                     }));
@@ -645,14 +779,14 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                         .target(r)
                         .map(str::to_owned)
                         .unwrap_or_else(|| rule_target(r));
-                    row = row.child(compact(t().rules.retarget, ready, move || {
+                    row = row.child(ghost_button(t().rules.retarget, ready, move || {
                         i.edit_app("");
                         i.target.set(dest.clone());
                         i.retarget.set(Some(rule.clone()));
                     }));
                     if routes.target(r).is_some() {
                         let rule = (*r).clone();
-                        row = row.child(compact(t().common.restore, ready, move || {
+                        row = row.child(ghost_button(t().common.restore, ready, move || {
                             save(Operation::Retarget {
                                 id,
                                 rule: rule.clone(),
@@ -665,7 +799,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             list = list.child(divider()).child(row);
         }
         list.when(total == 0 && site_cta.is_none(), |v| {
-            v.child(subtle(t().common.no_records))
+            v.child(empty_state_panel(ROUTE_ICON, t().common.no_records, ""))
         })
         .when(total > limit, |v| {
             v.child(divider()).child(
@@ -675,7 +809,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                     .items_center()
                     .pt_2()
                     .child(subtle(t().common.showing(limit, total)))
-                    .child(compact(t().common.show_more, true, move || {
+                    .child(ghost_button(t().common.show_more, true, move || {
                         f.page.set(f.page.get_untracked() + 1)
                     })),
             )
@@ -685,31 +819,31 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         return view().gap_4().child(tabs).child(list);
     }
     // Wide windows edit beside the list instead of covering it with a dialog.
-    let side = if i.route_open.get() {
-        card(
-            editor
-                .unwrap_or_else(view)
-                .child(compact(t().common.cancel, true, move || {
-                    i.route_open.set(false)
-                })),
-        )
-    } else {
-        card(
-            view()
-                .gap_3()
-                .child(title(r.editor_title))
-                .child(subtle(if s.phase == Phase::Running {
-                    r.hint_running
-                } else {
-                    r.hint_idle
-                }))
-                .child(primary_action(r.add, ready, move || {
-                    let q = f.query.get_untracked();
-                    i.edit_app(q.trim());
-                    i.manual_route.set(true);
-                })),
-        )
-    };
+    let side =
+        if i.route_open.get() {
+            card(editor.unwrap_or_else(view).child(ghost_button(
+                t().common.cancel,
+                true,
+                move || i.route_open.set(false),
+            )))
+        } else {
+            card(
+                view()
+                    .gap_3()
+                    .child(eyebrow_label(r.title))
+                    .child(title(r.editor_title))
+                    .child(subtle(if s.phase == Phase::Running {
+                        r.hint_running
+                    } else {
+                        r.hint_idle
+                    }))
+                    .child(primary_action(r.add, ready, move || {
+                        let q = f.query.get_untracked();
+                        i.edit_app(q.trim());
+                        i.manual_route.set(true);
+                    })),
+            )
+        };
     view().gap_4().child(tabs).child(
         view()
             .flex_row()
