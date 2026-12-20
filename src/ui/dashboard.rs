@@ -5,6 +5,14 @@ use crate::service::Status;
 
 const LOADER_ICON: &str = include_str!("../../assets/ui/loader-circle.svg");
 
+fn exit_delay_color(ms: u64) -> u32 {
+    match ms {
+        1..=149 => mint(),
+        150..=399 => warn_color(),
+        _ => tone(0xd98080, 0xb84c54),
+    }
+}
+
 pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl IntoElement {
     let close = move || state.set(None);
     let save = move |layout| {
@@ -12,13 +20,15 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
         session::send(Message::Set(Change::Dashboard(layout)));
     };
     let d = &t().dashboard;
-    let mut options = view()
-        .test_id("card-options")
-        .child(title(d.customize))
-        .child(subtle(d.customize_hint));
+    let mut switches = view().gap_1();
+    let mut first = true;
     macro_rules! option {
         ($label:expr,$key:ident) => {
-            options = options.child(setting_switch($label, draft.$key, true, move || {
+            if !first {
+                switches = switches.child(divider());
+            }
+            first = false;
+            switches = switches.child(setting_switch($label, draft.$key, true, move || {
                 if let Some(mut layout) = state.get_untracked() {
                     layout.$key = !layout.$key;
                     save(layout);
@@ -32,17 +42,30 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
     option!(d.ip, ip);
     option!(d.sites, sites);
     option!(d.protection, protection);
+    let options = view()
+        .test_id("card-options")
+        .gap_3()
+        .child(
+            view()
+                .gap_1()
+                .child(title(d.customize))
+                .child(subtle(d.customize_hint)),
+        )
+        .child(metric_well(switches));
     modal_shell(
         420.,
         None,
         true,
         close,
-        options.child(divider()).child(
+        options.child(
             view()
                 .flex_row()
+                .items_center()
                 .gap_2()
-                .pt_3()
-                .child(action(d.reset, true, move || save(Dashboard::default())))
+                .pt_1()
+                .child(ghost_button(d.reset, true, move || {
+                    save(Dashboard::default())
+                }))
                 .child(view().flex_1())
                 .child(primary_action(t().common.close, true, close)),
         ),
@@ -57,46 +80,106 @@ pub(super) fn rate(value: u64) -> String {
     }
 }
 
-/// The chart sits in one recessed well with its time axis; live rates and totals
-/// sit cleanly on the card surface beneath a subtle hairline divider.
+/// Header, left-aligned hero download/upload KPIs, recessed sparkline well with
+/// peak scale guide, and a recessed today/month cumulative summary bar.
 fn traffic(page: Signal<Page>, i: Inputs, s: &session::HomeTraffic) -> View {
     let d = &t().dashboard;
     let legend = |color: u32, label: &str| {
         view()
             .flex_row()
             .items_center()
-            .gap(px(6.))
-            .child(status_dot(color, 7.))
+            .gap(px(5.))
+            .child(status_dot(color, 6.))
             .child(
                 text(label.to_owned())
-                    .text_size(px(TEXT_CAPTION))
+                    .text_size(px(11.5))
                     .text_color(rgb(muted())),
             )
     };
-    let chart = if s.samples.is_empty() {
+    let peak = s
+        .samples
+        .iter()
+        .map(|(down, up)| (*down).max(*up))
+        .max()
+        .unwrap_or(0);
+    let chart_body: AnyElement = if s.samples.is_empty() {
         view()
+            .relative()
+            .w_full()
             .h(px(CHART_HEIGHT))
             .items_center()
             .justify_center()
+            .child(
+                view()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(CHART_HEIGHT * 0.5))
+                    .h(px(1.))
+                    .bg(hairline()),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(1.))
+                    .bg(well_edge()),
+            )
             .child(subtle(d.waiting))
             .into_element()
     } else {
         let plot = traffic_plot(&s.samples, edge(), accent(), upload_tint());
         // Live frames rarely repeat. Use the same SVG drawing without retaining
         // each plot in the shared image cache.
-        canvas(nsh_core::svg::drawing(&plot).unwrap_or_default())
+        view()
+            .relative()
             .w_full()
             .h(px(CHART_HEIGHT))
+            .child(
+                canvas(nsh_core::svg::drawing(&plot).unwrap_or_default())
+                    .w_full()
+                    .h(px(CHART_HEIGHT)),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .top(px(0.))
+                    .right(px(0.))
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        text(rate(peak))
+                            .tabular_nums()
+                            .text_size(px(10.5))
+                            .text_color(rgb(faint())),
+                    ),
+            )
+            .when(peak > 0, |v| {
+                v.child(
+                    view()
+                        .absolute()
+                        .top(px(CHART_HEIGHT * 0.5 - 15.))
+                        .right(px(0.))
+                        .pointer_events(PointerEvents::None)
+                        .child(
+                            text(rate(peak / 2))
+                                .tabular_nums()
+                                .text_size(px(10.5))
+                                .text_color(rgb(faint())),
+                        ),
+                )
+            })
             .into_element()
     };
     let axis = |label: String| {
         text(label)
             .tabular_nums()
-            .text_size(px(TEXT_CAPTION))
+            .text_size(px(11.))
             .text_color(rgb(faint()))
     };
-    let plot = inset(
-        view().gap_2().child(chart).child(
+    let chart_well = metric_well(
+        view().gap(px(6.)).child(chart_body).child(
             view()
                 .flex_row()
                 .justify_between()
@@ -105,83 +188,118 @@ fn traffic(page: Signal<Page>, i: Inputs, s: &session::HomeTraffic) -> View {
                 .child(axis(d.now.into())),
         ),
     );
-    let live = |label: &'static str, value: Option<u64>| {
-        figure(
-            label,
-            text(value.map_or("—".into(), rate))
-                .tabular_nums()
-                .into_element(),
-        )
-    };
-    let strip = view()
-        .flex_row()
-        .flex_wrap()
-        .gap_y(px(12.))
-        .pt_1()
-        // Pairs wrap together, so a narrow card shows two rows of two.
-        .child(
-            view()
-                .flex_row()
-                .flex_1()
-                .min_w(px(220.))
-                .child(live(d.live_down, s.rate.map(|r| r.down)))
-                .child(live(d.live_up, s.rate.map(|r| r.up))),
-        )
-        .child(
-            view()
-                .flex_row()
-                .flex_1()
-                .min_w(px(220.))
-                .child(figure(d.today, totals(s.traffic.today)))
-                .child(figure(d.month, totals(s.traffic.month))),
-        );
-    let hover = hover_fill();
-    let history_btn = button()
-        .cursor_pointer()
-        .flex_row()
-        .items_center()
-        .gap(px(3.))
-        .px_2()
-        .py(px(3.))
-        .rounded(px(PILL_RADIUS))
-        .bg(inset_bg())
-        .transition()
-        .duration(MOTION_FAST)
-        .hover(move |v| v.bg(rgb(hover)))
-        .active(|v| v.opacity(PRESSED_OPACITY))
-        .on_press(move || {
-            i.test_view.set(3);
-            navigate(page, Page::Test);
-        })
-        .child(
-            text(d.history_entry)
-                .text_size(px(TEXT_CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(muted())),
-        )
-        .child(chevron(false));
-    view()
-        .gap_3()
-        .child(section_header(
-            d.traffic,
-            (!s.samples.is_empty()).then(|| d.samples(s.samples.len())),
-            Some(
+    let live_kpi = |label: &'static str, value: Option<u64>, dot_color: u32| {
+        view()
+            .flex_1()
+            .min_w(px(110.))
+            .gap(px(2.))
+            .child(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap_3()
-                    .child(legend(accent(), d.download))
-                    .child(legend(upload_tint(), d.upload))
-                    .child(history_btn)
-                    .into_element(),
-            ),
-        ))
-        .child(plot)
-        .child(divider())
-        .child(strip)
+                    .gap(px(6.))
+                    .child(status_dot(dot_color, 7.))
+                    .child(
+                        text(label)
+                            .number_of_lines(1)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(muted())),
+                    ),
+            )
+            .child(
+                text(value.map_or("—".into(), rate))
+                    .tabular_nums()
+                    .number_of_lines(1)
+                    .text_size(px(19.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(if value.is_some() { ink() } else { faint() })),
+            )
+    };
+    let kpis = view()
+        .flex_row()
+        .items_center()
+        .gap_4()
+        .child(live_kpi(d.live_down, s.rate.map(|r| r.down), accent()))
+        .child(view().w(px(1.)).h(px(32.)).bg(hairline()))
+        .child(live_kpi(d.live_up, s.rate.map(|r| r.up), upload_tint()));
+
+    let total_cell = |label: &'static str, pair: (u64, u64)| {
+        view()
+            .flex_1()
+            .min_w(px(140.))
+            .gap(px(2.))
+            .child(
+                text(label)
+                    .number_of_lines(1)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(muted())),
+            )
+            .child(totals_compact(pair))
+    };
+    let summary_bar = metric_well(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(total_cell(d.today, s.traffic.today))
+            .child(view().w(px(1.)).h(px(26.)).bg(hairline()))
+            .child(total_cell(d.month, s.traffic.month)),
+    );
+
+    let history_btn = ghost_button(d.history_entry, true, move || {
+        i.test_view.set(3);
+        navigate(page, Page::Test);
+    })
+    .flex_row()
+    .items_center()
+    .gap(px(2.))
+    .px_2()
+    .h(px(26.))
+    .child(chevron(false));
+
+    let header = view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(title(d.traffic))
+                .when(!s.samples.is_empty(), |v| {
+                    v.child(
+                        text(d.samples(s.samples.len()))
+                            .tabular_nums()
+                            .number_of_lines(1)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(faint())),
+                    )
+                }),
+        )
+        .child(view().flex_1())
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(legend(accent(), d.download))
+                .child(legend(upload_tint(), d.upload))
+                .child(history_btn),
+        );
+
+    view()
+        .gap_3()
+        .child(header)
+        .child(kpis)
+        .child(chart_well)
+        .child(summary_bar)
 }
 
-const CHART_HEIGHT: f32 = 112.;
+const CHART_HEIGHT: f32 = 96.;
 /// The chart keeps 61 one-second samples.
 const CHART_SECONDS: usize = 60;
 /// Content width at which the summary grid gets two columns.
@@ -225,19 +343,27 @@ pub(super) fn figure(label: &str, value: AnyElement) -> impl IntoElement {
         )
 }
 
-/// Downloaded and uploaded bytes over one period.
-fn totals((down, up): (u64, u64)) -> AnyElement {
+/// Compact downloaded and uploaded bytes over one period for the recessed telemetry strip.
+fn totals_compact((down, up): (u64, u64)) -> AnyElement {
     let amount = |arrow: &'static str, value: u64, color: u32| {
         view()
             .flex_row()
             .items_center()
-            .gap(px(3.))
-            .child(symbol(arrow, 14., color))
-            .child(text(bytes(value)).tabular_nums().number_of_lines(1))
+            .gap(px(2.))
+            .child(symbol(arrow, 12., color))
+            .child(
+                text(bytes(value))
+                    .tabular_nums()
+                    .number_of_lines(1)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(ink())),
+            )
     };
     view()
         .flex_row()
-        .gap_3()
+        .items_center()
+        .gap_2()
         .child(amount(ARROW_DOWN, down, accent()))
         .child(amount(ARROW_UP, up, upload_tint()))
         .into_element()
@@ -250,6 +376,11 @@ pub(super) fn history(s: &Status) -> impl IntoElement + use<> {
     let total = days
         .iter()
         .fold((0u64, 0u64), |a, (_, down, up)| (a.0 + down, a.1 + up));
+    let peak = days
+        .iter()
+        .map(|(_, down, up)| (*down).max(*up))
+        .max()
+        .unwrap_or(0);
     let label = |day: i64| {
         let (_, m, d) = crate::logs::civil(day);
         format!("{m}/{d}")
@@ -263,39 +394,78 @@ pub(super) fn history(s: &Status) -> impl IntoElement + use<> {
                 Some(d.history_total(bytes(total.0), bytes(total.1))),
                 None,
             ))
-            .child(
+            .child(metric_well(
                 view()
-                    .h(px(96.))
-                    .items_center()
-                    .justify_center()
-                    .when(total != (0, 0), |v| {
-                        v.child(
-                            svg(nsh_core::element::ImageSrc::svg_markup(&plot))
-                                .w_full()
-                                .h(px(96.)),
-                        )
-                    })
-                    .when(total == (0, 0), |v| v.child(subtle(d.history_empty))),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .justify_between()
+                    .gap_2()
                     .child(
-                        text(days.first().map_or(String::new(), |d| label(d.0)))
-                            .tabular_nums()
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(rgb(muted())),
+                        view()
+                            .relative()
+                            .h(px(96.))
+                            .items_center()
+                            .justify_center()
+                            .when(total != (0, 0), |v| {
+                                v.child(
+                                    svg(nsh_core::element::ImageSrc::svg_markup(&plot))
+                                        .w_full()
+                                        .h(px(96.)),
+                                )
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .top(px(0.))
+                                        .right(px(0.))
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            text(bytes(peak))
+                                                .tabular_nums()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(faint())),
+                                        ),
+                                )
+                            })
+                            .when(total == (0, 0), |v| v.child(subtle(d.history_empty))),
                     )
-                    .child(subtle(d.history_hint))
                     .child(
-                        text(days.last().map_or(String::new(), |d| label(d.0)))
-                            .tabular_nums()
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(rgb(muted())),
+                        view()
+                            .flex_row()
+                            .justify_between()
+                            .child(
+                                text(days.first().map_or(String::new(), |d| label(d.0)))
+                                    .tabular_nums()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(faint())),
+                            )
+                            .child(
+                                text(d.history_hint)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(faint())),
+                            )
+                            .child(
+                                text(days.last().map_or(String::new(), |d| label(d.0)))
+                                    .tabular_nums()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(faint())),
+                            ),
                     ),
-            ),
+            )),
     )
+}
+
+fn card_icon(id: Page) -> impl IntoElement {
+    let color = accent();
+    view()
+        .flex_shrink_0()
+        .w(px(26.))
+        .h(px(26.))
+        .rounded(px(8.))
+        .border_curve(BorderCurve::Continuous)
+        .bg(tone_rgba(alpha(color, 0x1a), alpha(color, 0x12)))
+        .border_1()
+        .border_color(tone_rgba(alpha(color, 0x28), alpha(color, 0x1e)))
+        .items_center()
+        .justify_center()
+        .text_color(rgb(color))
+        .child(glyph(id))
 }
 
 fn heading(page: Signal<Page>, id: Page, label: &'static str) -> impl IntoElement {
@@ -306,40 +476,49 @@ fn heading(page: Signal<Page>, id: Page, label: &'static str) -> impl IntoElemen
         .cursor_pointer()
         .on_press(move || navigate(page, id))
         .hover(|v| v.opacity(PRESSED_OPACITY))
-        .child(view().text_color(rgb(accent())).child(glyph(id)))
+        .child(card_icon(id))
         .child(title(label))
         .child(view().flex_1())
         .child(chevron(false))
 }
 
-fn quota_bar(u: &crate::subscriptions::Usage, now: u64) -> Option<View> {
-    if u.total == 0 {
-        return None;
-    }
-    let ratio = (u.used() as f32 / u.total as f32).clamp(0., 1.);
-    let expired = u.expire.is_some_and(|exp| exp <= now);
-    let fill = if expired || ratio >= 0.95 {
-        danger_color()
-    } else if ratio >= 0.80 {
-        warn_color()
-    } else {
-        accent()
-    };
-    Some(
-        view()
-            .h(px(4.))
-            .w_full()
-            .rounded(px(2.))
-            .bg(inset_bg())
-            .overflow_hidden()
-            .child(
+fn static_heading(id: Page, label: &'static str) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(card_icon(id))
+        .child(title(label))
+}
+
+fn quota_bar(ratio: f32, fill: u32, has_used: bool) -> View {
+    view()
+        .h(px(6.))
+        .w_full()
+        .rounded(px(PILL_RADIUS))
+        .bg(tone_rgba(alpha(0xffffff, 0x0b), alpha(0x0f172a, 0x0c)))
+        .overflow_hidden()
+        .when(has_used, |v| {
+            v.child(
                 view()
-                    .h(px(4.))
+                    .h(px(6.))
+                    .min_w(px(4.))
                     .w(relative(ratio))
-                    .rounded(px(2.))
+                    .rounded(px(PILL_RADIUS))
                     .bg(rgb(fill)),
-            ),
-    )
+            )
+        })
+}
+
+fn expiry_badge(expire: u64, now: u64) -> (String, u32) {
+    let f = &t().files;
+    let (y, m, d) = crate::logs::civil((expire / 86400) as i64);
+    let date = format!("{y}-{m:02}-{d:02}");
+    if expire <= now {
+        (f.expired(date), danger_color())
+    } else {
+        (f.expires(date), muted())
+    }
 }
 
 fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
@@ -373,6 +552,14 @@ fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
         ));
     }
 
+    let source_badge = current.map(|c| {
+        if c.remote {
+            semantic_badge(d.remote, accent()).self_center()
+        } else {
+            semantic_badge(d.local, muted()).self_center()
+        }
+    });
+
     let profile_control: AnyElement = if s.library.cards.len() > 1 {
         let active_id = current.map(|c| c.id.to_string()).unwrap_or_default();
         let active_label = name.clone();
@@ -382,62 +569,181 @@ fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
             .iter()
             .map(|c| nsh_base::SelectItem::new(c.id.to_string(), c.name.clone()))
             .collect();
-        dropdown(move || active_label.clone())
-            .accessibility_label(d.switch_profile)
-            .items(items)
-            .value(Some(SharedString::from(active_id)))
-            .disabled(!ready)
-            .on_change(|v: &Option<SharedString>| {
-                if let Some(id) = v.as_deref().and_then(|raw| raw.parse::<u64>().ok()) {
-                    session::send(Message::Subscription(Operation::Select(id)));
-                }
-            })
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                dropdown(move || active_label.clone())
+                    .flex_1()
+                    .accessibility_label(d.switch_profile)
+                    .items(items)
+                    .value(Some(SharedString::from(active_id)))
+                    .disabled(!ready)
+                    .on_change(|v: &Option<SharedString>| {
+                        if let Some(id) = v.as_deref().and_then(|raw| raw.parse::<u64>().ok()) {
+                            session::send(Message::Subscription(Operation::Select(id)));
+                        }
+                    }),
+            )
+            .when_some(source_badge, |v, badge| v.child(badge))
             .into_element()
     } else {
+        let hover = hover_fill();
         button()
             .cursor_pointer()
             .flex_row()
             .items_center()
-            .hover(|v| v.opacity(PRESSED_OPACITY))
+            .gap_2()
+            .h(px(36.))
+            .px_3()
+            .rounded(px(CONTROL_RADIUS))
+            .border_curve(BorderCurve::Continuous)
+            .bg(rgb(surface_alt()))
+            .border_1()
+            .border_color(hairline())
+            .transition()
+            .duration(MOTION_FAST)
+            .hover(move |v| v.bg(rgb(hover)).border_color(control_edge()))
+            .active(|v| v.opacity(PRESSED_OPACITY))
             .on_press(move || navigate(page, Page::Files))
             .child(
                 text(name)
+                    .flex_1()
                     .number_of_lines(1)
-                    .text_size(px(TEXT_TITLE))
-                    .font_weight(FontWeight::SEMIBOLD),
+                    .text_size(px(TEXT_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(ink())),
             )
+            .when_some(source_badge, |v, badge| v.child(badge))
             .into_element()
     };
 
-    let mut body = view().gap_2().child(header).child(profile_control);
-    if let Some(c) = current {
-        let source = if c.remote { d.remote } else { d.local };
-        let nodes = card_nodes_summary(c, s.phase == Phase::Running)
-            .map_or(String::new(), |summary| format!("  ·  {summary}"));
-        body = body.child(
-            text(format!("{source}{nodes}  ·  {}", age(c.updated)))
-                .tabular_nums()
-                .text_color(rgb(muted()))
-                .text_size(px(TEXT_SMALL)),
-        );
+    let detail_panel = if let Some(c) = current {
         let now = crate::subscriptions::now();
+        let nodes = card_nodes_summary(c, s.phase == Phase::Running);
+        let source_text = if c.remote { d.remote } else { d.local };
+        let mut inner = view().gap_2();
+
         if let Some(u) = c.usage {
-            let line = usage_line(&u, now);
-            if !line.is_empty() {
-                body = body.child(
-                    text(line)
-                        .tabular_nums()
-                        .text_color(rgb(muted()))
-                        .text_size(px(TEXT_CAPTION)),
-                );
-            }
-            if let Some(bar) = quota_bar(&u, now) {
-                body = body.child(bar);
+            let expired = u.expire.is_some_and(|exp| exp <= now);
+            if u.total > 0 {
+                let ratio = (u.used() as f32 / u.total as f32).clamp(0., 1.);
+                let fill = if expired || ratio >= 0.95 {
+                    danger_color()
+                } else if ratio >= 0.80 {
+                    warn_color()
+                } else {
+                    accent()
+                };
+                inner = inner
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_baseline()
+                                    .gap(px(4.))
+                                    .child(
+                                        text(bytes(u.used()))
+                                            .tabular_nums()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(ink())),
+                                    )
+                                    .child(
+                                        text(format!("/ {}", bytes(u.total)))
+                                            .tabular_nums()
+                                            .text_size(px(TEXT_CAPTION))
+                                            .text_color(rgb(muted())),
+                                    ),
+                            )
+                            .child(
+                                semantic_badge(format!("{:.1}%", ratio * 100.), fill).self_center(),
+                            ),
+                    )
+                    .child(quota_bar(ratio, fill, u.used() > 0))
+                    .child(divider());
+            } else if u.used() > 0 {
+                let line = usage_line(&u, now);
+                if !line.is_empty() {
+                    inner = inner
+                        .child(
+                            text(line)
+                                .tabular_nums()
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ink())),
+                        )
+                        .child(divider());
+                }
             }
         }
+
+        inner = inner.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(nodes.unwrap_or_else(|| source_text.to_owned()))
+                        .tabular_nums()
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ink())),
+                )
+                .child(
+                    text(age(c.updated))
+                        .tabular_nums()
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(rgb(muted())),
+                ),
+        );
+
+        if let Some(expire) = c.usage.and_then(|u| u.expire) {
+            let (exp_label, exp_color) = expiry_badge(expire, now);
+            inner = inner.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        text(if c.remote { d.remote } else { d.local })
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(faint())),
+                    )
+                    .child(if exp_color == danger_color() {
+                        semantic_badge(exp_label, danger_color())
+                            .self_center()
+                            .into_element()
+                    } else {
+                        text(exp_label)
+                            .tabular_nums()
+                            .number_of_lines(1)
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(exp_color))
+                            .into_element()
+                    }),
+            );
+        }
+        metric_well(inner)
     } else {
-        body = body.child(subtle(d.manage_hint));
-    }
+        metric_well(subtle(d.manage_hint))
+    };
+
+    let body = view()
+        .gap_3()
+        .child(header)
+        .child(profile_control)
+        .child(detail_panel);
     card(body).flex_1().min_w(px(0.)).into_element()
 }
 
@@ -482,8 +788,8 @@ fn exit(page: Signal<Page>, s: &Status) -> Option<AnyElement> {
     let probe_name = name.clone();
     let hover = hover_fill();
     let delay_color = match delay {
-        Some(ms) if ms > 0 => pages::latency(ms),
-        Some(_) => danger_color(),
+        Some(ms) if ms > 0 => exit_delay_color(ms),
+        Some(_) => tone(0xd98080, 0xb84c54),
         None => accent(),
     };
     let delay_text = match delay {
@@ -492,84 +798,77 @@ fn exit(page: Signal<Page>, s: &Status) -> Option<AnyElement> {
         None => t().dashboard.test_exit.into(),
     };
     Some(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .px_3()
-            .py_2()
-            .rounded(px(SUBCARD_RADIUS))
-            .border_curve(BorderCurve::Continuous)
-            .bg(rgb(surface_alt()))
-            .transition()
-            .duration(MOTION_FAST)
-            .hover(move |v| v.bg(rgb(hover)))
-            .child(
-                button()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .cursor_pointer()
-                    .gap(px(2.))
-                    .on_press(move || navigate(page, Page::Proxy))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .when_some(flag, |v, f| v.child(emoji(f, TEXT_TITLE)))
-                            .child(
-                                text(regions::without_flag(&name).to_owned())
-                                    .flex_1()
-                                    .number_of_lines(1)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(TEXT_BODY)),
-                            ),
-                    )
-                    .child(
-                        text(t().dashboard.exit_via(path.join(" → ")))
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(muted())),
-                    ),
-            )
-            .child(
-                button()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .h(px(26.))
-                    .rounded(px(PILL_RADIUS))
-                    .bg(inset_bg())
-                    .disabled(!can_test)
-                    .when(can_test, |b| {
-                        b.cursor_pointer()
-                            .hover(|v| v.opacity(PRESSED_OPACITY))
-                            .active(|v| v.opacity(DISABLED_OPACITY))
-                    })
-                    .on_press(move || {
-                        session::send(Message::Proxy(crate::proxy::Request::NodeDelay(
-                            probe_name.clone(),
-                        )))
-                    })
-                    .when(busy, |b| {
-                        b.child(
-                            svg(nsh_core::element::ImageSrc::svg_markup(LOADER_ICON))
-                                .w(px(13.))
-                                .h(px(13.))
-                                .text_color(rgb(accent()))
-                                .animate_spin(),
+        metric_well(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    button()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .px_2()
+                        .py_1()
+                        .mx(px(-8.))
+                        .my(px(-4.))
+                        .rounded(px(CONTROL_RADIUS))
+                        .cursor_pointer()
+                        .gap(px(2.))
+                        .transition()
+                        .duration(MOTION_FAST)
+                        .hover(move |v| v.bg(rgb(hover)))
+                        .on_press(move || navigate(page, Page::Proxy))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .when_some(flag, |v, f| v.child(emoji(f, TEXT_TITLE)))
+                                .child(
+                                    text(regions::without_flag(&name).to_owned())
+                                        .flex_1()
+                                        .number_of_lines(1)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(TEXT_BODY))
+                                        .text_color(rgb(ink())),
+                                ),
                         )
-                    })
-                    .child(
-                        text(delay_text)
-                            .tabular_nums()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(delay_color)),
-                    ),
-            )
-            .into_element(),
+                        .child(
+                            text(t().dashboard.exit_via(path.join(" → ")))
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(rgb(muted())),
+                        ),
+                )
+                .child(
+                    button()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .disabled(!can_test)
+                        .when(can_test, |b| {
+                            b.cursor_pointer()
+                                .hover(|v| v.opacity(PRESSED_OPACITY))
+                                .active(|v| v.opacity(DISABLED_OPACITY))
+                        })
+                        .on_press(move || {
+                            session::send(Message::Proxy(crate::proxy::Request::NodeDelay(
+                                probe_name.clone(),
+                            )))
+                        })
+                        .when(busy, |b| {
+                            b.child(
+                                svg(nsh_core::element::ImageSrc::svg_markup(LOADER_ICON))
+                                    .w(px(13.))
+                                    .h(px(13.))
+                                    .text_color(rgb(accent()))
+                                    .animate_spin(),
+                            )
+                        })
+                        .child(semantic_badge(delay_text, delay_color).self_center()),
+                ),
+        )
+        .into_element(),
     )
 }
 
@@ -578,12 +877,12 @@ fn groups(page: Signal<Page>, s: &Status) -> AnyElement {
     let mode = s.mode;
     let d = &t().dashboard;
     let mut body = view()
-        .gap_2()
+        .gap_3()
         .child(heading(page, Page::Proxy, d.groups))
         .when_some(exit(page, s), |v, e| v.child(e));
 
     if mode == crate::proxy::ProxyMode::Direct && running {
-        body = body.child(subtle(t().groups.direct_mode_hint));
+        body = body.child(metric_well(subtle(t().groups.direct_mode_hint)));
         return card(body).flex_1().min_w(px(0.)).into_element();
     }
 
@@ -604,8 +903,16 @@ fn groups(page: Signal<Page>, s: &Status) -> AnyElement {
     visible.truncate(3);
 
     if visible.is_empty() && preview.is_empty() {
-        body = body.child(subtle(if running { d.no_groups } else { d.groups_idle }));
+        body = body.child(metric_well(subtle(if running {
+            d.no_groups
+        } else {
+            d.groups_idle
+        })));
+        return card(body).flex_1().min_w(px(0.)).into_element();
     }
+
+    let mut rows = view().gap_1();
+    let hover = hover_fill();
     for g in visible {
         let group_name = g.name.clone();
         let current = if g.now.is_empty() {
@@ -635,44 +942,54 @@ fn groups(page: Signal<Page>, s: &Status) -> AnyElement {
                         )));
                     }
                 })
-                .w(px(164.));
-            body = body.child(
+                .w(px(168.));
+            rows = rows.child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .h(px(36.))
+                    .px_2()
+                    .mx(px(-8.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .transition()
+                    .duration(MOTION_FAST)
+                    .hover(move |v| v.bg(rgb(hover)))
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(text(g.name.clone()).number_of_lines(1)),
+                        view().flex_1().min_w(px(0.)).child(
+                            text(g.name.clone())
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ink())),
+                        ),
                     )
                     .child(picker),
             );
         } else {
-            body = body.child(
+            rows = rows.child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .min_h(px(28.))
+                    .h(px(36.))
+                    .px_2()
+                    .mx(px(-8.))
+                    .rounded(px(CONTROL_RADIUS))
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(text(g.name.clone()).number_of_lines(1)),
-                    )
-                    .child(
-                        view().flex_1().items_end().child(
-                            text(current)
+                        view().flex_1().min_w(px(0.)).child(
+                            text(g.name.clone())
                                 .number_of_lines(1)
-                                .text_color(rgb(accent()))
-                                .text_size(px(TEXT_SMALL)),
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ink())),
                         ),
-                    ),
+                    )
+                    .child(semantic_badge(current, accent()).self_center()),
             );
         }
     }
+    body = body.child(rows);
     card(body).flex_1().min_w(px(0.)).into_element()
 }
 
@@ -749,9 +1066,10 @@ fn ip(i: Inputs, s: &Status) -> AnyElement {
         .flex_row()
         .items_center()
         .gap_2()
-        .child(icon_badge(Page::Links, accent(), 30.))
-        .child(title(t().dashboard.ip))
-        .when(route == Some(Route::Local), |v| v.child(subtle(it.local)))
+        .child(static_heading(Page::Links, t().dashboard.ip))
+        .when(route == Some(Route::Local), |v| {
+            v.child(semantic_badge(it.local, muted()).self_center())
+        })
         .child(view().flex_1())
         .when_some(route, |v, route| {
             v.child(task_action(
@@ -766,12 +1084,15 @@ fn ip(i: Inputs, s: &Status) -> AnyElement {
                 move || lookup.refresh(i.owner, route),
             ))
         });
-    let mut body = view().gap_2().child(header);
-    body = match (route, result) {
-        (None, _) => body.child(subtle(it.unavailable)),
-        (Some(Route::Local), None) => body.child(subtle(it.local_hint)),
-        (Some(_), None) => body.child(subtle(it.hint)),
-        (_, Some(Err(e))) => body.child(text(e).text_color(rgb(danger_color()))),
+    let panel = match (route, result) {
+        (None, _) => metric_well(subtle(it.unavailable)),
+        (Some(Route::Local), None) => metric_well(subtle(it.local_hint)),
+        (Some(_), None) => metric_well(subtle(it.hint)),
+        (_, Some(Err(e))) => metric_well(
+            text(e)
+                .text_size(px(TEXT_SMALL))
+                .text_color(rgb(tone(0xd98080, 0xb84c54))),
+        ),
         (_, Some(Ok(info))) => {
             let (kind, tint) = if info.hosting == Some(true) {
                 (it.hosting, accent())
@@ -781,7 +1102,7 @@ fn ip(i: Inputs, s: &Status) -> AnyElement {
                 (it.unclassified, muted())
             };
             let location = info.location(crate::i18n::current_tag() == "zh-CN");
-            body.child(
+            metric_well(
                 view()
                     .flex_row()
                     .justify_between()
@@ -803,7 +1124,8 @@ fn ip(i: Inputs, s: &Status) -> AnyElement {
                                         text(info.ip.to_string())
                                             .tabular_nums()
                                             .text_size(px(TEXT_TITLE))
-                                            .font_weight(FontWeight::BOLD),
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(ink())),
                                     ),
                             )
                             .child(subtle(location)),
@@ -812,13 +1134,16 @@ fn ip(i: Inputs, s: &Status) -> AnyElement {
                         view()
                             .items_end()
                             .gap_1()
-                            .child(ip_badge(kind, tint))
+                            .child(semantic_badge(kind, tint).self_end())
                             .child(ip_risk(info.risk)),
                     ),
             )
         }
     };
-    card(body).flex_1().min_w(px(0.)).into_element()
+    card(view().gap_3().child(header).child(panel))
+        .flex_1()
+        .min_w(px(0.))
+        .into_element()
 }
 
 fn ip_risk(score: Option<u8>) -> impl IntoElement {
@@ -829,25 +1154,13 @@ fn ip_risk(score: Option<u8>) -> impl IntoElement {
                 0..=24 => mint(),
                 25..=49 => warn_color(),
                 50..=74 => tone(0xffa16e, 0xb85012),
-                _ => danger_color(),
+                _ => tone(0xd98080, 0xb84c54),
             };
             (format!("{} {n}/100", it.risk), color)
         }
         None => (format!("{} {}", it.risk, it.unknown), muted()),
     };
-    ip_badge(label, color)
-}
-
-fn ip_badge(label: impl Into<String>, color: u32) -> impl IntoElement {
-    text(label.into())
-        .tabular_nums()
-        .text_size(px(TEXT_CAPTION))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(color))
-        .bg(rgba((color << 8) | 22))
-        .rounded(px(PILL_RADIUS))
-        .px_2()
-        .py_1()
+    semantic_badge(label, color).self_end()
 }
 
 fn sites(page: Signal<Page>, i: Inputs, ready: bool) -> AnyElement {
@@ -868,18 +1181,44 @@ fn sites(page: Signal<Page>, i: Inputs, ready: bool) -> AnyElement {
             false,
             move || i.checks.run_all(),
         ));
-    let mut body = view().gap_1().child(header);
+    let mut rows = view().gap_1();
     let hover = hover_fill();
     // Google, ChatGPT, and GitHub represent everyday proxy reachability targets.
     for index in [2, 6, 3] {
         let (name, host) = pages::SITES[index];
         let (label, color) = i.checks.summary(index);
-        body = body.child(
+        let is_untested = label == t().probes.untested;
+        let is_testing = label == t().probes.testing;
+        let status_view: AnyElement = if is_untested {
+            text(if ready {
+                t().dashboard.tap_test.into()
+            } else {
+                label
+            })
+            .text_size(px(TEXT_CAPTION))
+            .text_color(rgb(faint()))
+            .into_element()
+        } else if is_testing {
+            text(label)
+                .text_size(px(TEXT_CAPTION))
+                .text_color(rgb(accent()))
+                .into_element()
+        } else {
+            let badge_color = if color == danger_color() {
+                tone(0xd98080, 0xb84c54)
+            } else {
+                color
+            };
+            semantic_badge(label, badge_color)
+                .self_center()
+                .into_element()
+        };
+        rows = rows.child(
             button()
                 .flex_row()
                 .gap_2()
                 .items_center()
-                .h(px(30.))
+                .h(px(34.))
                 .px_2()
                 .mx(px(-8.))
                 .rounded(px(CONTROL_RADIUS))
@@ -894,24 +1233,29 @@ fn sites(page: Signal<Page>, i: Inputs, ready: bool) -> AnyElement {
                 })
                 .on_press(move || i.checks.run(index))
                 .child(icons::mark(i, "", "", host, 18.))
-                .child(text(name))
-                .child(view().flex_1())
                 .child(
-                    text(if ready && label == t().probes.untested {
-                        t().dashboard.tap_test.into()
-                    } else {
-                        label
-                    })
-                    .tabular_nums()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(rgb(color)),
-                ),
+                    text(name)
+                        .text_size(px(TEXT_SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ink())),
+                )
+                .child(view().flex_1())
+                .child(status_view),
         );
     }
-    card(body).flex_1().min_w(px(0.)).into_element()
+    card(view().gap_3().child(header).child(rows))
+        .flex_1()
+        .min_w(px(0.))
+        .into_element()
 }
 
-pub(super) fn layout(page: Signal<Page>, i: Inputs, s: &Status, status: AnyElement) -> AnyElement {
+pub(super) fn layout(
+    page: Signal<Page>,
+    i: Inputs,
+    s: &Status,
+    hero_tint: Option<u32>,
+    status: AnyElement,
+) -> AnyElement {
     let prefs = s.prefs.dashboard;
     let mut items = Vec::new();
     if prefs.groups {
@@ -934,22 +1278,64 @@ pub(super) fn layout(page: Signal<Page>, i: Inputs, s: &Status, status: AnyEleme
         let on = |v| if v { t().common.on } else { t().common.off };
         let d = &t().dashboard;
         let sys = &t().settings.system;
-        let (dns_label, dns_value) = if s.dns.custom {
-            (t().settings.dns.title, d.custom_dns_active)
+        let (dns_label, dns_value, dns_color) = if s.dns.custom {
+            (t().settings.dns.title, d.custom_dns_active, accent())
         } else {
-            (sys.secure_dns, on(s.prefs.secure_dns))
+            (
+                sys.secure_dns,
+                on(s.prefs.secure_dns),
+                if s.prefs.secure_dns { mint() } else { muted() },
+            )
+        };
+        let protection_row = |label: &'static str, value: AnyElement| {
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .min_h(px(26.))
+                .child(
+                    text(label)
+                        .text_size(px(TEXT_SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ink())),
+                )
+                .child(value)
         };
         items.push(
             card(
                 view()
-                    .gap_2()
+                    .gap_3()
                     .child(heading(page, Page::Settings, d.protection))
-                    .child(info_row(dns_label, dns_value, false))
-                    .child(info_row(sys.fail_closed, on(s.prefs.fail_closed), true))
-                    .child(info_row(
-                        d.port,
-                        s.http_port.map_or("—".into(), |n| n.to_string()),
-                        true,
+                    .child(metric_well(
+                        view()
+                            .gap_2()
+                            .child(protection_row(
+                                dns_label,
+                                semantic_badge(dns_value, dns_color)
+                                    .self_center()
+                                    .into_element(),
+                            ))
+                            .child(divider())
+                            .child(protection_row(
+                                sys.fail_closed,
+                                semantic_badge(
+                                    on(s.prefs.fail_closed),
+                                    if s.prefs.fail_closed { mint() } else { muted() },
+                                )
+                                .self_center()
+                                .into_element(),
+                            ))
+                            .child(divider())
+                            .child(protection_row(
+                                d.port,
+                                text(s.http_port.map_or("—".into(), |n| n.to_string()))
+                                    .tabular_nums()
+                                    .text_size(px(TEXT_SMALL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(muted()))
+                                    .into_element(),
+                            )),
                     )),
             )
             .flex_1()
@@ -959,7 +1345,7 @@ pub(super) fn layout(page: Signal<Page>, i: Inputs, s: &Status, status: AnyEleme
         );
     }
 
-    let service = card(status).test_id("home-service");
+    let service = hero_card(hero_tint, status).test_id("home-service");
     let mut grid = view().gap_4();
     if prefs.traffic {
         let chart = card(dynamic(move || {

@@ -5,6 +5,77 @@ use crate::ui::regions::{node_flag, node_region, region_flag, without_flag};
 const CHECK_ICON: &str = include_str!("../../../assets/ui/check.svg");
 const PIN_ICON: &str = include_str!("../../../assets/ui/pin.svg");
 const LOADER_ICON: &str = include_str!("../../../assets/ui/loader-circle.svg");
+const PLUS_ICON: &str = include_str!("../../../assets/ui/plus.svg");
+const CLOSE_ICON: &str = include_str!("../../../assets/ui/window-close.svg");
+const REFRESH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>"#;
+const SLIDERS_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>"#;
+const SEARCH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>"#;
+
+fn tip(label: impl Into<String>) -> View {
+    view()
+        .px_2()
+        .py_1()
+        .rounded(px(CHIP_RADIUS))
+        .bg(rgb(surface_elevated()))
+        .border_1()
+        .border_color(card_edge())
+        .shadow(thumb_shadow())
+        .child(
+            text(label.into())
+                .text_size(px(TEXT_CAPTION))
+                .text_color(rgb(ink())),
+        )
+}
+
+fn node_latency_color(ms: u64) -> u32 {
+    match ms {
+        1..=149 => mint(),
+        150..=399 => warn_color(),
+        _ => tone(0xd98080, 0xb84c54),
+    }
+}
+
+fn timeout_color() -> u32 {
+    tone(0xd98080, 0xb84c54)
+}
+
+/// Compact capsule chip for Band 2 filter ribbon inside `toolbar_tray`.
+fn filter_chip(active: bool, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    let hover = hover_fill();
+    button()
+        .on_press(press)
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .h(px(26.))
+        .px(px(10.))
+        .rounded(px(PILL_RADIUS))
+        .border_1()
+        .border_color(if active {
+            selected_ring()
+        } else {
+            rgba(0x00000000)
+        })
+        .bg(if active {
+            rgb(selected_fill())
+        } else {
+            rgba(0x00000000)
+        })
+        .text_color(rgb(if active { accent() } else { muted() }))
+        .text_size(px(TEXT_CAPTION))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .cursor_pointer()
+        .transition()
+        .duration(MOTION_FAST)
+        .when(!active, move |b| {
+            b.hover(move |v| v.bg(rgb(hover)).text_color(rgb(ink())))
+        })
+        .active(|v| v.opacity(PRESSED_OPACITY))
+}
 
 fn columns(width: f32) -> usize {
     ((width - 26. + 8.) / 180.).floor().max(1.) as usize
@@ -190,48 +261,66 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
     let f = i.proxy;
     let gt = &t().groups;
 
-    let tools = view()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap_2()
-        .child(modes)
-        .child(view().flex_1())
-        .child(button_group(vec![
-            task_action(
+    let search_slot: AnyElement = if !s.yaml.is_empty() {
+        view()
+            .flex_1()
+            .min_w(px(190.))
+            .h(px(BTN_H))
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .child(f.search(gt.search))
+            .child(dynamic(move || {
+                view().when(!f.query.get().is_empty(), |v| {
+                    v.child(
+                        icon_action_btn(CLOSE_ICON, true, move || {
+                            f.query.set(String::new());
+                            clear_filter_flips(i.flips);
+                        })
+                        .accessibility_label(t().common.clear)
+                        .tooltip(tip(t().common.clear)),
+                    )
+                })
+            }))
+            .into_element()
+    } else {
+        view().flex_1().into_element()
+    };
+
+    // Band 1: mode bar + inline flex search + primary delay test + compact icon actions.
+    let command_band = toolbar_tray(
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(modes)
+            .child(search_slot)
+            .child(task_action(
                 gt.test_delay,
                 running && !s.testing(),
                 s.delay_group.as_deref() == Some(GLOBAL),
-                false,
+                true,
                 || session::send(Message::Proxy(Request::Delay(GLOBAL.into()))),
+            ))
+            .child(
+                icon_action_btn(REFRESH_ICON, !s.yaml.is_empty(), || refresh(Page::Proxy))
+                    .accessibility_label(t().common.refresh)
+                    .tooltip(tip(t().common.refresh)),
             )
-            .into_element(),
-            compact(t().common.refresh, !s.yaml.is_empty(), || {
-                refresh(Page::Proxy)
-            })
-            .into_element(),
-            compact(
-                t().custom.new_group,
-                !s.yaml.is_empty() && !s.library.busy,
-                move || custom::new_group(i),
+            .child(
+                icon_action_btn(
+                    PLUS_ICON,
+                    !s.yaml.is_empty() && !s.library.busy,
+                    move || custom::new_group(i),
+                )
+                .accessibility_label(t().custom.new_group)
+                .tooltip(tip(t().custom.new_group)),
             )
-            .into_element(),
-        ]))
-        .child(probe_settings(i, &s));
-
-    let search = view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(f.search(gt.search))
-        .child(dynamic(move || {
-            view().when(!f.query.get().is_empty(), |v| {
-                v.child(compact(t().common.clear, true, move || {
-                    f.query.set(String::new());
-                    clear_filter_flips(i.flips);
-                }))
-            })
-        }));
+            .child(probe_settings(i, &s)),
+    );
 
     let by_delay = i.node_sort.get() == 1;
     let hide = i.hide_timeouts.get();
@@ -299,7 +388,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
         } else {
             t().groups.expand_all
         };
-        pill_chip(false, move || {
+        filter_chip(false, move || {
             let want_open = !any_open;
             let mut next = i.flips.get_untracked();
             for (idx, name) in &visible {
@@ -319,8 +408,8 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
 
     // A subscription can span dozens of regions, so they scroll sideways in one row
     // instead of wrapping into rows that push the nodes off screen.
-    let mut places = view().flex_row().items_center().gap_2().child(
-        pill_chip(region.is_none(), move || {
+    let mut places = view().flex_row().items_center().gap_1().child(
+        filter_chip(region.is_none(), move || {
             i.region.set(None);
             clear_filter_flips(i.flips);
         })
@@ -331,46 +420,51 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
             let active = region.as_deref() == Some(code.as_str());
             let flag = region_flag(&code);
             places = places.child(
-                pill_chip(active, move || {
+                filter_chip(active, move || {
                     let next = (!active).then(|| code.clone());
                     if next.is_none() {
                         clear_filter_flips(i.flips);
                     }
                     i.region.set(next);
                 })
-                .child(emoji(flag, TEXT_SMALL))
+                .child(emoji(flag, TEXT_CAPTION))
                 .child(text(n.to_string()).tabular_nums()),
             );
         }
     }
-    let chips = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .child(
-            pill_chip(by_delay, move || i.node_sort.set(usize::from(!by_delay)))
-                .child(text(gt.sort_delay)),
-        )
-        .child(
-            pill_chip(hide, move || {
-                if hide {
-                    clear_filter_flips(i.flips);
-                }
-                i.hide_timeouts.set(!hide);
-            })
-            .child(text(gt.hide_timeouts)),
-        )
-        .child(fold_all_chip)
-        .child(view().w(px(1.)).h(px(16.)).bg(hairline()))
-        .child(scroll().horizontal().flex_1().min_w(px(220.)).child(places));
 
-    let mut out = view().gap_4().child(toolbar(
+    // Band 2: quiet toggle chips + divider + scrollable region pills.
+    let filter_band = toolbar_tray(
         view()
-            .gap_3()
-            .child(tools)
-            .when(!s.yaml.is_empty(), |v| v.child(search))
-            .when(!data.nodes.is_empty(), |v| v.child(chips)),
+            .flex_1()
+            .min_w(px(0.))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                filter_chip(by_delay, move || i.node_sort.set(usize::from(!by_delay)))
+                    .child(text(gt.sort_delay)),
+            )
+            .child(
+                filter_chip(hide, move || {
+                    if hide {
+                        clear_filter_flips(i.flips);
+                    }
+                    i.hide_timeouts.set(!hide);
+                })
+                .child(text(gt.hide_timeouts)),
+            )
+            .child(fold_all_chip)
+            .child(view().mx_1().w(px(1.)).h(px(16.)).bg(hairline()))
+            .child(scroll().horizontal().flex_1().min_w(px(180.)).child(places)),
+    );
+
+    let mut out = view().gap_3().child(toolbar(
+        view()
+            .gap_2()
+            .child(command_band)
+            .when(!data.nodes.is_empty(), |v| v.child(filter_band)),
     ));
     if s.yaml.is_empty() {
         return out.child(no_subscription(page));
@@ -389,8 +483,8 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                 .rounded(px(SUBCARD_RADIUS))
                 .border_curve(BorderCurve::Continuous)
                 .border_1()
-                .border_color(alpha(err_color, 0x42))
-                .bg(rgba((err_color << 8) | 22))
+                .border_color(tone_rgba(alpha(err_color, 0x42), alpha(err_color, 0x34)))
+                .bg(rgb(danger_soft()))
                 .child(warning(banner)),
         );
     }
@@ -409,7 +503,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                 .rounded(px(CARD_RADIUS))
                 .border_curve(BorderCurve::Continuous)
                 .border_1()
-                .border_color(alpha(warn, 0x45))
+                .border_color(tone_rgba(alpha(warn, 0x45), alpha(warn, 0x36)))
                 .bg(rgb(warn_soft()))
                 .child(status_dot(warn, 8.))
                 .child(
@@ -473,12 +567,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
-                                        .child(
-                                            text(t().groups.other_groups)
-                                                .text_size(px(TEXT_CAPTION))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(muted())),
-                                        )
+                                        .child(eyebrow_label(t().groups.other_groups))
                                         .child(view().flex_1().child(divider())),
                                 )
                                 .child(
@@ -513,23 +602,21 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                         without_flag(&g.now).to_owned()
                     };
                     let desc = match (&now_flag, g.now.is_empty()) {
-                        (_, true) => view().flex_1().child(caption(localized_kind)),
+                        (_, true) => view().flex_1(),
                         (Some(flag), _) => view()
                             .flex_1()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.))
-                            .child(caption(format!("{localized_kind}  ·")))
+                            .gap(px(5.))
                             .child(emoji(flag.clone(), TEXT_CAPTION))
                             .child(caption(now_summary).flex_1()),
-                        (None, _) => view()
-                            .flex_1()
-                            .child(caption(format!("{localized_kind}  ·  {now_summary}"))),
+                        (None, _) => view().flex_1().child(caption(now_summary)),
                     };
                     let mut head = view().flex_row().gap_2().items_center().child(
                         button()
                             .flex_row()
                             .flex_1()
+                            .min_w(px(0.))
                             .items_center()
                             .gap_2()
                             .h(px(34.))
@@ -547,23 +634,27 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                             .child(
                                 text(g.name.clone())
                                     .number_of_lines(1)
-                                    .max_w(px(240.))
+                                    .max_w(px(220.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(TEXT_TITLE)),
+                                    .text_size(px(TEXT_TITLE))
+                                    .text_color(rgb(ink())),
                             )
                             .child(
                                 text(members.len().to_string())
                                     .tabular_nums()
                                     .px_2()
-                                    .py(px(2.))
+                                    .py(px(1.))
                                     .rounded(px(PILL_RADIUS))
                                     .bg(inset_bg())
-                                    .text_size(px(TEXT_CAPTION))
+                                    .border_1()
+                                    .border_color(well_edge())
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(muted())),
                             )
+                            .child(semantic_badge(localized_kind, muted()).self_center())
                             .when(mine.contains(&g.name), |v| {
-                                v.child(status_badge(t().rules.custom.into(), accent(), false))
+                                v.child(semantic_badge(t().rules.custom, accent()).self_center())
                             })
                             .child(desc),
                     );
@@ -571,7 +662,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                     if can {
                         if g.fixed {
                             let unpin_id = g.name.clone();
-                            head = head.child(compact(gt.unpin, !s.testing(), move || {
+                            head = head.child(ghost_button(gt.unpin, !s.testing(), move || {
                                 session::send(Message::Proxy(Request::Unpin(unpin_id.clone())))
                             }));
                         }
@@ -611,7 +702,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                         }
                         if more {
                             let name = g.name.clone();
-                            tile = tile.child(compact(
+                            tile = tile.child(ghost_button(
                                 if expanded { gt.collapse } else { gt.expand },
                                 true,
                                 move || {
@@ -629,11 +720,12 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                     list = list.child(framed);
                 }
                 list.when(!found, |v| {
-                    v.child(card(subtle(if q.is_empty() && !hide && region.is_none() {
-                        gt.none
-                    } else {
-                        gt.no_match
-                    })))
+                    let is_empty_cfg = q.is_empty() && !hide && region.is_none();
+                    v.child(card(empty_state_panel(
+                        SEARCH_ICON,
+                        if is_empty_cfg { gt.none } else { gt.no_match },
+                        "",
+                    )))
                 })
             })),
     )
@@ -669,23 +761,18 @@ fn group_member_matches(
         && region.is_none_or(|r| node_region(region_target, region_kind).as_deref() == Some(r))
 }
 
-/// The test URL and timeout, which change rarely, in a panel off the toolbar.
+/// The test URL and timeout, which change rarely, in a popover off the command bar.
 fn probe_settings(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
     let gt = &t().groups;
     let prefs = s.prefs;
+    let open = i.probe_open.get();
     let hover = hover_fill();
+    let hover_edge = tone_rgba(alpha(0xffffff, 0x1c), alpha(0x0f172a, 0x20));
     let section = |label: &'static str, control: AnyElement| {
-        view()
-            .gap_2()
-            .child(
-                text(label)
-                    .text_size(px(TEXT_CAPTION))
-                    .text_color(rgb(muted())),
-            )
-            .child(control)
+        view().gap_2().child(eyebrow_label(label)).child(control)
     };
     nsh_base::popover()
-        .open(Some(i.probe_open.get()))
+        .open(Some(open))
         .on_open_change(move |e: &nsh_base::PopoverEvent| {
             if let nsh_base::PopoverEvent::OpenChange(open, _) = e {
                 i.probe_open.set(*open);
@@ -696,26 +783,39 @@ fn probe_settings(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
         .margin(px(8.))
         .trigger(
             view()
-                .flex_row()
-                .items_center()
-                .gap_1()
+                .label(gt.probe_settings)
+                .tooltip(tip(gt.probe_settings))
+                .w(px(BTN_H))
                 .h(px(BTN_H))
-                .px_3()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
                 .rounded(px(CONTROL_RADIUS))
                 .border_curve(BorderCurve::Continuous)
                 .border_1()
-                .border_color(control_edge())
-                .bg(rgb(control()))
+                .border_color(if open {
+                    selected_ring()
+                } else {
+                    control_edge()
+                })
+                .bg(rgb(if open { selected_fill() } else { control() }))
+                .shadow(control_shadow_like())
+                .text_color(rgb(if open { accent() } else { muted() }))
                 .cursor_pointer()
                 .transition()
                 .duration(MOTION_FAST)
-                .hover(move |v| v.bg(rgb(hover)))
+                .when(!open, move |v| {
+                    v.hover(move |s| {
+                        s.bg(rgb(hover))
+                            .border_color(hover_edge)
+                            .text_color(rgb(ink()))
+                    })
+                })
                 .child(
-                    text(gt.probe_settings)
-                        .text_size(px(TEXT_SMALL))
-                        .font_weight(FontWeight::MEDIUM),
-                )
-                .child(chevron(true)),
+                    svg(nsh_core::element::ImageSrc::svg_markup(SLIDERS_ICON))
+                        .w(px(15.))
+                        .h(px(15.)),
+                ),
         )
         .child(
             view()
@@ -726,6 +826,7 @@ fn probe_settings(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
                 .bg(rgb(surface_elevated()))
                 .border_1()
                 .border_color(card_edge())
+                .border_t_color(card_top_edge())
                 .shadow_lg()
                 .child(section(
                     gt.probe_target,
@@ -766,10 +867,22 @@ fn probe_settings(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
         )
 }
 
+fn control_shadow_like() -> [BoxShadow; 1] {
+    [BoxShadow {
+        offset_x: px(0.),
+        offset_y: px(1.),
+        blur: px(if dark() { 0. } else { 2. }),
+        spread: px(0.),
+        color: tone_rgba(alpha(0xffffff, 0x07), alpha(0x0f172a, 0x07)).to_packed(),
+        inset: dark(),
+    }]
+}
+
 fn preview_banner(page: Signal<Page>, s: &crate::service::Status) -> impl IntoElement {
     let gt = &t().groups;
     let starting = s.phase == Phase::Starting;
-    card(
+    hero_card(
+        Some(accent()),
         view()
             .flex_row()
             .flex_wrap()
@@ -786,7 +899,7 @@ fn preview_banner(page: Signal<Page>, s: &crate::service::Status) -> impl IntoEl
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(action(t().common.back_home, true, move || {
+                    .child(ghost_button(t().common.back_home, true, move || {
                         navigate(page, Page::Home)
                     }))
                     .child(task_action(
@@ -803,25 +916,11 @@ fn preview_banner(page: Signal<Page>, s: &crate::service::Status) -> impl IntoEl
 fn no_subscription(page: Signal<Page>) -> impl IntoElement {
     let gt = &t().groups;
     card(
-        view()
-            .items_center()
-            .gap_3()
-            .py(px(48.))
-            .child(icon_badge(Page::Files, accent(), ICON_BADGE_SIZE))
-            .child(
-                text(gt.empty_title)
-                    .text_size(px(TEXT_TITLE))
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                text(gt.empty)
-                    .text_center()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(rgb(muted())),
-            )
-            .child(action(t().common.import_subscription, true, move || {
-                navigate(page, Page::Files)
-            })),
+        empty_state_panel(PLUS_ICON, gt.empty_title, gt.empty).child(primary_action(
+            t().common.import_subscription,
+            true,
+            move || navigate(page, Page::Files),
+        )),
     )
 }
 
@@ -842,7 +941,7 @@ fn providers_card() -> AnyElement {
             .gap_2()
             .child(title(gt.providers))
             .child(view().flex_1())
-            .child(compact(
+            .child(ghost_button(
                 gt.reload,
                 busy.is_none(),
                 session::reload_providers,
@@ -871,7 +970,7 @@ fn providers_card() -> AnyElement {
                 .items_center()
                 .gap_3()
                 .py_1()
-                .child(status_badge(kind.into(), muted(), false))
+                .child(semantic_badge(kind, muted()).self_center())
                 .child(text(p.name).number_of_lines(1).flex_1())
                 .child(
                     text(format!("{count}  ·  {updated}"))
@@ -910,11 +1009,6 @@ fn node(
         status.delay_node.as_deref() == Some(n)
     };
     let ms = effective_delay(n, data);
-    let color = match ms {
-        Some(t) if t > 0 => latency(t),
-        Some(_) => danger_color(),
-        None => faint(),
-    };
     let selected = g.now == n;
     let group = g.name.clone();
     let id = n.to_string();
@@ -933,6 +1027,7 @@ fn node(
         n
     };
 
+    // Restrained 2-signal selection: subtle tinted card + 1px ring, plus one quiet accent icon.
     let mut top = view()
         .flex_row()
         .items_center()
@@ -941,27 +1036,25 @@ fn node(
         .child(
             text(shown.to_string())
                 .text_size(px(TEXT_SMALL))
-                .font_weight(if selected {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::SEMIBOLD
-                })
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(ink()))
                 .number_of_lines(1)
                 .flex_1(),
         );
     if selected {
         top = top.child(
             view()
+                .flex_shrink_0()
                 .w(px(16.))
                 .h(px(16.))
                 .rounded(px(PILL_RADIUS))
+                .bg(tone_rgba(alpha(accent(), 0x22), alpha(accent(), 0x16)))
                 .items_center()
                 .justify_center()
-                .bg(rgb(accent()))
                 .child(symbol(
                     if g.fixed { PIN_ICON } else { CHECK_ICON },
-                    11.,
-                    0xffffff,
+                    10.,
+                    accent(),
                 )),
         );
     }
@@ -987,12 +1080,26 @@ fn node(
         .text_color(rgb(if selected { muted() } else { faint() }));
 
     let probe = n.to_owned();
+    let delay_readout: AnyElement = match ms {
+        None => text("—")
+            .tabular_nums()
+            .text_size(px(TEXT_CAPTION))
+            .text_color(rgb(faint()))
+            .into_element(),
+        Some(0) => semantic_badge(t().probes.timeout, timeout_color())
+            .self_center()
+            .into_element(),
+        Some(t) => semantic_badge(format!("{t} ms"), node_latency_color(t))
+            .self_center()
+            .into_element(),
+    };
     let test = button()
         .flex_row()
         .items_center()
+        .justify_center()
         .gap_1()
-        .h(px(30.))
-        .px_2()
+        .h(px(28.))
+        .px(px(6.))
         .mr_1()
         .rounded(px(CHIP_RADIUS + 1.))
         .disabled(!can_test)
@@ -1000,8 +1107,8 @@ fn node(
         .duration(MOTION_FAST)
         .when(can_test, |b| {
             b.cursor_pointer()
-                .hover(|s| s.bg(inset_bg()))
-                .active(|s| s.opacity(PRESSED_OPACITY))
+                .hover(|s| s.opacity(PRESSED_OPACITY))
+                .active(|s| s.opacity(DISABLED_OPACITY))
         })
         .on_press(move || {
             session::send(Message::Proxy(if is_nested_group {
@@ -1013,67 +1120,48 @@ fn node(
         .when(busy, |b| {
             b.child(
                 svg(nsh_core::element::ImageSrc::svg_markup(LOADER_ICON))
-                    .w(px(14.))
-                    .h(px(14.))
+                    .w(px(13.))
+                    .h(px(13.))
                     .text_color(rgb(accent()))
                     .animate_spin(),
             )
         })
-        .child(
-            text(match ms {
-                None => "—".into(),
-                Some(0) => t().probes.timeout.into(),
-                Some(t) => format!("{t} ms"),
-            })
-            .tabular_nums()
-            .font_weight(FontWeight::MEDIUM)
-            .text_size(px(TEXT_CAPTION))
-            .text_color(rgb(color)),
-        );
+        .when(!busy, |b| b.child(delay_readout));
 
     let hover = hover_fill();
+    let hover_edge = control_edge();
+    let card_bg = if selected {
+        tone(0x162133, 0xeef4ff)
+    } else {
+        surface_alt()
+    };
     view()
         .flex_1()
         .flex_row()
         .items_center()
-        .h(px(58.))
+        .h(px(56.))
         .rounded(px(SUBCARD_RADIUS))
         .border_curve(BorderCurve::Continuous)
         .border_1()
-        .bg(rgb(if selected {
-            selected_fill()
-        } else {
-            surface_alt()
-        }))
+        .bg(rgb(card_bg))
         .border_color(if selected {
             selected_ring()
         } else {
-            rgba(0x00000000)
+            hairline()
         })
         .transition()
         .duration(MOTION_FAST)
         .when(enabled && !selected, move |v| {
-            v.hover(move |s| s.bg(rgb(hover)))
-        })
-        .when(selected, |v| {
-            v.child(
-                view()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(19.))
-                    .w(px(3.))
-                    .h(px(20.))
-                    .rounded(px(2.))
-                    .bg(rgb(accent())),
-            )
+            v.hover(move |s| s.bg(rgb(hover)).border_color(hover_edge))
         })
         .child(
             button()
                 .flex_1()
+                .min_w(px(0.))
                 .flex_col()
                 .h_full()
                 .justify_center()
-                .gap(px(3.))
+                .gap(px(2.))
                 .pl_3()
                 .pr_1()
                 .text_color(rgb(ink()))
