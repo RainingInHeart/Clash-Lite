@@ -316,7 +316,7 @@ pub(super) fn feedback() -> impl IntoElement {
     if s.library.busy {
         return v.child(semantic_badge(crate::i18n::t().files.applying, accent()));
     }
-    if let Some(r) = s.library.result {
+    if let Some(r) = &s.library.result {
         v = match r {
             Ok(t) => v.child(semantic_badge(t, mint())),
             Err(e) => v.child(semantic_badge(e, danger_color())),

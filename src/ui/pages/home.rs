@@ -140,7 +140,7 @@ fn takeover_tile(
 }
 
 pub(in crate::ui) fn home(page: Signal<Page>, inputs: Inputs) -> impl IntoElement {
-    let mut s = session::status();
+    let mut s = session::status().as_ref().clone();
     if let Some(layout) = inputs.dashboard.get() {
         s.prefs.dashboard = layout;
     }

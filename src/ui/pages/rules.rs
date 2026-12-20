@@ -213,9 +213,9 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let r = &t().rules;
     let mut choices = vec![nsh_base::SelectItem::new("DIRECT", r.direct)];
     if i.route_open.get() {
-        choices.extend(session::route_targets().into_iter().map(|(name, group)| {
+        choices.extend(session::route_targets().iter().map(|(name, group)| {
             let t = crate::i18n::t();
-            nsh_base::SelectItem::new(name.clone(), name).group(if group {
+            nsh_base::SelectItem::new(name.clone(), name.clone()).group(if *group {
                 t.targets.group
             } else {
                 t.targets.node
@@ -606,7 +606,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                     }
                 }
             }
-            for rule in &rules {
+            for rule in rules.iter() {
                 let dest = routes.target(rule);
                 if dest.is_some() && matches_rule(rule, dest) {
                     entries.push(Entry::Rule(rule));
@@ -622,7 +622,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             entries.extend(apps.into_iter().map(Entry::App));
         }
         if matches!(tab, 0 | 1) {
-            for rule in &rules {
+            for rule in rules.iter() {
                 let dest = routes.target(rule);
                 if tab == 0 && dest.is_some() {
                     continue;

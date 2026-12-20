@@ -159,8 +159,8 @@ fn targets() -> Vec<(String, String)> {
     ];
     out.extend(
         session::route_targets()
-            .into_iter()
-            .map(|(name, _)| (name.clone(), name)),
+            .iter()
+            .map(|(name, _)| (name.clone(), name.clone())),
     );
     if let Some(l) = Lists::active() {
         for g in l.groups {
@@ -317,8 +317,9 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
     let loading_providers = running && providers.is_none();
     let busy = session::provider_busy();
     let rule_providers: Vec<_> = providers
-        .unwrap_or_default()
-        .into_iter()
+        .as_deref()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
         .filter(|p| p.kind == ProviderKind::Rule)
         .collect();
     let total_sets = lists.rule_sets.len()
@@ -381,7 +382,7 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
 
     let mut sets = view().gap_2();
     for (k, set) in lists.rule_sets.iter().enumerate() {
-        let live = rule_providers.iter().find(|p| p.name == set.name);
+        let live = rule_providers.iter().copied().find(|p| p.name == set.name);
         let updating = live.is_some_and(|p| busy.as_deref() == Some(p.name.as_str()));
         let remote_name = live.filter(|p| p.vehicle == "HTTP").map(|p| p.name.clone());
         sets = sets.child(
@@ -436,6 +437,7 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
 
     for p in rule_providers
         .iter()
+        .copied()
         .filter(|p| !lists.rule_sets.iter().any(|s| s.name == p.name))
     {
         let updating = busy.as_deref() == Some(p.name.as_str());
@@ -689,7 +691,7 @@ fn group_editor(c: CustomForm, editing: Option<usize>, ready: bool) -> impl Into
     let current = c.group_name.get();
     let chosen = c.members.get();
     let mut names: Vec<String> = vec!["DIRECT".into(), "REJECT".into()];
-    names.extend(session::route_targets().into_iter().map(|(n, _)| n));
+    names.extend(session::route_targets().iter().map(|(n, _)| n.clone()));
     if let Some(l) = Lists::active() {
         names.extend(l.groups.into_iter().map(|g| g.name));
     }

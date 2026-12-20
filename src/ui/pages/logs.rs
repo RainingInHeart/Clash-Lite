@@ -4,6 +4,8 @@ const LOG_PAGE: usize = 200;
 const LOG_ICON: &str = include_str!("../../../assets/ui/scroll-text.svg");
 const DOWNLOAD_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>"#;
 
+type LogRow = (u64, &'static str, String);
+
 fn tip(label: impl Into<String>) -> View {
     view()
         .px_2()
@@ -79,6 +81,31 @@ fn clear_logs(core: Option<bool>) {
     }
 }
 
+/// Counts every matching record in source order, but owns messages only for rows on screen.
+pub(crate) fn visible_rows<'a>(
+    entries: impl IntoIterator<Item = (u64, &'static str, &'a str)>,
+    level: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> (usize, Vec<LogRow>) {
+    let capacity = limit.min(LOG_PAGE);
+    let mut rows = Vec::with_capacity(capacity);
+    let mut total = 0;
+    for (time, entry_level, msg) in entries {
+        if level.is_some_and(|level| level != entry_level) {
+            continue;
+        }
+        if !query.is_empty() && !msg.to_lowercase().contains(query) {
+            continue;
+        }
+        total += 1;
+        if rows.len() < limit {
+            rows.push((time, entry_level, msg.to_owned()));
+        }
+    }
+    (total, rows)
+}
+
 pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
     let f = i.logs;
     let core = i.log_core.get();
@@ -137,7 +164,9 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
         }));
     }
 
-    let (entries, status_dot_color, retention_caption, right_picker) = if core {
+    let level = (tab != 0).then(|| levels[tab]);
+    let limit = LOG_PAGE * (f.page.get() + 1);
+    let (status_dot_color, retention_caption, right_picker, total, matching) = if core {
         let s = session::status();
         let chosen = s.prefs.core_log;
         let picker = segmented_bar(
@@ -158,12 +187,16 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
         } else {
             (mint(), t().logs.live)
         };
-        let list = session::core_logs()
-            .into_iter()
-            .map(|e| (e.time, e.level.badge(), e.text))
-            .collect();
+        let entries = session::core_logs();
+        let (total, matching) = visible_rows(
+            entries
+                .iter()
+                .map(|e| (e.time, e.level.badge(), e.text.as_str())),
+            level,
+            &q,
+            limit,
+        );
         (
-            list,
             dot,
             caption,
             Some(
@@ -181,9 +214,20 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
                     .child(picker)
                     .into_element(),
             ),
+            total,
+            matching,
         )
     } else {
-        (session::events(), accent(), t().logs.session, None)
+        let entries = session::events();
+        let (total, matching) = visible_rows(
+            entries
+                .iter()
+                .map(|(time, level, msg)| (*time, *level, msg.as_str())),
+            level,
+            &q,
+            limit,
+        );
+        (accent(), t().logs.session, None, total, matching)
     };
 
     let tier2 = view()
@@ -207,20 +251,12 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
             .child(tier2),
     );
 
-    let matching: Vec<_> = entries
-        .into_iter()
-        .filter(|(_, level, msg)| {
-            (tab == 0 || levels[tab] == *level) && (q.is_empty() || msg.to_lowercase().contains(&q))
-        })
-        .collect();
-    let total = matching.len();
-    let limit = LOG_PAGE * (f.page.get() + 1);
     let console_bg = tone(0x0e1014, 0xf7f8fb);
     let console_row_hover = tone_rgba(alpha(0xffffff, 0x05), alpha(0x0f172a, 0x04));
 
     let mut rows = view().p_2().gap(px(1.));
     let mut found = false;
-    for (time, level, msg) in matching.into_iter().take(limit) {
+    for (time, level, msg) in matching {
         found = true;
         let badge_color = level_color(level);
         let msg_color = match level {
@@ -386,4 +422,72 @@ fn export(i: Inputs, core: bool) {
             Err(_) => i.notify(l.export_failed),
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_rows_counts_all_matches_but_owns_only_displayed_messages_in_order() {
+        let source = [
+            (50u64, "ERROR", "alpha newest"),
+            (40, "INFO", "unrelated"),
+            (30, "WARN", "Alpha middle"),
+            (20, "DEBUG", "ALPHA oldest"),
+        ];
+        let entries = || {
+            source
+                .iter()
+                .map(|(time, level, message)| (*time, *level, *message))
+        };
+
+        let (total, rows) = visible_rows(entries(), None, "alpha", 2);
+        assert_eq!(total, 3);
+        assert_eq!(
+            rows,
+            vec![
+                (50, "ERROR", "alpha newest".to_owned()),
+                (30, "WARN", "Alpha middle".to_owned()),
+            ]
+        );
+
+        let (total, rows) = visible_rows(entries(), None, "alpha", 10);
+        assert_eq!(total, 3);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().map(|(time, _, _)| *time).collect::<Vec<_>>(),
+            vec![50, 30, 20]
+        );
+        assert_eq!(source[0].2, "alpha newest");
+    }
+
+    #[test]
+    fn visible_rows_preserves_level_filtering_and_unfiltered_order() {
+        let source = [
+            (80u64, "WARN", "Ärger im synthetic log"),
+            (70, "INFO", "synthetic start"),
+            (60, "ERROR", "synthetic failure"),
+        ];
+        let entries = || {
+            source
+                .iter()
+                .map(|(time, level, message)| (*time, *level, *message))
+        };
+
+        let (total, rows) = visible_rows(entries(), Some("WARN"), "", 200);
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].0, 80);
+
+        let (total, rows) = visible_rows(entries(), None, "ärger", 200);
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].2, "Ärger im synthetic log");
+
+        let (total, rows) = visible_rows(entries(), None, "", 2);
+        assert_eq!(total, 3);
+        assert_eq!(
+            rows.iter().map(|(time, _, _)| *time).collect::<Vec<_>>(),
+            vec![80, 70]
+        );
+    }
 }
