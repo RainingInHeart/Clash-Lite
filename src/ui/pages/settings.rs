@@ -170,8 +170,8 @@ fn settings_content(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let any = sections.iter().any(|section| section.shown);
     let searching = !query.is_empty();
     let open_mask = i.settings_open.get();
-    // Render each settings section as its own collapsible card; search auto-expands matches.
-    let mut panel = view().w_full().max_w(px(820.)).gap_3();
+    // Render each settings section as its own collapsible card inside a centered reading column.
+    let mut panel = view().w_full().gap_3();
     let mut marked_card = false;
     let mut marked_divider = false;
     for (k, section) in sections.into_iter().enumerate() {
@@ -185,9 +185,14 @@ fn settings_content(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             i.settings_open.set(current ^ (1 << k));
         };
         let badge_bg = if expanded {
-            alpha(accent(), 0x1a)
+            tone_rgba(alpha(accent(), 0x1c), alpha(accent(), 0x12))
         } else {
             inset_bg()
+        };
+        let badge_edge = if expanded {
+            tone_rgba(alpha(accent(), 0x30), alpha(accent(), 0x24))
+        } else {
+            well_edge()
         };
         let header = button()
             .on_press(toggle)
@@ -210,6 +215,8 @@ fn settings_content(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                     .rounded(px(8.))
                     .border_curve(BorderCurve::Continuous)
                     .bg(badge_bg)
+                    .border_1()
+                    .border_color(badge_edge)
                     .items_center()
                     .justify_center()
                     .text_color(rgb(if expanded { accent() } else { muted() }))
@@ -228,6 +235,7 @@ fn settings_content(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .border_curve(BorderCurve::Continuous)
             .border_1()
             .border_color(card_edge())
+            .border_t_color(card_top_edge())
             .bg(rgb(surface()))
             .shadow(card_shadow())
             .overflow_hidden()
@@ -249,17 +257,20 @@ fn settings_content(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     }
     // The header badge is replaced by search here, so restart and rollback failures need their own line.
     let failure = s.error.clone().or_else(|| s.network_error.clone());
-    view()
+    let column = view()
+        .w_full()
+        .max_w(px(840.))
         .gap_4()
-        .when_some(failure, |v, e| {
-            v.child(card(
-                text(e)
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(rgb(danger_color())),
-            ))
-        })
+        .when_some(failure, |v, e| v.child(super::library::danger_banner(e)))
         .when(any, |v| v.child(panel))
-        .when(!any, |v| v.child(card(subtle(st.no_match))))
+        .when(!any, |v| {
+            v.child(card(empty_state_panel(
+                include_str!("../../../assets/ui/settings.svg"),
+                st.no_match,
+                "",
+            )))
+        });
+    view().w_full().items_center().child(column)
 }
 fn rows_body(rows: Vec<AnyElement>) -> View {
     let mut body = view().py_1();
@@ -273,15 +284,127 @@ fn rows_body(rows: Vec<AnyElement>) -> View {
 }
 fn sub_group(heading: &'static str, rows: Vec<AnyElement>) -> View {
     view()
-        .pt_3()
-        .child(
-            text(heading)
-                .number_of_lines(1)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(TEXT_SMALL))
-                .text_color(rgb(muted())),
-        )
+        .pt_4()
+        .gap_1()
+        .child(eyebrow_label(heading))
         .child(rows_body(rows))
+}
+/// Splits localized hotkey prose like `"Ctrl+Alt+C open, Ctrl+Alt+P toggle. Linux note."`
+/// into keycap pairs and an optional trailing note, falling back cleanly if format differs.
+fn shortcut_items(raw: &str) -> (Vec<(String, String)>, Option<String>) {
+    let (main, note) = raw
+        .split_once('。')
+        .or_else(|| raw.split_once(". "))
+        .map_or((raw, None), |(head, tail)| {
+            let trimmed = tail.trim();
+            (head, (!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        });
+    let sep = if main.contains('，') { '，' } else { ',' };
+    let mut pairs = Vec::new();
+    for part in main.split(sep) {
+        let part = part.trim();
+        let Some((combo, desc)) = part.split_once(' ') else {
+            return (Vec::new(), Some(raw.to_owned()));
+        };
+        if !combo.contains('+') || desc.trim().is_empty() {
+            return (Vec::new(), Some(raw.to_owned()));
+        }
+        pairs.push((combo.to_owned(), desc.trim().to_owned()));
+    }
+    (pairs, note)
+}
+fn shortcuts_toggle(
+    label: &'static str,
+    raw_hint: &'static str,
+    active: bool,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let (pairs, note) = shortcut_items(raw_hint);
+    let empty_pairs = pairs.is_empty();
+    let hover = hover_fill();
+    button()
+        .flex_row()
+        .items_center()
+        .gap_4()
+        .py(px(12.))
+        .mx(px(-10.))
+        .px(px(10.))
+        .rounded(px(CONTROL_RADIUS))
+        .cursor_pointer()
+        .transition()
+        .duration(MOTION_FAST)
+        .hover(move |s| s.bg(rgb(hover)))
+        .active(|s| s.opacity(PRESSED_OPACITY))
+        .on_press(press)
+        .child(
+            view()
+                .flex_1()
+                .gap(px(6.))
+                .child(text(label).text_color(rgb(ink())))
+                .when(!empty_pairs, |v| {
+                    let mut strip = view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(14.))
+                        .gap_y(px(6.));
+                    for (combo, desc) in pairs {
+                        strip = strip.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(kbd_chip(combo))
+                                .child(
+                                    text(desc)
+                                        .text_size(px(TEXT_CAPTION))
+                                        .text_color(rgb(muted())),
+                                ),
+                        );
+                    }
+                    v.child(strip)
+                })
+                .when_some(note, |v, n| {
+                    v.child(
+                        text(n)
+                            .text_size(px(if empty_pairs { TEXT_CAPTION } else { 11.5 }))
+                            .text_color(rgb(if empty_pairs { muted() } else { faint() })),
+                    )
+                }),
+        )
+        .child(toggle_track(active))
+}
+fn takeover_indicator(label: &'static str, on: bool) -> View {
+    let dot_color = if on { mint() } else { faint() };
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(PILL_RADIUS))
+        .bg(if on {
+            tone_rgba(alpha(mint(), 0x1a), alpha(mint(), 0x12))
+        } else {
+            inset_bg()
+        })
+        .border_1()
+        .border_color(if on {
+            tone_rgba(alpha(mint(), 0x32), alpha(mint(), 0x26))
+        } else {
+            well_edge()
+        })
+        .child(status_dot(dot_color, 6.))
+        .child(
+            text(format!(
+                "{label} · {}",
+                if on { t().common.on } else { t().common.off }
+            ))
+            .number_of_lines(1)
+            .text_size(px(TEXT_CAPTION))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if on { mint() } else { muted() })),
+        )
 }
 fn general(_: Inputs, s: &crate::service::Status) -> AnyElement {
     let st = &t().settings;
@@ -342,11 +465,10 @@ fn general(_: Inputs, s: &crate::service::Status) -> AnyElement {
                 .w(px(SETTING_CHOICE_WIDTH)),
         )
         .into_element(),
-        setting_toggle(
+        shortcuts_toggle(
             st.basic.shortcuts,
-            hint(st.basic.shortcuts_hint),
+            st.basic.shortcuts_hint,
             s.prefs.global_shortcuts,
-            true,
             || {
                 session::send(Message::Set(Change::GlobalShortcuts(
                     !session::status().prefs.global_shortcuts,
@@ -421,35 +543,11 @@ fn network(i: Inputs, page: Signal<Page>, s: &crate::service::Status) -> AnyElem
         .flex_wrap()
         .items_center()
         .gap_2()
-        .child(status_badge(
-            format!(
-                "{} · {}",
-                t().common.system_proxy,
-                if sys_on {
-                    t().common.on
-                } else {
-                    t().common.off
-                }
-            ),
-            if sys_on { mint() } else { muted() },
-            sys_on,
-        ))
+        .child(takeover_indicator(t().common.system_proxy, sys_on))
         .when(crate::network::tun_supported(), |v| {
-            v.child(status_badge(
-                format!(
-                    "{} · {}",
-                    t().common.tun_mode,
-                    if tun_on {
-                        t().common.on
-                    } else {
-                        t().common.off
-                    }
-                ),
-                if tun_on { mint() } else { muted() },
-                tun_on,
-            ))
+            v.child(takeover_indicator(t().common.tun_mode, tun_on))
         })
-        .child(compact(st.network.go_home, true, move || {
+        .child(ghost_button(st.network.go_home, true, move || {
             navigate(page, Page::Home)
         }));
     let mut takeover = vec![
@@ -518,7 +616,11 @@ fn network(i: Inputs, page: Signal<Page>, s: &crate::service::Status) -> AnyElem
             })
         }))
         .when(i.port_error.get(), |v| {
-            v.child(warning(st.network.port_invalid))
+            v.child(
+                view()
+                    .pb_2()
+                    .child(super::library::danger_banner(st.network.port_invalid)),
+            )
         });
     view()
         .pb_1()
@@ -610,7 +712,13 @@ fn bypass_row(i: Inputs, s: &crate::service::Status) -> AnyElement {
                 )
             })
         }))
-        .when(i.bypass_error.get(), |v| v.child(warning(n.bypass_invalid)))
+        .when(i.bypass_error.get(), |v| {
+            v.child(
+                view()
+                    .pb_2()
+                    .child(super::library::danger_banner(n.bypass_invalid)),
+            )
+        })
         .into_element()
 }
 /// A destructive change waits under its row for a second, explicit press.
@@ -628,7 +736,7 @@ fn confirm(
         .border_curve(BorderCurve::Continuous)
         .bg(rgb(warn_soft()))
         .border_1()
-        .border_color(alpha(warn_color(), 0x42))
+        .border_color(rgb(warn_edge()))
         .child(
             text(message)
                 .text_size(px(TEXT_CAPTION))
@@ -852,26 +960,21 @@ fn storage(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
     .into_iter()
     .map(|(label, key)| setting_nav(label, move || reveal(key)).into_element())
     .collect();
-    view().pb_3().child(rows_body(rows)).child(divider()).child(
+    view().pb_4().child(rows_body(rows)).child(divider()).child(
         view()
-            .pt_3()
-            .gap_2()
+            .pt_4()
+            .gap_3()
             .child(
                 view()
-                    .gap(px(2.))
-                    .child(
-                        text(t().files.backup.title)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(rgb(muted())),
-                    )
+                    .gap(px(3.))
+                    .child(eyebrow_label(t().files.backup.title))
                     .child(
                         text(t().settings.folders.backup_hint)
                             .text_size(px(TEXT_CAPTION))
                             .text_color(rgb(muted())),
                     ),
             )
-            .child(super::library::backup_controls(i, ready)),
+            .child(metric_well(super::library::backup_controls(i, ready))),
     )
 }
 const ICON_GENERAL: &str =
@@ -911,66 +1014,83 @@ const NOTICES: [(&str, &str); 5] = [
 fn about_card(core_version: &str) -> impl IntoElement {
     let a = &t().settings.about;
     let link = |label: &'static str, url: &'static str| {
-        action(label, true, move || commands::open_url(url))
+        ghost_button(label, true, move || commands::open_url(url))
     };
-    let mut notices = view().gap_1().child(title(a.notices));
-    for (name, license) in NOTICES {
-        notices = notices.child(info_row(name, license, true));
+    let mut notice_rows = view().gap_2();
+    for (n, (name, license)) in NOTICES.into_iter().enumerate() {
+        notice_rows = notice_rows.child(info_row(name, license, n > 0));
     }
+    let identity = metric_well(
+        view()
+            .gap_3()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
+                            .w(px(44.))
+                            .h(px(44.)),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(
+                                text("Clash Lite")
+                                    .text_size(px(TEXT_TITLE))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ink())),
+                            )
+                            .child(subtle(a.tagline)),
+                    )
+                    .child(semantic_badge(
+                        a.version(env!("CARGO_PKG_VERSION")),
+                        accent(),
+                    )),
+            )
+            .child(info_row(
+                a.core,
+                if core_version.is_empty() {
+                    "—".to_owned()
+                } else {
+                    format!("Concord {core_version}")
+                },
+                true,
+            ))
+            .child(info_row(a.license, "PolyForm Noncommercial 1.0.0", true))
+            .child(
+                text(a.license_note)
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(rgb(faint())),
+            ),
+    );
     view()
         .pt_3()
         .pb_4()
         .gap_3()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(
-                    svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
-                        .w(px(44.))
-                        .h(px(44.)),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .gap(px(2.))
-                        .child(
-                            text("Clash Lite")
-                                .text_size(px(TEXT_TITLE))
-                                .font_weight(FontWeight::BOLD),
-                        )
-                        .child(subtle(a.tagline)),
-                )
-                .child(status_badge(
-                    a.version(env!("CARGO_PKG_VERSION")),
-                    accent(),
-                    false,
-                )),
-        )
-        .child(info_row(
-            a.core,
-            if core_version.is_empty() {
-                "—".to_owned()
-            } else {
-                format!("Concord {core_version}")
-            },
-            true,
-        ))
-        .child(info_row(a.license, "PolyForm Noncommercial 1.0.0", true))
-        .child(subtle(a.license_note))
+        .child(identity)
         .child(
             view()
                 .flex_row()
                 .flex_wrap()
-                .gap_2()
+                .items_center()
+                .gap_1()
                 .child(link(a.source, SOURCE_URL))
                 .child(link(a.website, WEBSITE_URL))
                 .child(link(a.community, COMMUNITY_URL))
                 .child(link(t().update.releases, RELEASES_URL)),
         )
         .child(divider())
-        .child(notices)
+        .child(
+            view()
+                .pt_1()
+                .gap_2()
+                .child(eyebrow_label(a.notices))
+                .child(metric_well(notice_rows)),
+        )
 }
 fn language_control(choice: crate::i18n::Language) -> impl IntoElement {
     use crate::i18n::{Language, languages};
@@ -1058,18 +1178,32 @@ fn labeled_field(
     hint: &'static str,
 ) -> impl IntoElement {
     view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(text(label).w(px(104.)))
-        .child(field(value, hint))
+        .gap(px(6.))
+        .child(eyebrow_label(label))
+        .child(view().flex_row().child(field(value, hint)))
 }
 fn dns_card(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
     let saved = s.dns.clone();
     let running = s.phase == Phase::Running;
     let ready = !s.library.busy && s.phase != Phase::Starting;
     let d = &t().settings.dns;
-    let mut body = view().gap_3().child(setting_toggle(
+    let mut body = view().gap_3().child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(eyebrow_label(d.title))
+            .child(semantic_badge(
+                if saved.custom {
+                    t().common.on
+                } else {
+                    t().common.off
+                },
+                if saved.custom { mint() } else { muted() },
+            )),
+    );
+    body = body.child(setting_toggle(
         d.custom,
         hint(if saved.custom {
             d.custom_on
@@ -1101,18 +1235,21 @@ fn dns_card(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
             }
         },
     ));
-    body = body
-        .child(labeled_field(
-            d.main,
-            i.dns_main,
-            "223.5.5.5, https://dns.example/dns-query",
-        ))
-        .child(labeled_field(d.fallback, i.dns_fallback, d.optional))
-        .child(labeled_field(
-            d.policy,
-            i.dns_policy,
-            "+.corp.example=192.0.2.1; geosite:cn=223.5.5.5",
-        ));
+    body = body.child(metric_well(
+        view()
+            .gap_3()
+            .child(labeled_field(
+                d.main,
+                i.dns_main,
+                "223.5.5.5, https://dns.example/dns-query",
+            ))
+            .child(labeled_field(d.fallback, i.dns_fallback, d.optional))
+            .child(labeled_field(
+                d.policy,
+                i.dns_policy,
+                "+.corp.example=192.0.2.1; geosite:cn=223.5.5.5",
+            )),
+    ));
     if crate::dns::FAKE_IP_SUPPORTED {
         let fake = saved.fake_ip;
         let base = saved.clone();
@@ -1133,33 +1270,60 @@ fn dns_card(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
         || i.dns_fallback.get() != crate::dns::format_servers(&saved.fallback)
         || i.dns_policy.get() != crate::dns::format_policy(&saved.policy);
     let error = i.dns_error.get();
-    body.when(!error.is_empty(), |v| v.child(warning(error)))
-        .child(
-            view()
-                .flex_row()
-                .gap_2()
-                .justify_end()
-                .when(edited, |v| {
-                    let original = saved.clone();
-                    let base = saved.clone();
-                    v.child(action(t().common.cancel, true, move || {
-                        i.reset_dns(&original)
-                    }))
-                    .child(primary_action(d.save, ready, move || {
-                        match i.edited_dns(&base) {
-                            Ok(next) => {
-                                i.dns_error.set(String::new());
-                                session::send(Message::Dns(next));
-                            }
-                            Err(e) => i.dns_error.set(e.into()),
+    body.when(!error.is_empty(), |v| {
+        v.child(super::library::danger_banner(error))
+    })
+    .child(
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(action(d.flush, running, || {
+                session::send(Message::FlushDns)
+            }))
+            .child(view().flex_1())
+            .when(edited, |v| {
+                let original = saved.clone();
+                let base = saved.clone();
+                v.child(ghost_button(t().common.cancel, true, move || {
+                    i.reset_dns(&original)
+                }))
+                .child(primary_action(d.save, ready, move || {
+                    match i.edited_dns(&base) {
+                        Ok(next) => {
+                            i.dns_error.set(String::new());
+                            session::send(Message::Dns(next));
                         }
-                    }))
-                })
-                .child(action(d.flush, running, || {
-                    session::send(Message::FlushDns)
-                })),
-        )
-        .when_some(s.notice.clone(), |v, n| v.child(subtle(n)))
+                        Err(e) => i.dns_error.set(e.into()),
+                    }
+                }))
+            }),
+    )
+    .when_some(s.notice.clone(), |v, n| v.child(subtle(n)))
+}
+#[test]
+fn shortcut_hint_splits_keycap_pairs_and_preserves_fallback() {
+    let (zh_pairs, zh_note) = shortcut_items(
+        "Ctrl+Alt+C 打开窗口，Ctrl+Alt+P 开关系统代理，Ctrl+Alt+M 切换代理模式。Linux 桌面可能会弹窗确认或让你改键。",
+    );
+    assert_eq!(zh_pairs.len(), 3);
+    assert_eq!(zh_pairs[0], ("Ctrl+Alt+C".into(), "打开窗口".into()));
+    assert!(zh_note.is_some());
+
+    let (en_pairs, en_note) = shortcut_items(
+        "Ctrl+Alt+C opens the window, Ctrl+Alt+P toggles the system proxy, Ctrl+Alt+M switches the proxy mode. Linux desktops may ask you to confirm or pick other keys.",
+    );
+    assert_eq!(en_pairs.len(), 3);
+    assert_eq!(
+        en_pairs[2],
+        ("Ctrl+Alt+M".into(), "switches the proxy mode".into())
+    );
+    assert!(en_note.is_some());
+
+    let (fb_pairs, fb_note) = shortcut_items("Plain fallback sentence");
+    assert!(fb_pairs.is_empty());
+    assert_eq!(fb_note.as_deref(), Some("Plain fallback sentence"));
 }
 #[test]
 fn every_language_flag_is_in_the_bundled_font() {
@@ -1211,16 +1375,29 @@ fn geo_card(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
                 .items_center()
                 .gap_3()
                 .child(view().flex_1().child(subtle(g.hint)))
-                .child(status_badge(status, muted(), false)),
+                .child(semantic_badge(
+                    status,
+                    if meta.updated == 0 { muted() } else { accent() },
+                )),
         )
-        .child(view().flex_row().child(field(i.geo_site, g.site_url)))
-        .child(view().flex_row().child(field(i.geo_mmdb, g.mmdb_url)))
-        .when(!custom.is_empty(), |v| {
-            v.child(subtle(custom.join("  ·  ")))
-        })
+        .child(metric_well(
+            view()
+                .gap_3()
+                .child(labeled_field(g.site_url, i.geo_site, g.site_url))
+                .child(labeled_field(g.mmdb_url, i.geo_mmdb, g.mmdb_url))
+                .when(!custom.is_empty(), |v| {
+                    v.child(
+                        text(custom.join("  ·  "))
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(faint())),
+                    )
+                }),
+        ))
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
+                .items_center()
                 .gap_2()
                 .child(primary_action(
                     if state.busy { g.updating } else { g.update },
@@ -1232,14 +1409,16 @@ fn geo_card(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
                         }))
                     },
                 ))
-                .child(action(g.reset, !state.busy && meta.updated != 0, || {
-                    session::send(Message::Geo(GeoRequest::Reset))
-                })),
+                .child(ghost_button(
+                    g.reset,
+                    !state.busy && meta.updated != 0,
+                    || session::send(Message::Geo(GeoRequest::Reset)),
+                )),
         )
         .when_some(state.result, |v, r| {
             v.child(match r {
                 Ok(text) => subtle(text).into_element(),
-                Err(e) => warning(e).into_element(),
+                Err(e) => super::library::danger_banner(e).into_element(),
             })
         })
 }

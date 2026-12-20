@@ -1,4 +1,60 @@
 use super::*;
+
+const ACTIVITY_ICON: &str = include_str!("../../../assets/ui/activity.svg");
+const LOADER_ICON: &str = include_str!("../../../assets/ui/loader-circle.svg");
+const PLAY_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>"#;
+const GAUGE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>"#;
+
+fn tip(label: impl Into<String>) -> View {
+    view()
+        .px_2()
+        .py_1()
+        .rounded(px(CHIP_RADIUS))
+        .bg(rgb(surface_elevated()))
+        .border_1()
+        .border_color(card_edge())
+        .shadow(thumb_shadow())
+        .child(
+            text(label.into())
+                .text_size(px(TEXT_CAPTION))
+                .text_color(rgb(ink())),
+        )
+}
+
+fn inline_badge(label: impl Into<String>, color: u32) -> View {
+    view()
+        .flex_shrink_0()
+        .justify_center()
+        .child(semantic_badge(label, color))
+}
+
+fn site_latency_color(ms: u64) -> u32 {
+    if ms == 0 {
+        danger_color()
+    } else if ms < 150 {
+        mint()
+    } else if ms < 400 {
+        warn_color()
+    } else {
+        danger_color()
+    }
+}
+
+fn stream_color(result: &str) -> u32 {
+    let p = &t().probes;
+    if result.is_empty() || result == p.unverified {
+        faint()
+    } else if result == p.detecting {
+        accent()
+    } else if result.starts_with(p.reachable) {
+        mint()
+    } else if result == p.redirected {
+        warn_color()
+    } else {
+        danger_color()
+    }
+}
+
 pub(in crate::ui) const SITES: [(&str, &str); 8] = [
     ("Apple", "www.apple.com"),
     ("Microsoft", "www.microsoft.com"),
@@ -9,11 +65,13 @@ pub(in crate::ui) const SITES: [(&str, &str); 8] = [
     ("ChatGPT", "chatgpt.com"),
     ("Gemini", "gemini.google.com"),
 ];
+
 #[derive(Debug, Clone, PartialEq)]
 struct Measurement {
     code: u16,
     ms: u64,
 }
+
 impl Measurement {
     fn parse(text: &str) -> Result<Self, String> {
         let none = t().probes.no_response;
@@ -39,6 +97,7 @@ impl Measurement {
 fn probe(host: &str, port: u16) -> Result<Measurement, String> {
     request(host, port, false).map(|(m, _)| m)
 }
+
 fn request(host: &str, port: u16, media: bool) -> Result<(Measurement, Option<String>), String> {
     let mut curl = crate::subscriptions::curl()?;
     curl.arg("-q");
@@ -80,10 +139,11 @@ fn request(host: &str, port: u16, media: bool) -> Result<(Measurement, Option<St
         media.then(|| site_locale(host, url)).flatten(),
     ))
 }
+
 fn site_locale(host: &str, raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
     let domain = host.strip_prefix("www.")?;
-    if url.scheme() != "https" || !matches!(url.host_str(),Some(h) if h==domain || h==host) {
+    if url.scheme() != "https" || !matches!(url.host_str(), Some(h) if h == domain || h == host) {
         return None;
     }
     let path = url.path_segments()?.next()?;
@@ -108,6 +168,7 @@ pub(in crate::ui) struct Checks {
     diagnosis: Signal<Option<Vec<crate::diagnose::Check>>>,
     diagnosing: Signal<bool>,
 }
+
 impl Checks {
     pub(in crate::ui) fn new() -> Self {
         Self {
@@ -248,27 +309,41 @@ impl Checks {
         });
     }
 }
+
 fn site_tile_slot() -> View {
     view().flex_1().min_w(px(0.))
 }
 
-fn probe_badge(label: String, color: u32, with_dot: bool) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(PILL_RADIUS))
-        .bg(rgba((color << 8) | 28))
-        .when(with_dot, |v| v.child(status_dot(color, 7.)))
-        .child(
-            text(label)
-                .tabular_nums()
-                .text_size(px(TEXT_CAPTION))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(color)),
-        )
+fn tile_action_btn(busy: bool, enabled: bool, press: impl Fn() + 'static) -> AnyElement {
+    let p = &t().probes;
+    if busy {
+        button()
+            .disabled(true)
+            .w(px(28.))
+            .h(px(28.))
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .rounded(px(CONTROL_RADIUS - 1.))
+            .bg(inset_bg())
+            .accessibility_label(p.testing)
+            .child(
+                svg(nsh_core::element::ImageSrc::svg_markup(LOADER_ICON))
+                    .w(px(14.))
+                    .h(px(14.))
+                    .text_color(rgb(accent()))
+                    .animate_spin(),
+            )
+            .into_element()
+    } else {
+        icon_action_btn(PLAY_ICON, enabled, press)
+            .w(px(28.))
+            .h(px(28.))
+            .rounded(px(CONTROL_RADIUS - 1.))
+            .accessibility_label(p.test)
+            .tooltip(tip(p.test))
+            .into_element()
+    }
 }
 
 pub(in crate::ui) fn site_columns(width: usize) -> usize {
@@ -283,6 +358,239 @@ pub(in crate::ui) fn site_columns(width: usize) -> usize {
         1
     }
 }
+
+fn traffic_stats(s: &crate::service::Status) -> View {
+    let d = &t().dashboard;
+    let days = &s.traffic.days;
+    let total = days
+        .iter()
+        .fold((0u64, 0u64), |a, (_, down, up)| (a.0 + down, a.1 + up));
+    let peak = days
+        .iter()
+        .map(|(_, down, up)| (*down).max(*up))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let active_days: Vec<_> = days
+        .iter()
+        .copied()
+        .filter(|(_, down, up)| *down > 0 || *up > 0)
+        .rev()
+        .collect();
+    let label = |day: i64| {
+        let (_, m, dom) = crate::logs::civil(day);
+        format!("{m}/{dom}")
+    };
+    let upload_color = upload_tint();
+    let pair_cell = |heading: &'static str, (down, up): (u64, u64)| {
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .px_3()
+            .gap(px(4.))
+            .child(
+                text(heading)
+                    .number_of_lines(1)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(muted())),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(symbol(ARROW_DOWN, 11., accent()))
+                            .child(
+                                text(bytes(down))
+                                    .tabular_nums()
+                                    .number_of_lines(1)
+                                    .text_size(px(TEXT_SMALL))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ink())),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(symbol(ARROW_UP, 11., upload_color))
+                            .child(
+                                text(bytes(up))
+                                    .tabular_nums()
+                                    .number_of_lines(1)
+                                    .text_size(px(TEXT_SMALL))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(ink())),
+                            ),
+                    ),
+            )
+    };
+    let total_cell = |heading: &'static str, value: u64, color: u32, icon: &'static str| {
+        view()
+            .flex_1()
+            .min_w(px(0.))
+            .px_3()
+            .gap(px(4.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(status_dot(color, 6.))
+                    .child(
+                        text(heading)
+                            .number_of_lines(1)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(muted())),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(symbol(icon, 13., color))
+                    .child(
+                        text(bytes(value))
+                            .tabular_nums()
+                            .number_of_lines(1)
+                            .text_size(px(17.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(ink())),
+                    ),
+            )
+    };
+
+    let kpi_card = card(metric_well(
+        view()
+            .flex_row()
+            .items_center()
+            .py(px(2.))
+            .child(pair_cell(d.today, s.traffic.today))
+            .child(view().w(px(1.)).h(px(34.)).bg(hairline()))
+            .child(pair_cell(d.month, s.traffic.month))
+            .child(view().w(px(1.)).h(px(34.)).bg(hairline()))
+            .child(total_cell(d.download, total.0, accent(), ARROW_DOWN))
+            .child(view().w(px(1.)).h(px(34.)).bg(hairline()))
+            .child(total_cell(d.upload, total.1, upload_color, ARROW_UP)),
+    ));
+
+    let row_hover = tone(0x1e212a, 0xf4f6fa);
+    let mut breakdown = view().gap_2().child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(eyebrow_label(d.history_title))
+            .child(subtle(d.history_hint)),
+    );
+    if active_days.is_empty() {
+        breakdown = breakdown.child(empty_state_panel(
+            ACTIVITY_ICON,
+            d.history_empty,
+            d.history_hint,
+        ));
+    } else {
+        for (day, down, up) in active_days {
+            let down_ratio = (down as f32 / peak as f32).clamp(0., 1.);
+            let up_ratio = (up as f32 / peak as f32).clamp(0., 1.);
+            let bar_track = |ratio: f32, color: u32| {
+                view()
+                    .flex_1()
+                    .h(px(5.))
+                    .rounded(px(PILL_RADIUS))
+                    .bg(inset_bg())
+                    .overflow_hidden()
+                    .when(ratio > 0., |v| {
+                        v.child(
+                            view()
+                                .h_full()
+                                .w(relative(ratio))
+                                .rounded(px(PILL_RADIUS))
+                                .bg(rgb(color)),
+                        )
+                    })
+            };
+            breakdown = breakdown.child(divider()).child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .px_2()
+                    .mx(px(-8.))
+                    .py(px(6.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .transition()
+                    .duration(MOTION_FAST)
+                    .hover(move |s| s.bg(rgb(row_hover)))
+                    .child(
+                        text(label(day))
+                            .tabular_nums()
+                            .flex_shrink_0()
+                            .w(px(46.))
+                            .text_size(px(TEXT_SMALL))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(muted())),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(80.))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(bar_track(down_ratio, accent()))
+                            .child(bar_track(up_ratio, upload_color)),
+                    )
+                    .child(
+                        text(bytes(down))
+                            .tabular_nums()
+                            .flex_shrink_0()
+                            .w(px(76.))
+                            .text_right()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(accent())),
+                    )
+                    .child(
+                        text(bytes(up))
+                            .tabular_nums()
+                            .flex_shrink_0()
+                            .w(px(76.))
+                            .text_right()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(upload_color)),
+                    )
+                    .child(
+                        text(bytes(down.saturating_add(up)))
+                            .tabular_nums()
+                            .flex_shrink_0()
+                            .w(px(82.))
+                            .text_right()
+                            .text_size(px(TEXT_SMALL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ink())),
+                    ),
+            );
+        }
+    }
+
+    view()
+        .gap_4()
+        .child(kpi_card)
+        .child(crate::ui::dashboard::history(s))
+        .child(card(breakdown))
+}
+
 pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let s = session::status();
     let checks = i.checks;
@@ -291,59 +599,98 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let ready = s.http_port.is_some() && s.phase == Phase::Running;
     let p = &t().probes;
     let columns = i.probe_cols.get();
+    let tile_hover_edge = tone_rgba(alpha(0xffffff, 0x16), alpha(0x0f172a, 0x16));
+    let tile_hover_bg = tone(0x232630, 0xf8f9fc);
+
     let mut tiles = Vec::new();
     for (index, (name, host)) in SITES.iter().enumerate() {
-        let (label, color) = if busy[index] {
-            (p.testing.to_string(), accent())
+        let (badge_label, detail, color) = if busy[index] {
+            (p.testing.to_string(), p.testing.to_string(), accent())
         } else {
             match &results[index] {
-                None => (p.untested.into(), muted()),
-                Some(Err(e)) => (e.clone(), latency(0)),
-                Some(Ok(m)) => (format!("HTTP {}   ·   {} ms", m.code, m.ms), latency(m.ms)),
+                None => (p.untested.to_string(), p.untested.to_string(), faint()),
+                Some(Err(e)) => (e.clone(), e.clone(), danger_color()),
+                Some(Ok(m)) if m.code >= 400 => (
+                    format!("HTTP {}", m.code),
+                    format!("HTTP {} · {} ms", m.code, m.ms),
+                    danger_color(),
+                ),
+                Some(Ok(m)) => (
+                    format!("{} ms", m.ms),
+                    format!("HTTP {} · {} ms", m.code, m.ms),
+                    site_latency_color(m.ms),
+                ),
             }
         };
         tiles.push(
             site_tile_slot()
                 .test_id(&format!("site-tile-{index}"))
-                .p_3()
-                .gap_2()
+                .px_3()
+                .py(px(10.))
                 .rounded(px(SUBCARD_RADIUS))
                 .border_curve(BorderCurve::Continuous)
                 .bg(rgb(surface_alt()))
+                .border_1()
+                .border_color(hairline())
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(rgb(tile_hover_bg)).border_color(tile_hover_edge))
+                .tooltip(tip(detail))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_2()
-                        .child(icons::mark(i, "", "", host, 28.))
+                        .gap(px(10.))
+                        .child(
+                            view()
+                                .w(px(32.))
+                                .h(px(32.))
+                                .flex_shrink_0()
+                                .rounded(px(9.))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(rgb(tone(0x16181e, 0xffffff)))
+                                .border_1()
+                                .border_color(hairline())
+                                .items_center()
+                                .justify_center()
+                                .child(icons::mark(i, "", "", host, 20.)),
+                        )
                         .child(
                             view()
                                 .flex_1()
                                 .min_w(px(0.))
+                                .gap(px(1.))
                                 .child(
                                     text(*name)
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(TEXT_TITLE))
-                                        .number_of_lines(1),
+                                        .text_size(px(TEXT_SMALL))
+                                        .text_color(rgb(ink()))
+                                        .number_of_lines(1)
+                                        .truncate(),
                                 )
                                 .child(
                                     text(*host)
-                                        .text_size(px(TEXT_CAPTION))
-                                        .text_color(rgb(muted()))
-                                        .number_of_lines(1),
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(faint()))
+                                        .number_of_lines(1)
+                                        .truncate(),
                                 ),
                         )
-                        .child(task_action(p.test, ready, busy[index], false, move || {
-                            checks.run(index)
-                        })),
-                )
-                .child(view().flex_row().child(probe_badge(
-                    label,
-                    color,
-                    busy[index] || results[index].is_some(),
-                ))),
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(6.))
+                                .child(inline_badge(badge_label, color))
+                                .child(tile_action_btn(busy[index], ready, move || {
+                                    checks.run(index)
+                                })),
+                        ),
+                ),
         );
     }
+
     let mut grid = view().gap_3();
     let mut tiles = tiles.into_iter();
     while tiles.len() > 0 {
@@ -358,6 +705,7 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         }
         grid = grid.child(row);
     }
+
     let sites = view()
         .gap_3()
         .child(section_header(
@@ -376,6 +724,7 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         ))
         .when(!ready, |v| v.child(empty(page, p.not_ready)))
         .child(grid);
+
     let groups = session::groups().unwrap_or_default().groups;
     let choice = i.speed_group.get();
     let eligible: Vec<_> = groups
@@ -386,34 +735,42 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         .iter()
         .find(|g| g.name == choice)
         .or_else(|| eligible.first());
-    let mut rows = view().gap_3().child(section_header(
+
+    let mut speed_rows = view().gap_3().child(section_header(
         p.speed_title,
         Some(p.speed_hint.into()),
         None,
     ));
+
     if let Some(group) = current {
-        let mut buttons = view().flex_row().flex_wrap().items_center().gap_2().child(
-            dropdown({
-                let name = group.name.clone();
-                move || name.clone()
-            })
-            .items(
-                eligible
-                    .iter()
-                    .map(|g| nsh_base::SelectItem::new(g.name.clone(), g.name.clone()))
-                    .collect::<Vec<_>>(),
-            )
-            .value(Some(SharedString::from(group.name.clone())))
-            .on_change(move |v: &Option<SharedString>| {
-                if let Some(name) = v {
-                    i.speed_group.set(name.to_string())
-                }
-            })
-            .disabled(s.bandwidth.running)
-            .min_w(px(180.))
-            .max_w(px(300.))
-            .flex_1(),
-        );
+        let mut buttons = view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                dropdown({
+                    let name = group.name.clone();
+                    move || name.clone()
+                })
+                .items(
+                    eligible
+                        .iter()
+                        .map(|g| nsh_base::SelectItem::new(g.name.clone(), g.name.clone()))
+                        .collect::<Vec<_>>(),
+                )
+                .value(Some(SharedString::from(group.name.clone())))
+                .on_change(move |v: &Option<SharedString>| {
+                    if let Some(name) = v {
+                        i.speed_group.set(name.to_string())
+                    }
+                })
+                .disabled(s.bandwidth.running)
+                .min_w(px(180.))
+                .max_w(px(300.))
+                .flex_1(),
+            );
         for (label, auto) in [(p.speed_only, false), (p.speed_select, true)] {
             if auto && !group.selectable() {
                 continue;
@@ -429,42 +786,185 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                 press,
             ));
         }
-        rows = rows.child(buttons);
+        if s.bandwidth.running {
+            buttons = buttons.child(danger_action(t().common.stop, true, || {
+                session::send(Message::Bandwidth(None))
+            }));
+        }
+        speed_rows = speed_rows.child(toolbar_tray(buttons));
         if s.delay_group.is_some() {
-            rows = rows.child(subtle(p.delay_running));
+            speed_rows = speed_rows.child(subtle(p.delay_running));
         }
     } else {
-        rows = rows.child(subtle(p.no_groups));
+        speed_rows = speed_rows.child(empty_state_panel(GAUGE_ICON, p.no_groups, p.speed_hint));
     }
-    rows = rows.when(!s.bandwidth.message.is_empty(), |v| {
-        v.child(subtle(s.bandwidth.message.clone()))
-    });
-    if s.bandwidth.running {
-        rows = rows.child(danger_action(t().common.stop, true, || {
-            session::send(Message::Bandwidth(None))
-        }));
-    }
+
     let mut rates: Vec<_> = s.bandwidth.rates.iter().collect();
     rates.sort_by_key(|(_, rate)| std::cmp::Reverse(**rate));
-    for (name, rate) in rates {
-        rows = rows.child(info_row(name.clone(), crate::bandwidth::speed(*rate), true));
+    if !rates.is_empty() || s.bandwidth.running || !s.bandwidth.message.is_empty() {
+        let peak_rate = rates.first().map(|(_, r)| **r).unwrap_or(0);
+        let top_name = rates.first().map(|(n, _)| (*n).clone());
+        let hero_readout = metric_well(
+            view()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            view()
+                                .gap(px(3.))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            status_dot(
+                                                if s.bandwidth.running {
+                                                    accent()
+                                                } else if peak_rate > 0 {
+                                                    mint()
+                                                } else {
+                                                    faint()
+                                                },
+                                                6.5,
+                                            )
+                                            .when(s.bandwidth.running, |d| d.animate_pulse()),
+                                        )
+                                        .child(eyebrow_label(p.speed_title)),
+                                )
+                                .child(
+                                    text(if peak_rate > 0 {
+                                        crate::bandwidth::speed(peak_rate)
+                                    } else {
+                                        "—".into()
+                                    })
+                                    .tabular_nums()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(
+                                        if peak_rate > 0 { accent() } else { faint() },
+                                    )),
+                                ),
+                        )
+                        .when_some(top_name, |v, name| v.child(inline_badge(name, mint()))),
+                )
+                .when(s.bandwidth.running, |v| {
+                    v.child(
+                        view()
+                            .h(px(4.))
+                            .w_full()
+                            .rounded(px(PILL_RADIUS))
+                            .bg(rgb(edge()))
+                            .overflow_hidden()
+                            .child(
+                                view()
+                                    .h_full()
+                                    .w(relative(0.65))
+                                    .rounded(px(PILL_RADIUS))
+                                    .bg(rgb(accent()))
+                                    .animate_pulse(),
+                            ),
+                    )
+                })
+                .when(!s.bandwidth.message.is_empty(), |v| {
+                    v.child(subtle(s.bandwidth.message.clone()))
+                }),
+        );
+        speed_rows = speed_rows.child(hero_readout);
+
+        if !rates.is_empty() {
+            let max_rate = peak_rate.max(1) as f32;
+            let bar_fill = tone_rgba(alpha(accent(), 0x38), alpha(accent(), 0x26));
+            let mut list = view().gap_1();
+            for (rank, (name, rate)) in rates.iter().enumerate() {
+                let ratio = (**rate as f32 / max_rate).clamp(0., 1.);
+                list = list.when(rank > 0, |v| v.child(divider())).child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .py(px(7.))
+                        .child(inline_badge(
+                            format!("#{}", rank + 1),
+                            if rank == 0 { mint() } else { muted() },
+                        ))
+                        .child(
+                            text((*name).clone())
+                                .flex_1()
+                                .min_w(px(0.))
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ink())),
+                        )
+                        .child(
+                            view()
+                                .w(px(120.))
+                                .h(px(6.))
+                                .rounded(px(PILL_RADIUS))
+                                .bg(inset_bg())
+                                .overflow_hidden()
+                                .child(
+                                    view()
+                                        .h_full()
+                                        .w(relative(ratio))
+                                        .rounded(px(PILL_RADIUS))
+                                        .bg(bar_fill),
+                                ),
+                        )
+                        .child(
+                            text(crate::bandwidth::speed(**rate))
+                                .tabular_nums()
+                                .flex_shrink_0()
+                                .w(px(90.))
+                                .text_right()
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if rank == 0 { accent() } else { ink() })),
+                        ),
+                );
+            }
+            speed_rows = speed_rows.child(list);
+        }
+    } else if current.is_some() {
+        speed_rows = speed_rows.child(empty_state_panel(GAUGE_ICON, p.speed_title, p.speed_hint));
     }
+
     let mut diagnostics = view()
         .gap_3()
         .w_full()
         .min_w(px(0.))
-        .child(title(p.privacy_title))
         .child(
-            text(p.scope)
-                .w_full()
-                .text_size(px(TEXT_SMALL))
-                .text_color(rgb(muted())),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_3()
+                .child(title(p.privacy_title))
+                .child(action(p.webrtc, true, move || {
+                    if !open_diagnostics() {
+                        i.notify(t().probes.webrtc_failed);
+                    }
+                })),
         )
-        .child(view().flex_row().child(action(p.webrtc, true, move || {
-            if !open_diagnostics() {
-                i.notify(t().probes.webrtc_failed);
-            }
-        })));
+        .child(
+            metric_well(
+                text(p.scope)
+                    .w_full()
+                    .text_size(px(TEXT_CAPTION))
+                    .line_height(px(18.))
+                    .text_color(rgb(muted())),
+            )
+            .px_3()
+            .py(px(10.)),
+        );
+
     for (index, (name, host)) in [
         ("Netflix", "www.netflix.com"),
         ("Disney+", "www.disneyplus.com"),
@@ -473,18 +973,64 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     .enumerate()
     {
         let result = &checks.streams.get()[index];
+        let badge_text = if result.is_empty() {
+            p.unverified
+        } else {
+            result.as_str()
+        };
+        let badge_color = stream_color(badge_text);
         diagnostics = diagnostics.child(divider()).child(
             view()
                 .flex_row()
                 .items_center()
                 .flex_wrap()
-                .gap_2()
-                .child(text(name))
-                .child(view().flex_1())
-                .child(subtle(if result.is_empty() {
-                    p.unverified
-                } else {
-                    result.as_str()
+                .gap_3()
+                .py(px(4.))
+                .child(
+                    view()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .rounded(px(9.))
+                        .border_curve(BorderCurve::Continuous)
+                        .bg(rgb(surface_alt()))
+                        .border_1()
+                        .border_color(hairline())
+                        .items_center()
+                        .justify_center()
+                        .child(icons::mark(i, "", "", host, 20.)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(120.))
+                        .gap(px(1.))
+                        .child(
+                            text(name)
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ink())),
+                        )
+                        .child(
+                            text(host)
+                                .text_size(px(11.5))
+                                .text_color(rgb(faint()))
+                                .number_of_lines(1),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            status_dot(badge_color, 6.)
+                                .when(badge_text == p.detecting, |d| d.animate_pulse()),
+                        )
+                        .child(inline_badge(badge_text, badge_color)),
+                )
+                .child(ghost_button(p.open_site, true, move || {
+                    commands::open_url(&format!("https://{host}/"))
                 }))
                 .child(action(
                     p.detect,
@@ -494,18 +1040,16 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                             checks.media(index, host, port)
                         }
                     },
-                ))
-                .child(action(p.open_site, true, move || {
-                    commands::open_url(&format!("https://{host}/"))
-                })),
+                )),
         );
     }
     diagnostics = diagnostics.child(
         text(p.media_hint)
             .w_full()
-            .text_size(px(TEXT_SMALL))
-            .text_color(rgb(muted())),
+            .text_size(px(11.5))
+            .text_color(rgb(faint())),
     );
+
     let shown = i.test_view.get();
     let tabs = view().flex_row().child(segmented_bar(
         [p.tab_sites, p.tab_speed, p.tab_diagnose, p.tab_traffic]
@@ -521,9 +1065,9 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .collect(),
     ));
     let body = match shown {
-        1 => card(rows).into_element(),
+        1 => card(speed_rows).into_element(),
         2 => diagnosis(i).into_element(),
-        3 => crate::ui::dashboard::history(&s).into_element(),
+        3 => traffic_stats(&s).into_element(),
         _ => view()
             .gap_4()
             .child(card(sites))
@@ -532,6 +1076,7 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     };
     view().gap_4().child(tabs).child(body)
 }
+
 fn media_status(code: u16) -> &'static str {
     let p = &t().probes;
     match code {
@@ -542,6 +1087,7 @@ fn media_status(code: u16) -> &'static str {
         _ => p.unverified,
     }
 }
+
 #[test]
 fn reachability_does_not_assert_playback() {
     assert_eq!(
@@ -561,6 +1107,7 @@ fn reachability_does_not_assert_playback() {
     assert_eq!(media_status(403), p.forbidden);
     assert_eq!(media_status(500), p.unverified);
 }
+
 fn open_diagnostics() -> bool {
     let dir = session::data_dir();
     let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) else {
@@ -584,6 +1131,7 @@ fn open_diagnostics() -> bool {
     };
     std::process::Command::new(opener).arg(path).spawn().is_ok()
 }
+
 #[test]
 fn http_latency() {
     let m = Measurement::parse("200 0.328").unwrap();
@@ -600,64 +1148,154 @@ fn diagnosis(i: Inputs) -> impl IntoElement {
     let d = &t().diagnose;
     let busy = c.diagnosing.get();
     let result = c.diagnosis.get();
-    let mut body = view().gap_3().child(section_header(
-        d.title,
-        Some(d.hint.into()),
-        Some(
-            view()
-                .flex_row()
-                .gap_2()
-                .when_some(result.clone(), |v, checks| {
-                    v.child(compact(d.copy, true, move || {
-                        let text = crate::diagnose::report(
-                            &checks,
-                            env!("CARGO_PKG_VERSION"),
-                            crate::subscriptions::now(),
-                        );
-                        run_task(i.owner, async move {
-                            let result = nsh_core::element::set_clipboard_text(text).await;
-                            i.notify(
-                                if matches!(result, nsh_core::element::ClipboardWrite::Failed) {
-                                    t().files.copy_failed
-                                } else {
-                                    t().diagnose.copied
-                                },
+
+    let mut body = view()
+        .gap_3()
+        .child(eyebrow_label(d.report_title))
+        .child(section_header(
+            d.title,
+            Some(d.hint.into()),
+            Some(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .when_some(result.clone(), |v, checks| {
+                        v.child(ghost_button(d.copy, true, move || {
+                            let text = crate::diagnose::report(
+                                &checks,
+                                env!("CARGO_PKG_VERSION"),
+                                crate::subscriptions::now(),
                             );
-                        });
-                    }))
-                })
-                .child(primary_action(
-                    if busy { d.running } else { d.run },
-                    !busy,
-                    move || c.diagnose(),
-                ))
-                .into_element(),
-        ),
-    ));
-    for check in result.unwrap_or_default() {
-        let (label, color) = match check.level {
-            Level::Pass => (d.pass, mint()),
-            Level::Warn => (d.warn, warn_color()),
-            Level::Fail => (d.fail, danger_color()),
-        };
-        body = body.child(divider()).child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(status_badge(label.into(), color, true))
-                .child(
-                    view()
-                        .flex_1()
-                        .child(text(check.name).font_weight(FontWeight::SEMIBOLD))
-                        .child(
+                            run_task(i.owner, async move {
+                                let result = nsh_core::element::set_clipboard_text(text).await;
+                                i.notify(
+                                    if matches!(result, nsh_core::element::ClipboardWrite::Failed) {
+                                        t().files.copy_failed
+                                    } else {
+                                        t().diagnose.copied
+                                    },
+                                );
+                            });
+                        }))
+                    })
+                    .child(primary_action(
+                        if busy { d.running } else { d.run },
+                        !busy,
+                        move || c.diagnose(),
+                    ))
+                    .into_element(),
+            ),
+        ));
+
+    if let Some(checks) = result {
+        let pass_count = checks
+            .iter()
+            .filter(|ck| matches!(ck.level, Level::Pass))
+            .count();
+        let warn_count = checks
+            .iter()
+            .filter(|ck| matches!(ck.level, Level::Warn))
+            .count();
+        let fail_count = checks
+            .iter()
+            .filter(|ck| matches!(ck.level, Level::Fail))
+            .count();
+        body = body.child(
+            metric_well(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(status_dot(mint(), 7.))
+                            .child(inline_badge(format!("{} {pass_count}", d.pass), mint())),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(status_dot(warn_color(), 7.))
+                            .child(inline_badge(
+                                format!("{} {warn_count}", d.warn),
+                                warn_color(),
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(status_dot(danger_color(), 7.))
+                            .child(inline_badge(
+                                format!("{} {fail_count}", d.fail),
+                                danger_color(),
+                            )),
+                    ),
+            )
+            .px_3()
+            .py_2(),
+        );
+
+        let mut cards = view().gap_2();
+        for check in checks {
+            let (label, color) = match check.level {
+                Level::Pass => (d.pass, mint()),
+                Level::Warn => (d.warn, warn_color()),
+                Level::Fail => (d.fail, danger_color()),
+            };
+            cards = cards.child(
+                view()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(SUBCARD_RADIUS))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(rgb(surface_alt()))
+                    .border_1()
+                    .border_color(hairline())
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(status_dot(color, 8.))
+                            .child(
+                                text(check.name)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .text_size(px(TEXT_BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ink())),
+                            )
+                            .child(inline_badge(label, color)),
+                    )
+                    .child(
+                        metric_well(
                             text(check.detail)
                                 .tabular_nums()
-                                .text_color(rgb(muted()))
-                                .text_size(px(TEXT_SMALL)),
-                        ),
-                ),
-        );
+                                .font_family("ui-monospace")
+                                .text_size(px(12.))
+                                .text_color(rgb(muted())),
+                        )
+                        .px_3()
+                        .py_2(),
+                    ),
+            );
+        }
+        body = body.child(cards);
+    } else {
+        body = body.child(empty_state_panel(
+            ACTIVITY_ICON,
+            if busy { d.running } else { d.title },
+            d.hint,
+        ));
     }
+
     card(body)
 }

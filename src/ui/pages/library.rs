@@ -30,6 +30,8 @@ pub(in crate::ui) struct Editor {
     notice: Signal<String>,
     links: Signal<bool>,
     url_masked: Signal<bool>,
+    backup_open: Signal<bool>,
+    file_name: Signal<String>,
     restore: Signal<Option<std::path::PathBuf>>,
 }
 impl Editor {
@@ -55,6 +57,8 @@ impl Editor {
             notice: signal(String::new()),
             links: signal(false),
             url_masked: signal(false),
+            backup_open: signal(false),
+            file_name: signal(String::new()),
             restore: signal(None),
         }
     }
@@ -127,10 +131,16 @@ impl Editor {
         self.notice.set(String::new());
         self.confirm.set(None);
         self.loading.set(false);
+        self.file_name.set(String::new());
     }
     fn load(self, id: u64, path: std::path::PathBuf) {
         self.close();
         self.id.set(Some(id));
+        self.file_name.set(
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        );
         self.json.set(
             path.extension()
                 .is_some_and(|v| v.eq_ignore_ascii_case("json")),
@@ -269,16 +279,47 @@ fn interval(s: &str) -> Result<Option<u32>, &'static str> {
         .map(Some)
         .ok_or(t().subscription.interval_range)
 }
+pub(in crate::ui::pages) fn danger_banner(msg: impl Into<String>) -> View {
+    view()
+        .px_3()
+        .py(px(10.))
+        .rounded(px(SUBCARD_RADIUS))
+        .border_curve(BorderCurve::Continuous)
+        .bg(rgb(danger_soft()))
+        .border_1()
+        .border_color(alpha(danger_color(), 0x45))
+        .child(
+            text(msg.into())
+                .text_size(px(TEXT_SMALL))
+                .text_color(rgb(danger_color())),
+        )
+}
+fn icon_tooltip(label: &str) -> View {
+    view()
+        .px_2()
+        .py_1()
+        .rounded(px(CHIP_RADIUS))
+        .border_curve(BorderCurve::Continuous)
+        .bg(rgb(surface_elevated()))
+        .border_1()
+        .border_color(card_edge())
+        .shadow(thumb_shadow())
+        .child(
+            text(label.to_owned())
+                .text_size(px(TEXT_CAPTION))
+                .text_color(rgb(ink())),
+        )
+}
 pub(super) fn feedback() -> impl IntoElement {
     let s = session::status();
     let mut v = view();
     if s.library.busy {
-        return v.child(subtle(crate::i18n::t().files.applying));
+        return v.child(semantic_badge(crate::i18n::t().files.applying, accent()));
     }
     if let Some(r) = s.library.result {
         v = match r {
-            Ok(t) => v.child(subtle(t)),
-            Err(e) => v.child(warning(e)),
+            Ok(t) => v.child(semantic_badge(t, mint())),
+            Err(e) => v.child(semantic_badge(e, danger_color())),
         };
     }
     v
@@ -296,112 +337,98 @@ pub(in crate::ui) fn files(i: Inputs) -> impl IntoElement {
     let managing_card =
         active_modal_id.and_then(|target| s.library.cards.iter().find(|p| p.id == target).cloned());
     let masked = e.url_masked.get();
-    let eye_toggle = button()
-        .w(px(BTN_H))
-        .h(px(BTN_H))
-        .rounded(px(CONTROL_RADIUS))
-        .border_curve(BorderCurve::Continuous)
-        .border_1()
-        .border_color(control_edge())
-        .bg(rgb(control()))
+    let eye_label = if masked { f.show_link } else { f.hide_link };
+    let eye_toggle = icon_action_btn(
+        if masked {
+            include_str!("../../../assets/ui/eye.svg")
+        } else {
+            include_str!("../../../assets/ui/eye-off.svg")
+        },
+        true,
+        move || e.url_masked.set(!e.url_masked.get_untracked()),
+    )
+    .accessibility_label(eye_label)
+    .tooltip(icon_tooltip(eye_label));
+    let import_row = view()
+        .flex_1()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .gap_2()
         .items_center()
-        .justify_center()
-        .accessibility_label(if masked { f.show_link } else { f.hide_link })
-        .when(true, interactive)
-        .on_press(move || e.url_masked.set(!e.url_masked.get_untracked()))
         .child(
-            svg(nsh_core::element::ImageSrc::svg_markup(if masked {
-                include_str!("../../../assets/ui/eye.svg")
-            } else {
-                include_str!("../../../assets/ui/eye-off.svg")
-            }))
-            .w(px(16.))
-            .h(px(16.))
-            .text_color(rgb(muted())),
-        );
+            view()
+                .flex_1()
+                .min_w(px(240.))
+                .flex_row()
+                .gap(px(6.))
+                .items_center()
+                .child(if masked {
+                    masked_field(url, f.paste_link).into_element()
+                } else {
+                    field(url, f.paste_link).into_element()
+                })
+                .child(eye_toggle),
+        )
+        .child(dynamic(move || {
+            view().when(!url.get().is_empty(), |v| {
+                v.child(ghost_button(t().common.clear, true, move || {
+                    url.set(String::new())
+                }))
+            })
+        }))
+        .child(view().w(px(1.)).h(px(20.)).bg(hairline()).mx(px(2.)))
+        .child(button_group(vec![
+            primary_action(f.import, ready, move || {
+                let value = url.get_untracked().trim().to_owned();
+                if value.is_empty() {
+                    e.notice.set(f.link_required.into());
+                    return;
+                }
+                e.notice.set(String::new());
+                url.set(String::new());
+                let http = ["http://", "https://"].iter().any(|s| {
+                    value
+                        .get(..s.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(s))
+                });
+                submit(if http {
+                    Operation::Import(Source::Remote(value))
+                } else {
+                    Operation::Paste(value)
+                });
+            })
+            .into_element(),
+            action(f.local_file, ready, move || pick(i.owner, None)).into_element(),
+        ]));
     let out = view()
         .gap_4()
-        .child(toolbar(
+        .child(
             view()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(240.))
-                                .flex_row()
-                                .gap_2()
-                                .items_center()
-                                .child(if masked {
-                                    masked_field(url, f.paste_link).into_element()
-                                } else {
-                                    field(url, f.paste_link).into_element()
-                                })
-                                .child(eye_toggle),
-                        )
-                        .child(dynamic(move || {
-                            view().when(!url.get().is_empty(), |v| {
-                                v.child(compact(t().common.clear, true, move || {
-                                    url.set(String::new())
-                                }))
-                            })
-                        }))
-                        .child(primary_action(f.import, ready, move || {
-                            let value = url.get_untracked().trim().to_owned();
-                            if value.is_empty() {
-                                e.notice.set(f.link_required.into());
-                                return;
-                            }
-                            e.notice.set(String::new());
-                            url.set(String::new());
-                            let http = ["http://", "https://"].iter().any(|s| {
-                                value
-                                    .get(..s.len())
-                                    .is_some_and(|p| p.eq_ignore_ascii_case(s))
-                            });
-                            submit(if http {
-                                Operation::Import(Source::Remote(value))
-                            } else {
-                                Operation::Paste(value)
-                            });
-                        }))
-                        .child(action(f.local_file, ready, move || pick(i.owner, None))),
-                )
+                .gap_2()
+                .child(toolbar_tray(import_row))
                 .when(managing_card.is_none() && !e.notice.get().is_empty(), |v| {
-                    v.child(warning(e.notice.get()))
+                    v.child(danger_banner(e.notice.get()))
                 }),
-        ))
+        )
         .child(
             view()
                 .flex_row()
                 .gap_3()
                 .items_center()
                 .child(title(f.mine))
-                .child(status_badge(
-                    s.library.cards.len().to_string(),
-                    muted(),
-                    false,
-                ))
+                .child(semantic_badge(s.library.cards.len().to_string(), muted()))
                 .child(view().flex_1())
                 .child(feedback()),
         );
     if s.library.cards.is_empty() {
         return out
-            .child(card(
-                view()
-                    .py_4()
-                    .gap_2()
-                    .items_center()
-                    .child(icon_badge(Page::Files, accent(), ICON_BADGE_SIZE))
-                    .child(title(f.first))
-                    .child(subtle(f.first_hint)),
-            ))
-            .child(view().pt_2().child(backup(i, ready)));
+            .child(card(empty_state_panel(
+                include_str!("../../../assets/ui/rss.svg"),
+                f.first,
+                f.first_hint,
+            )))
+            .child(view().pt_1().child(backup(i, ready)));
     }
     let columns = i.profile_cols.get();
     let running = s.phase == Phase::Running;
@@ -414,33 +441,129 @@ pub(in crate::ui) fn files(i: Inputs) -> impl IntoElement {
             let name = p.name.clone();
             let remote = p.remote;
             let minutes = p.interval;
-            let mut actions = view().flex_row().flex_wrap().items_center().gap_2();
-            actions = actions.child(compact(t().common.update, ready, move || {
-                submit(Operation::Update(id))
-            }));
+            let mut left_actions = view().flex_row().flex_wrap().items_center().gap_1();
             if let Some(path) = p.local.clone() {
-                actions = actions.child(compact(f.edit_file, ready, move || {
+                left_actions = left_actions.child(ghost_button(f.edit_file, ready, move || {
                     e.load(id, path.clone())
                 }));
             }
-            actions = actions
-                .child(compact(t().common.manage, ready, move || {
-                    e.close();
-                    e.name.set(name.clone());
-                    e.auto.set(minutes.is_some());
-                    e.interval.set(minutes.unwrap_or(60).to_string());
-                    e.id.set(Some(id));
-                }))
-                .child(view().flex_1())
-                .when(!p.active, |v| {
-                    v.child(primary_action(t().common.switch, ready, move || {
-                        submit(Operation::Select(id))
-                    }))
-                });
+            left_actions = left_actions.child(ghost_button(t().common.manage, ready, move || {
+                e.close();
+                e.name.set(name.clone());
+                e.auto.set(minutes.is_some());
+                e.interval.set(minutes.unwrap_or(60).to_string());
+                e.id.set(Some(id));
+            }));
+            let right_actions = button_group(
+                [
+                    Some(
+                        compact(t().common.update, ready, move || {
+                            submit(Operation::Update(id))
+                        })
+                        .into_element(),
+                    ),
+                    (!p.active).then(|| {
+                        primary_action(t().common.switch, ready, move || {
+                            submit(Operation::Select(id))
+                        })
+                        .into_element()
+                    }),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+            );
+            let actions = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(left_actions)
+                .child(right_actions);
             let usage = p
                 .usage
                 .map(|u| (u, usage_line(&u, now)))
                 .filter(|(_, line)| !line.is_empty());
+            let nodes_text = card_nodes_summary(p, running).unwrap_or_else(|| "YAML".into());
+            let has_usage = usage.is_some();
+            let meta_well = metric_well(
+                view()
+                    .gap(px(10.))
+                    .when_some(usage, |v, (u, line)| {
+                        let ratio = if u.total == 0 {
+                            None
+                        } else {
+                            Some((u.used() as f32 / u.total as f32).clamp(0., 1.))
+                        };
+                        let pct_color = match ratio {
+                            Some(r) if r >= 0.9 => danger_color(),
+                            Some(r) if r >= 0.75 => warn_color(),
+                            _ => muted(),
+                        };
+                        v.child(
+                            view()
+                                .gap(px(6.))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(eyebrow_label(f.quota_title))
+                                        .when_some(ratio, |v, r| {
+                                            v.child(
+                                                text(format!("{:.0}%", r * 100.))
+                                                    .tabular_nums()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(pct_color)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    text(line)
+                                        .tabular_nums()
+                                        .number_of_lines(1)
+                                        .text_size(px(TEXT_SMALL))
+                                        .text_color(rgb(ink())),
+                                )
+                                .when(u.total > 0, |v| v.child(quota_progress(u.used(), u.total))),
+                        )
+                    })
+                    .when(has_usage, |v| v.child(divider()))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text(nodes_text)
+                                            .tabular_nums()
+                                            .text_size(px(TEXT_CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(muted())),
+                                    )
+                                    .when_some(minutes, |v, m| {
+                                        v.child(semantic_badge(f.auto_every(m), accent()))
+                                    }),
+                            )
+                            .child(
+                                text(age(p.updated))
+                                    .tabular_nums()
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(rgb(faint())),
+                            ),
+                    ),
+            );
             let body = view()
                 .flex_1()
                 .gap_3()
@@ -458,83 +581,44 @@ pub(in crate::ui) fn files(i: Inputs) -> impl IntoElement {
                             view()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .gap(px(2.))
+                                .gap(px(3.))
                                 .child(
                                     text(p.name.clone())
                                         .text_size(px(TEXT_TITLE))
                                         .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ink()))
                                         .number_of_lines(1),
                                 )
                                 .child(
-                                    text(format!(
-                                        "{}  ·  {}",
-                                        if remote { f.remote } else { f.local },
-                                        p.origin
-                                    ))
-                                    .number_of_lines(1)
-                                    .text_size(px(TEXT_CAPTION))
-                                    .text_color(rgb(faint())),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(semantic_badge(
+                                            if remote { f.remote } else { f.local },
+                                            if remote { accent() } else { muted() },
+                                        ))
+                                        .child(
+                                            text(p.origin.clone())
+                                                .flex_1()
+                                                .number_of_lines(1)
+                                                .text_size(px(TEXT_CAPTION))
+                                                .text_color(rgb(faint())),
+                                        ),
                                 ),
                         )
                         .when(p.active, |v| {
                             v.child(status_badge(f.current.into(), mint(), true))
                         }),
                 )
-                .when_some(usage, |v, (u, line)| {
-                    v.child(
-                        view()
-                            .gap(px(6.))
-                            .child(
-                                text(line)
-                                    .tabular_nums()
-                                    .number_of_lines(1)
-                                    .text_size(px(TEXT_SMALL))
-                                    .text_color(rgb(muted())),
-                            )
-                            .when(u.total > 0, |v| v.child(quota_progress(u.used(), u.total))),
-                    )
-                })
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    text(
-                                        card_nodes_summary(p, running)
-                                            .unwrap_or_else(|| "YAML".into()),
-                                    )
-                                    .tabular_nums()
-                                    .text_size(px(TEXT_SMALL))
-                                    .text_color(rgb(muted())),
-                                )
-                                .when_some(minutes, |v, m| {
-                                    v.child(
-                                        text(f.auto_every(m))
-                                            .tabular_nums()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .text_color(rgb(accent())),
-                                    )
-                                }),
-                        )
-                        .child(
-                            text(age(p.updated))
-                                .tabular_nums()
-                                .text_size(px(TEXT_SMALL))
-                                .text_color(rgb(muted())),
-                        ),
-                )
+                .child(meta_well)
                 .child(view().flex_1())
                 .child(divider())
                 .child(actions);
             let card_box = if p.active {
-                card_tinted(selected_fill(), selected_ring(), body)
+                hero_card(Some(accent()), body)
+                    .border_color(selected_ring())
+                    .border_t_color(tone_rgba(alpha(accent(), 0x5c), alpha(accent(), 0x45)))
             } else {
                 card(body)
             };
@@ -546,7 +630,7 @@ pub(in crate::ui) fn files(i: Inputs) -> impl IntoElement {
         grid = grid.child(line);
     }
     out.child(grid)
-        .child(view().pt_2().child(backup(i, ready)))
+        .child(view().pt_1().child(backup(i, ready)))
         .when_some(managing_card, |v, target| {
             v.child(manage_modal(i, e, target, ready))
         })
@@ -567,10 +651,10 @@ fn quota_progress(used: u64, total: u64) -> View {
         accent()
     };
     view()
-        .h(px(4.))
+        .h(px(5.))
         .w_full()
         .rounded(px(PILL_RADIUS))
-        .bg(inset_bg())
+        .bg(tone_rgba(alpha(0x000000, 0x4a), alpha(0x0f172a, 0x10)))
         .overflow_hidden()
         .child(
             view()
@@ -603,44 +687,45 @@ fn manage_modal(
         .gap_3()
         .child(icon_badge(
             if remote { Page::Links } else { Page::Files },
-            accent(),
-            36.,
+            if p.active { mint() } else { accent() },
+            38.,
         ))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.))
-                .gap(px(2.))
-                .child(title(f.manage_title))
+                .gap(px(3.))
                 .child(
-                    text(format!(
-                        "{}  ·  {}",
-                        if remote { f.remote } else { f.local },
-                        p.origin
-                    ))
-                    .number_of_lines(1)
-                    .text_size(px(TEXT_CAPTION))
-                    .text_color(rgb(muted())),
-                ),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(eyebrow_label(f.manage_title))
+                        .child(semantic_badge(
+                            if remote { f.remote } else { f.local },
+                            if remote { accent() } else { muted() },
+                        )),
+                )
+                .child(title(p.name.clone())),
         );
     if e.confirm.get() == Some(id) {
         let body = view()
             .gap_3()
             .child(header)
-            .child(
+            .child(metric_well(
                 view()
-                    .p_3()
-                    .rounded(px(SUBCARD_RADIUS))
-                    .border_curve(BorderCurve::Continuous)
-                    .bg(rgb(danger_soft()))
-                    .border_1()
-                    .border_color(alpha(danger_color(), 0x45))
+                    .gap(px(2.))
                     .child(
-                        text(f.remove_hint)
+                        text(p.origin.clone())
+                            .number_of_lines(1)
                             .text_size(px(TEXT_SMALL))
-                            .text_color(rgb(danger_color())),
-                    ),
-            )
+                            .text_color(rgb(muted())),
+                    )
+                    .when_some(p.interval, |v, m| {
+                        v.child(semantic_badge(f.auto_every(m), accent()))
+                    }),
+            ))
+            .child(danger_banner(f.remove_hint))
             .child(dialog_footer(vec![
                 action(t().common.cancel, true, move || e.confirm.set(None)).into_element(),
                 danger_action(f.confirm_remove, ready, move || {
@@ -652,41 +737,25 @@ fn manage_modal(
         return modal_shell(440., None, !saving, close, body);
     }
 
-    let mut form = view()
-        .gap_3()
-        .child(header)
-        .child(divider())
-        .child(view().flex_row().child(field(e.name, f.name)));
+    let mut form = view().gap_3().child(header).child(divider()).child(
+        view()
+            .gap(px(6.))
+            .child(eyebrow_label(f.name))
+            .child(view().flex_row().child(field(e.name, f.name))),
+    );
     if remote {
         let visible = e.revealed.get();
-        let icon = |shape: &'static str, label: &'static str, copy: bool| {
-            button()
-                .w(px(30.))
-                .h(px(30.))
-                .rounded(px(CHIP_RADIUS + 1.))
+        let make_icon = |shape: &'static str, label: &'static str, copy: bool| {
+            icon_action_btn(shape, true, move || e.reveal(id, i, copy))
                 .accessibility_label(label)
-                .items_center()
-                .justify_center()
-                .when(true, interactive)
-                .on_press(move || e.reveal(id, i, copy))
-                .child(
-                    svg(nsh_core::element::ImageSrc::svg_markup(shape))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(rgb(accent())),
-                )
+                .tooltip(icon_tooltip(label))
         };
         form = form
-            .child(
+            .child(metric_well(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .px_3()
-                    .py(px(6.))
-                    .rounded(px(CONTROL_RADIUS))
-                    .border_curve(BorderCurve::Continuous)
-                    .bg(inset_bg())
                     .child(
                         text(visible.clone().unwrap_or_else(|| f.hidden_link.into()))
                             .flex_1()
@@ -694,7 +763,7 @@ fn manage_modal(
                             .text_size(px(TEXT_CAPTION))
                             .text_color(rgb(muted())),
                     )
-                    .child(icon(
+                    .child(make_icon(
                         if visible.is_some() {
                             include_str!("../../../assets/ui/eye-off.svg")
                         } else {
@@ -707,12 +776,12 @@ fn manage_modal(
                         },
                         false,
                     ))
-                    .child(icon(
+                    .child(make_icon(
                         include_str!("../../../assets/ui/copy.svg"),
                         f.copied,
                         true,
                     )),
-            )
+            ))
             .child(view().flex_row().child(field(e.link, f.new_link)))
             .child(
                 view()
@@ -722,7 +791,7 @@ fn manage_modal(
                     })),
             )
             .when(e.auto.get(), |v| {
-                v.child(
+                v.child(metric_well(
                     view()
                         .flex_row()
                         .items_center()
@@ -730,20 +799,56 @@ fn manage_modal(
                         .child(subtle(f.every))
                         .child(view().w(px(96.)).flex_row().child(field(e.interval, "60")))
                         .child(subtle(f.minutes_update)),
-                )
+                ))
             });
     } else {
-        form = form.child(
+        form = form.child(metric_well(
             view()
                 .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    text(p.origin.clone())
+                        .flex_1()
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(rgb(muted())),
+                )
                 .child(action(f.replace_file, ready, move || {
                     pick(i.owner, Some((id, name.clone())))
                 })),
-        );
+        ));
     }
+    let remove_hover = danger_soft();
+    let remove_fg = danger_color();
+    let remove_btn = button()
+        .disabled(!ready)
+        .on_press(move || e.confirm.set(Some(id)))
+        .px(px(10.))
+        .h(px(BTN_H - 2.))
+        .items_center()
+        .justify_center()
+        .rounded(px(CONTROL_RADIUS - 1.))
+        .border_curve(BorderCurve::Continuous)
+        .text_color(rgb(remove_fg))
+        .text_size(px(TEXT_SMALL))
+        .transition()
+        .duration(MOTION_FAST)
+        .when(ready, |b| {
+            b.cursor_pointer()
+                .hover(move |s| s.bg(rgb(remove_hover)).text_color(rgb(remove_fg)))
+                .active(|s| s.opacity(PRESSED_OPACITY))
+        })
+        .when(!ready, |b| b.opacity(DISABLED_OPACITY))
+        .child(
+            text(t().common.remove)
+                .number_of_lines(1)
+                .font_weight(FontWeight::MEDIUM),
+        );
     form = form
         .when(!e.notice.get().is_empty(), |v| {
-            v.child(warning(e.notice.get()))
+            v.child(danger_banner(e.notice.get()))
         })
         .child(divider())
         .child(
@@ -751,12 +856,9 @@ fn manage_modal(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(
-                    action(t().common.remove, ready, move || e.confirm.set(Some(id)))
-                        .text_color(rgb(danger_color())),
-                )
+                .child(remove_btn)
                 .child(view().flex_1())
-                .child(action(t().common.cancel, !saving, close))
+                .child(ghost_button(t().common.cancel, !saving, close))
                 .child(primary_action(
                     t().common.save,
                     ready && !e.loading.get() && !saving,

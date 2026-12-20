@@ -135,53 +135,119 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
         }
     };
     let ed = &t().files.editor;
+    let file_name = e.file_name.get();
+    let heading_block = if file_name.is_empty() {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(title(ed.title))
+            .child(semantic_badge(language.to_uppercase(), accent()))
+            .when(saving, |v| {
+                v.child(semantic_badge(ed.checking, warn_color()))
+            })
+    } else {
+        view()
+            .gap(px(2.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(eyebrow_label(ed.title))
+                    .child(semantic_badge(language.to_uppercase(), accent()))
+                    .when(saving, |v| {
+                        v.child(semantic_badge(ed.checking, warn_color()))
+                    }),
+            )
+            .child(title(file_name))
+    };
     let header = view()
         .flex_row()
         .items_center()
         .gap_3()
         .flex_wrap()
-        .child(title(ed.title))
-        .child(status_badge(language.to_uppercase(), accent(), false))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(icon_badge(Page::Files, accent(), 36.))
+                .child(heading_block),
+        )
         .when(!loading, |v| {
-            v.child(compact(ed.fold_all, !saving, move || {
-                fold(EditorCommand::FoldAll)
-            }))
-            .child(compact(ed.unfold_all, !saving, move || {
-                fold(EditorCommand::UnfoldAll)
-            }))
+            v.child(toolbar_tray(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(ghost_button(ed.fold_all, !saving, move || {
+                        fold(EditorCommand::FoldAll)
+                    }))
+                    .child(ghost_button(ed.unfold_all, !saving, move || {
+                        fold(EditorCommand::UnfoldAll)
+                    })),
+            ))
         })
         .child(view().flex_1())
-        .child(action(t().common.cancel, !saving, close))
-        .when(!loading, |v| {
-            v.child(primary_action(
-                if saving { ed.checking } else { ed.save },
-                ready && !saving,
-                move || {
-                    if let (Some(id), Some(original)) =
-                        (e.id.get_untracked(), e.hash.get_untracked())
-                    {
-                        let mut text = e.body.get_untracked().to_string();
-                        if e.crlf.get_untracked() {
-                            text = text.replace("\r\n", "\n").replace('\n', "\r\n");
-                        }
-                        e.saving.set(true);
-                        e.notice.set(String::new());
-                        submit(Operation::SaveLocal { id, original, text });
-                    }
-                },
-            ))
-        });
+        .child(button_group(
+            [
+                Some(ghost_button(t().common.cancel, !saving, close).into_element()),
+                (!loading).then(|| {
+                    primary_action(
+                        if saving { ed.checking } else { ed.save },
+                        ready && !saving,
+                        move || {
+                            if let (Some(id), Some(original)) =
+                                (e.id.get_untracked(), e.hash.get_untracked())
+                            {
+                                let mut text = e.body.get_untracked().to_string();
+                                if e.crlf.get_untracked() {
+                                    text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                                }
+                                e.saving.set(true);
+                                e.notice.set(String::new());
+                                submit(Operation::SaveLocal { id, original, text });
+                            }
+                        },
+                    )
+                    .into_element()
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        ));
     let body = if loading {
         view()
             .flex_1()
             .gap_3()
             .child(header)
-            .child(subtle(ed.reading))
+            .child(divider())
+            .child(metric_well(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .py(px(40.))
+                    .child(
+                        svg(nsh_core::element::ImageSrc::svg_markup(include_str!(
+                            "../../../../assets/ui/loader-circle.svg"
+                        )))
+                        .w(px(16.))
+                        .h(px(16.))
+                        .text_color(rgb(accent()))
+                        .animate_spin(),
+                    )
+                    .child(subtle(ed.reading)),
+            ))
     } else {
         view()
             .flex_1()
             .gap_3()
             .child(header)
+            .child(divider())
             .child(
                 view()
                     .test_id("document-text")
@@ -190,9 +256,9 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
                     .rounded(px(SUBCARD_RADIUS))
                     .border_curve(BorderCurve::Continuous)
                     .border_1()
-                    .border_color(control_edge())
+                    .border_color(tone_rgba(alpha(0xffffff, 0x10), alpha(0x0f172a, 0x14)))
                     .overflow_hidden()
-                    .bg(rgb(control()))
+                    .bg(rgb(tone(0x101216, 0xf8f9fb)))
                     .child(
                         nsh_base::editor()
                             .component_ref(&code)
@@ -215,16 +281,33 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
                             .size_full(),
                     ),
             )
-            .child(dynamic(move || {
-                let cursor = e.cursor.get();
-                text(e.body.with(|s| line_hint(s, cursor)))
-                    .tabular_nums()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(rgb(muted()))
-            }))
             .when(!e.notice.get().is_empty(), |v| {
-                v.child(warning(e.notice.get()))
+                v.child(danger_banner(e.notice.get()))
             })
+            .child(metric_well(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(view().flex_1().min_w(px(0.)).child(dynamic(move || {
+                        let cursor = e.cursor.get();
+                        text(e.body.with(|s| line_hint(s, cursor)))
+                            .tabular_nums()
+                            .number_of_lines(1)
+                            .truncate()
+                            .text_size(px(TEXT_CAPTION))
+                            .text_color(rgb(muted()))
+                    })))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(kbd_chip("Tab 2"))
+                            .child(semantic_badge(language.to_uppercase(), muted())),
+                    ),
+            ))
     };
     modal_shell(1040., Some(0.90), !saving, close, body)
 }
