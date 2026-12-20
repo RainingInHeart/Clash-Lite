@@ -15,6 +15,11 @@ on:
         required: false
         default: ''
         type: string
+      preview_only:
+        description: 'Build & test and upload portable Windows ZIP artifact without publishing a release'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: custom-sync-release
@@ -57,6 +62,7 @@ jobs:
           REPO: ${{ github.repository }}
           FORCE_BUILD: ${{ inputs.force_build }}
           UI_REV: ${{ inputs.ui_rev }}
+          PREVIEW_ONLY: ${{ inputs.preview_only }}
         run: |
           python - <<'PY'
           import json
@@ -68,12 +74,25 @@ jobs:
 
           repo = os.environ["REPO"]
           force_build = os.environ.get("FORCE_BUILD", "").lower() == "true"
+          preview_only = os.environ.get("PREVIEW_ONLY", "").lower() == "true"
           ui_rev_raw = os.environ.get("UI_REV", "").strip()
           out_path = Path(os.environ["GITHUB_OUTPUT"])
 
           def emit(key, val):
               with out_path.open("a", encoding="utf-8") as f:
                   f.write(f"{key}={val}\n")
+
+          if preview_only:
+              cargo_text = Path("Cargo.toml").read_text(encoding="utf-8")
+              current_ver = re.search(r'(?m)^version = "([^"]+)"', cargo_text).group(1)
+              asset_ver = current_ver.replace("+", ".")
+              print(f"Preview-only build: version={current_ver} asset_version={asset_ver} (skipping version bump & release)")
+              emit("fuse_tripped", "false")
+              emit("should_build", "true")
+              emit("should_release", "false")
+              emit("version", current_ver)
+              emit("asset_version", asset_ver)
+              sys.exit(0)
 
           def run(cmd, *, check=True):
               return subprocess.run(
@@ -180,6 +199,7 @@ jobs:
                   print(f"::error::Upstream merge conflict with {upstream_tag}: {detail}")
                   emit("fuse_tripped", "true")
                   emit("fuse_detail", detail.replace("\n", " "))
+                  emit("should_build", "false")
                   emit("should_release", "false")
                   sys.exit(0)
               if unmerged:
@@ -207,6 +227,7 @@ jobs:
               else:
                   print(f"Already up to date with {upstream_tag} and {current_tag} is published. Skipping.")
                   emit("fuse_tripped", "false")
+                  emit("should_build", "false")
                   emit("should_release", "false")
                   sys.exit(0)
 
@@ -226,6 +247,7 @@ jobs:
           asset_ver = target_ver.replace("+", ".")
           print(f"Planned release: tag={tag} version={target_ver} asset_version={asset_ver}")
           emit("fuse_tripped", "false")
+          emit("should_build", "true")
           emit("should_release", "true")
           emit("tag", tag)
           emit("version", target_ver)
@@ -233,7 +255,7 @@ jobs:
           PY
 
       - name: Ensure Rust toolchain is healthy
-        if: steps.sync.outputs.should_release == 'true'
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         run: |
           if ! rustc -vV >/dev/null 2>&1; then
@@ -244,14 +266,14 @@ jobs:
           fi
 
       - name: Cache Rust dependencies
-        if: steps.sync.outputs.should_release == 'true'
+        if: steps.sync.outputs.should_build == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: custom-ui-windows-x64
           cache-on-failure: true
 
       - name: Run packaging unit tests & static analysis
-        if: steps.sync.outputs.should_release == 'true'
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         run: |
           python -m unittest scripts/test_packaging.py
@@ -259,7 +281,7 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build & verify portable Windows ZIP
-        if: steps.sync.outputs.should_release == 'true'
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         env:
           ASSET_VERSION: ${{ steps.sync.outputs.asset_version }}
@@ -268,9 +290,18 @@ jobs:
           python scripts/package.py --verify "target/ClashLite-${ASSET_VERSION}-windows-x64.zip"
 
       - name: Run Rust release test suite
-        if: steps.sync.outputs.should_release == 'true'
+        if: steps.sync.outputs.should_build == 'true'
         shell: bash
         run: cargo test --release --locked
+
+      - name: Upload preview portable Windows ZIP
+        if: steps.sync.outputs.should_build == 'true' && inputs.preview_only == true
+        uses: actions/upload-artifact@v6
+        with:
+          name: clashlite-preview-windows-x64
+          path: target/ClashLite-${{ steps.sync.outputs.asset_version }}-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 3
 
       - name: Ensure Inno Setup 6 & build Windows installer
         if: steps.sync.outputs.should_release == 'true'
@@ -461,7 +492,7 @@ jobs:
           PY
 
       - name: Fuse alert — open or update GitHub Issue on sync/build failure
-        if: failure() || steps.sync.outputs.fuse_tripped == 'true'
+        if: (failure() || steps.sync.outputs.fuse_tripped == 'true') && inputs.preview_only != true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
