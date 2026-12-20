@@ -631,7 +631,7 @@ fn detail_row(label: &str, value: String, mono: bool, divided: bool) -> View {
                     .min_w(px(0.))
                     .text_right()
                     .tabular_nums()
-                    .when(mono, |t| t.font_family(nsh_core::element::FONT_MONO))
+                    .when(mono, |t| t.font_family("ui-monospace"))
                     .text_size(px(if mono { 12. } else { TEXT_SMALL }))
                     .text_color(rgb(ink())),
             ),
@@ -710,7 +710,8 @@ fn flow_detail<F: Fn() + Copy + 'static>(
                 .child(
                     text(or_dash(&flow.host))
                         .number_of_lines(1)
-                        .font_family(nsh_core::element::FONT_MONO)
+                        .truncate()
+                        .font_family("ui-monospace")
                         .text_size(px(12.))
                         .text_color(rgb(muted())),
                 ),

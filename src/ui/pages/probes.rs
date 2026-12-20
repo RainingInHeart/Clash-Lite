@@ -665,13 +665,15 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_size(px(TEXT_SMALL))
                                         .text_color(rgb(ink()))
-                                        .number_of_lines(1),
+                                        .number_of_lines(1)
+                                        .truncate(),
                                 )
                                 .child(
                                     text(*host)
                                         .text_size(px(11.5))
                                         .text_color(rgb(faint()))
-                                        .number_of_lines(1),
+                                        .number_of_lines(1)
+                                        .truncate(),
                                 ),
                         )
                         .child(
@@ -1277,7 +1279,7 @@ fn diagnosis(i: Inputs) -> impl IntoElement {
                         metric_well(
                             text(check.detail)
                                 .tabular_nums()
-                                .font_family(nsh_core::element::FONT_MONO)
+                                .font_family("ui-monospace")
                                 .text_size(px(12.))
                                 .text_color(rgb(muted())),
                         )

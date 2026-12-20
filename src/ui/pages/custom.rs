@@ -207,7 +207,8 @@ pub(in crate::ui) fn rules_card(i: Inputs, ready: bool) -> impl IntoElement {
                         .flex_1()
                         .min_w(px(0.))
                         .number_of_lines(1)
-                        .font_family(nsh_core::element::FONT_MONO)
+                        .truncate()
+                        .font_family("ui-monospace")
                         .text_size(px(TEXT_SMALL))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(ink())),
@@ -370,7 +371,7 @@ pub(in crate::ui) fn sets_card(i: Inputs, ready: bool) -> impl IntoElement {
                     .min_w(px(140.))
                     .number_of_lines(1)
                     .truncate()
-                    .font_family(nsh_core::element::FONT_MONO)
+                    .font_family("ui-monospace")
                     .text_size(px(11.5))
                     .text_color(rgb(faint())),
             );

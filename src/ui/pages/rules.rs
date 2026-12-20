@@ -266,7 +266,7 @@ pub(in crate::ui) fn rules(i: Inputs, page: Signal<Page>) -> impl IntoElement {
         .when_some(editing.clone(), |v, rule| {
             v.child(title(r.retarget_title)).child(metric_well(
                 text(rule.line)
-                    .font_family(nsh_core::element::FONT_MONO)
+                    .font_family("ui-monospace")
                     .text_size(px(12.))
                     .text_color(rgb(muted())),
             ))

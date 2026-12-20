@@ -250,7 +250,7 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
                         .flex_shrink_0()
                         .w(px(62.))
                         .pt(px(2.))
-                        .font_family(nsh_core::element::FONT_MONO)
+                        .font_family("ui-monospace")
                         .text_size(px(11.5))
                         .text_color(rgb(faint())),
                 )
@@ -265,7 +265,7 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
                     view().flex_1().min_w(px(0.)).child(
                         text(msg)
                             .w_full()
-                            .font_family(nsh_core::element::FONT_MONO)
+                            .font_family("ui-monospace")
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(rgb(msg_color)),
