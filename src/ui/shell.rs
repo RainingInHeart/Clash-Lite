@@ -135,6 +135,22 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
             _ if status.yaml.is_empty() => (Some(t().dashboard.not_imported.to_owned()), true),
             _ => (Some(status.yaml.clone()), true),
         };
+        let profile_dot = if status.error.is_some() || status.network_error.is_some() {
+            danger_color()
+        } else if status.yaml.is_empty() {
+            faint()
+        } else if commands::takeover_warning(&status).is_some() {
+            warn_color()
+        } else if status.phase == Phase::Running
+            && (status.network.system() || status.network.tun())
+        {
+            mint()
+        } else if status.phase == Phase::Running {
+            warn_color()
+        } else {
+            accent()
+        };
+        let hover = hover_fill();
         view()
             .flex_row()
             .items_center()
@@ -144,7 +160,9 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
                 text(title)
                     .number_of_lines(1)
                     .font_weight(FontWeight::BOLD)
-                    .text_size(px(TEXT_PAGE)),
+                    .text_size(px(22.))
+                    .letter_spacing(px(-0.4))
+                    .text_color(rgb(ink())),
             )
             .child(
                 view()
@@ -155,25 +173,44 @@ fn full_page_header(page: Signal<Page>, rev: Signal<u64>, inputs: Inputs) -> imp
                     .when_some(subtitle, |v, s| {
                         if jump_files {
                             v.child(
-                                pill_chip(false, move || navigate(page, Page::Files))
-                                    .h(px(24.))
+                                button()
+                                    .on_press(move || navigate(page, Page::Files))
+                                    .cursor_pointer()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .h(px(25.))
                                     .px(px(10.))
+                                    .rounded(px(PILL_RADIUS))
+                                    .bg(rgb(control()))
+                                    .border_1()
+                                    .border_color(card_edge())
+                                    .transition()
+                                    .duration(MOTION_FAST)
+                                    .hover(move |st| st.bg(rgb(hover)).text_color(rgb(ink())))
+                                    .active(|st| st.opacity(PRESSED_OPACITY))
+                                    .child(status_dot(profile_dot, 6.))
                                     .child(
                                         text(s)
                                             .number_of_lines(1)
                                             .text_size(px(TEXT_CAPTION))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(muted())),
                                     ),
                             )
                         } else {
                             v.child(
                                 text(s)
+                                    .tabular_nums()
                                     .number_of_lines(1)
                                     .px(px(10.))
-                                    .py(px(2.))
+                                    .py(px(3.))
                                     .rounded(px(PILL_RADIUS))
                                     .bg(inset_bg())
+                                    .border_1()
+                                    .border_color(well_edge())
                                     .text_size(px(TEXT_CAPTION))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(muted())),
                             )
                         }
@@ -246,16 +283,18 @@ pub(super) fn shell(
         // Continuous full-width lightweight top bar. On macOS the traffic lights
         // sit at the left with the sidebar toggle right beside them, while the
         // brand row sits underneath in the sidebar aligned with the nav items.
-        let toggle = view().window_drag(false).child(dynamic(move || {
-            let _ = rev.get();
-            let is_narrow = inputs.narrow.get();
-            let small = collapsed.get() || is_narrow;
-            top_sidebar_toggle(small, !is_narrow, move || {
-                let next = !collapsed.get_untracked();
-                collapsed.set(next);
-                sidebar_anim.set_small(next || inputs.narrow.get_untracked(), true);
-            })
-        }));
+        let make_toggle = move || {
+            view().window_drag(false).child(dynamic(move || {
+                let _ = rev.get();
+                let is_narrow = inputs.narrow.get();
+                let small = collapsed.get() || is_narrow;
+                top_sidebar_toggle(small, !is_narrow, move || {
+                    let next = !collapsed.get_untracked();
+                    collapsed.set(next);
+                    sidebar_anim.set_small(next || inputs.narrow.get_untracked(), true);
+                })
+            }))
+        };
         #[cfg(target_os = "macos")]
         let top_bar = title_bar()
             .test_id("content-title-bar")
@@ -264,8 +303,42 @@ pub(super) fn shell(
             .items_center()
             .bg(rgb(rail()))
             .pl(px(86.))
-            .child(toggle)
+            .child(make_toggle())
             .child(view().flex_1());
+        #[cfg(not(target_os = "macos"))]
+        let rail_header = dynamic(move || {
+            let w = sidebar_anim.width.get();
+            let small = sidebar_anim.shown_small.get();
+            view()
+                .w(px(w))
+                .h_full()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .when(small, |v| v.justify_center().px(px(6.)).gap(px(4.)))
+                // 23px padding + 20px logo / 2 = 33px, matching the nav icon column axis.
+                .when(!small, |v| v.pl(px(23.)).pr(px(12.)).gap_2())
+                .child(
+                    view().flex_shrink_0().text_color(rgb(accent())).child(
+                        svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
+                            .w(px(20.))
+                            .h(px(20.)),
+                    ),
+                )
+                .when(!small, |v| {
+                    v.child(
+                        text("Clash Lite")
+                            .number_of_lines(1)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(TEXT_SMALL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .letter_spacing(px(-0.2))
+                            .text_color(rgb(ink())),
+                    )
+                })
+                .child(view().flex_shrink_0().child(make_toggle()))
+        });
         #[cfg(not(target_os = "macos"))]
         let top_bar = title_bar()
             .test_id("content-title-bar")
@@ -273,28 +346,7 @@ pub(super) fn shell(
             .flex_row()
             .items_center()
             .bg(rgb(rail()))
-            // 22px padding + 22px logo / 2 = 33px, matching the nav icon column axis.
-            .pl(px(22.))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_color(rgb(accent()))
-                    .child(
-                        svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
-                            .w(px(22.))
-                            .h(px(22.)),
-                    )
-                    .child(
-                        text("Clash Lite")
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_SMALL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(ink())),
-                    ),
-            )
-            .child(view().pl_2().child(toggle))
+            .child(rail_header)
             .child(view().flex_1())
             .child(dynamic(move || {
                 let _ = rev.get();
@@ -307,10 +359,11 @@ pub(super) fn shell(
             .border_t_1()
             .border_l_1()
             .border_color(card_edge())
+            .border_t_color(card_top_edge())
             .rounded_tl(px(SHELL_RADIUS))
             .border_curve(BorderCurve::Continuous)
             .child(
-                view().items_center().px_5().pt_4().pb_2().child(
+                view().items_center().px_5().pt_4().pb(px(10.)).child(
                     view()
                         .w_full()
                         .max_w(px(CONTENT_MAX_WIDTH))
@@ -416,10 +469,16 @@ fn with_overlays(root: View, page: Signal<Page>, rev: Signal<u64>, inputs: Input
                             .rounded(px(PILL_RADIUS))
                             .border_1()
                             .border_color(card_edge())
-                            .shadow_lg()
+                            .border_t_color(card_top_edge())
+                            .shadow(thumb_shadow())
                             .px_4()
                             .py_2()
-                            .child(text(msg).text_color(rgb(ink())).text_size(px(TEXT_SMALL))),
+                            .child(
+                                text(msg)
+                                    .text_color(rgb(ink()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(TEXT_SMALL)),
+                            ),
                     ),
             )
         })
@@ -429,15 +488,17 @@ fn with_overlays(root: View, page: Signal<Page>, rev: Signal<u64>, inputs: Input
 fn page_content(current: Page, content: AnyElement, save_failed: bool) -> AnyElement {
     let banner = |v: View| {
         v.when(save_failed, |v| {
+            let err = danger_color();
             v.child(
                 view()
                     .px_4()
                     .py_3()
                     .rounded(px(CONTROL_RADIUS))
-                    .bg(rgba((danger_color() << 8) | 24))
+                    .border_curve(BorderCurve::Continuous)
+                    .bg(rgb(danger_soft()))
                     .border_1()
-                    .border_color(rgb(danger_color()))
-                    .child(text(t().shell.save_failed).text_color(rgb(danger_color()))),
+                    .border_color(alpha(err, 0x45))
+                    .child(text(t().shell.save_failed).text_color(rgb(err))),
             )
         })
     };
@@ -486,9 +547,10 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
     let has_error = status.error.is_some() || status.network_error.is_some();
     let empty = status.yaml.is_empty();
     let takeover = status.network.system() || status.network.tun();
+    let warning = commands::takeover_warning(&status);
     let color = if has_error {
         danger_color()
-    } else if commands::takeover_warning(&status).is_some() {
+    } else if warning.is_some() {
         warn_color()
     } else if running && takeover {
         mint()
@@ -499,15 +561,33 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
     };
     let label = commands::phase_label(&status);
     let prefix = t().phase.running_warning("");
-    let label = label
+    let full_label = label
         .strip_prefix(prefix.as_str())
         .unwrap_or(&label)
         .to_owned();
+    let short_label = if has_error {
+        full_label.clone()
+    } else if let Some(w) = warning {
+        w.to_owned()
+    } else if running && (status.proxy_authorizing || status.tun_authorizing) {
+        t().home.waiting_auth.to_owned()
+    } else if running && !takeover {
+        t().home.takeover_off.to_owned()
+    } else if running {
+        t().home.running.to_owned()
+    } else {
+        full_label.clone()
+    };
     let mode_label = status.mode.label();
+    let dock_bg = tone(0x16181e, 0xffffff);
+    let dock_hover = tone(0x1d2028, 0xf8f9fb);
+    let dock_hover_edge = tone_rgba(alpha(0xffffff, 0x15), alpha(0x0f172a, 0x16));
+    let badge_bg = tone_rgba(alpha(color, 0x20), alpha(color, 0x14));
+    let badge_edge = tone_rgba(alpha(color, 0x30), alpha(color, 0x22));
     button()
         .cursor_pointer()
-        .active(|s| s.opacity(PRESSED_OPACITY))
-        .accessibility_label(label.clone())
+        .accessibility_label(full_label.clone())
+        .tooltip(full_label)
         .on_press(move || {
             if page.get_untracked() != Page::Home {
                 navigate(page, Page::Home);
@@ -517,82 +597,109 @@ fn service_status(page: Signal<Page>, small: bool, home_tick: Signal<u64>) -> im
                 navigate(page, Page::Logs);
             }
         })
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .min_h(px(36.))
-        .rounded(px(CONTROL_RADIUS))
+        .rounded(px(CONTROL_RADIUS + 1.))
         .border_curve(BorderCurve::Continuous)
-        .when(small, |b| b.justify_center())
+        .bg(rgb(dock_bg))
+        .border_1()
+        .border_color(card_edge())
+        .border_t_color(card_top_edge())
+        .shadow(thumb_shadow())
+        .transition()
+        .duration(MOTION_FAST)
+        .hover(move |s| s.bg(rgb(dock_hover)).border_color(dock_hover_edge))
+        .active(|s| s.opacity(PRESSED_OPACITY))
+        .when(small, |b| b.h(px(36.)).items_center().justify_center())
         .when(!small, |b| {
-            b.px_3()
-                .py(px(7.))
-                .bg(rgba((color << 8) | 0x16))
-                .border_1()
-                .border_color(rgba((color << 8) | 0x2a))
-        })
-        .child(
-            view()
-                .w(px(18.))
-                .items_center()
+            b.flex_col()
                 .justify_center()
-                .child(status_dot(color, 8.).when(busy_dot(&status), |d| d.animate_pulse())),
-        )
+                .min_h(px(36.))
+                .px(px(9.))
+                .py(px(8.))
+                .gap(px(6.))
+        })
+        .when(small, |b| {
+            b.child(
+                view()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded(px(PILL_RADIUS))
+                    .bg(tone_rgba(alpha(color, 0x24), alpha(color, 0x16)))
+                    .items_center()
+                    .justify_center()
+                    .child(status_dot(color, 7.5).when(busy_dot(&status), |d| d.animate_pulse())),
+            )
+        })
         .when(!small, |b| {
             b.child(
                 view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(4.))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(status_dot(color, 7.).when(busy_dot(&status), |d| d.animate_pulse()))
                     .child(
-                        text(label)
-                            .number_of_lines(2)
-                            .text_size(px(TEXT_CAPTION))
+                        text(short_label)
+                            .flex_1()
+                            .min_w(px(0.))
+                            .number_of_lines(1)
+                            .truncate()
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(color)),
+                            .text_color(rgb(ink())),
                     )
                     .when(running, |v| {
-                        let mode_badge = text(mode_label)
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(CHIP_RADIUS - 1.))
-                            .bg(rgba((color << 8) | 0x1e))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(color));
-                        let mut meta = view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_x(px(6.))
-                            .gap_y(px(2.))
-                            .child(mode_badge);
-                        if let Some(r) = status.rate {
-                            let figure = |icon, down: bool| {
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .child(symbol(icon, 11., faint()))
-                                    .child(
-                                        text(move || {
-                                            let _ = home_tick.get();
-                                            let rate = session::rate().unwrap_or(r);
-                                            dashboard::rate(if down { rate.down } else { rate.up })
-                                        })
-                                        .tabular_nums()
+                        v.child(
+                            view()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(CHIP_RADIUS - 1.))
+                                .bg(badge_bg)
+                                .border_1()
+                                .border_color(badge_edge)
+                                .child(
+                                    text(mode_label)
                                         .number_of_lines(1)
-                                        .text_size(px(11.))
-                                        .text_color(rgb(muted())),
-                                    )
-                            };
-                            meta = meta
-                                .child(figure(ARROW_DOWN, true))
-                                .child(figure(ARROW_UP, false));
-                        }
-                        v.child(meta)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(color)),
+                                ),
+                        )
                     }),
             )
+            .when_some(status.rate.filter(|_| running), |b, r| {
+                let figure = |icon, tint: u32, down: bool| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.))
+                        .min_w(px(0.))
+                        .child(symbol(icon, 10., tint))
+                        .child(
+                            text(move || {
+                                let _ = home_tick.get();
+                                let rate = session::rate().unwrap_or(r);
+                                dashboard::rate(if down { rate.down } else { rate.up })
+                            })
+                            .tabular_nums()
+                            .number_of_lines(1)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(muted())),
+                        )
+                };
+                b.child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .pt(px(5.))
+                        .border_t_1()
+                        .border_t_color(hairline())
+                        .child(figure(ARROW_DOWN, accent(), true))
+                        .child(figure(ARROW_UP, upload_tint(), false)),
+                )
+            })
         })
 }
 fn sidebar_overlay(
@@ -609,13 +716,13 @@ fn sidebar_overlay(
                     navigate(page, id)
                 })
             };
-            let mut items = view().gap_1();
+            let mut items = view().gap(px(2.));
             for (id, label) in pages() {
                 if id == Page::Settings {
                     continue;
                 }
                 if id == Page::Links {
-                    items = items.child(view().my_2().child(divider()));
+                    items = items.child(view().my_2().px_2().child(divider()));
                 }
                 items = items.child(nav(id, label));
             }
@@ -683,23 +790,24 @@ fn sidebar_overlay(
                     .h(px(36.))
                     .child(
                         view()
-                            .w(px(18.))
-                            .h(px(18.))
+                            .w(px(20.))
+                            .h(px(20.))
                             .items_center()
                             .justify_center()
                             .text_color(rgb(accent()))
                             .child(
                                 svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
-                                    .w(px(18.))
-                                    .h(px(18.)),
+                                    .w(px(20.))
+                                    .h(px(20.)),
                             ),
                     )
                     .when(!small, |v| {
                         v.child(
                             text("Clash Lite")
                                 .number_of_lines(1)
-                                .text_size(px(TEXT_TITLE))
-                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .letter_spacing(px(-0.2))
                                 .text_color(rgb(ink()))
                                 .flex_1(),
                         )
@@ -707,7 +815,7 @@ fn sidebar_overlay(
             );
             body.child(scroll().flex_1().child(nav_items(small)))
                 .child(footer_status(small))
-                .child(divider())
+                .child(view().px_2().child(divider()))
                 .child(settings_item(small))
         }))
 }
@@ -743,7 +851,7 @@ fn window_buttons() -> impl IntoElement {
         (WindowControl::Close, n.close, WIN_CLOSE),
     ] {
         let close = control == WindowControl::Close;
-        let hover = if close { danger_fill() } else { hover_fill() };
+        let hover = if close { danger_fill() } else { rail_hover() };
         row = row.child(
             view()
                 .window_control(control)

@@ -57,6 +57,8 @@ pub(super) fn title(t: impl Into<String>) -> impl IntoElement {
     text(t.into())
         .font_weight(FontWeight::SEMIBOLD)
         .text_size(px(TEXT_TITLE))
+        .letter_spacing(px(-0.2))
+        .text_color(rgb(ink()))
 }
 pub(super) fn subtle(t: impl Into<String>) -> impl IntoElement {
     text(t.into())
@@ -68,7 +70,19 @@ fn warning(t: impl Into<String>) -> impl IntoElement {
 }
 fn empty(page: Signal<Page>, msg: &'static str) -> impl IntoElement {
     let missing = session::status().yaml.is_empty();
-    card(
+    let label = if missing {
+        t().common.import_subscription
+    } else {
+        t().common.back_home
+    };
+    let press = move || navigate(page, if missing { Page::Files } else { Page::Home });
+    let btn = if missing {
+        primary_action(label, true, press)
+    } else {
+        action(label, true, press)
+    };
+    hero_card(
+        Some(accent()),
         view()
             .flex_row()
             .gap_3()
@@ -79,15 +93,7 @@ fn empty(page: Signal<Page>, msg: &'static str) -> impl IntoElement {
                 ICON_BADGE_SIZE,
             ))
             .child(view().flex_1().child(subtle(msg)))
-            .child(action(
-                if missing {
-                    t().common.import_subscription
-                } else {
-                    t().common.back_home
-                },
-                true,
-                move || navigate(page, if missing { Page::Files } else { Page::Home }),
-            )),
+            .child(btn),
     )
 }
 /// A centered icon and message for a list or table with nothing in it.
@@ -96,9 +102,22 @@ fn blank_state(icon: Page, msg: impl Into<String>) -> View {
         .items_center()
         .justify_center()
         .gap_3()
-        .py(px(44.))
-        .px_4()
-        .child(icon_badge(icon, faint(), ICON_BADGE_SIZE))
+        .py(px(48.))
+        .px_6()
+        .child(
+            view()
+                .w(px(44.))
+                .h(px(44.))
+                .rounded(px(13.))
+                .border_curve(BorderCurve::Continuous)
+                .bg(inset_bg())
+                .border_1()
+                .border_color(hairline())
+                .items_center()
+                .justify_center()
+                .text_color(rgb(faint()))
+                .child(glyph(icon)),
+        )
         .child(
             text(msg.into())
                 .text_center()
