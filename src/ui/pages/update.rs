@@ -4,64 +4,122 @@ use crate::updater::{Action as Update, Package, State};
 pub(super) fn update_controls() -> impl IntoElement {
     let s = session::status();
     let u = &t().update;
-    let mut update = view()
-        .gap_3()
-        .child(setting_toggle(
-            u.auto_check,
-            None,
-            s.prefs.auto_update_check,
-            true,
-            || {
-                session::send(Message::Set(Change::AutoUpdateCheck(
-                    !session::status().prefs.auto_update_check,
-                )))
-            },
-        ))
-        .child(setting_row(
-            u.channel,
-            Some(u.channel_hint.to_owned()),
-            update_channel(s.prefs.update_channel),
-        ))
-        .when(
-            matches!(s.update.as_ref(), State::Available(_) | State::Ready(_)),
-            |v| v.child(subtle(update_label(&s.update))),
-        );
-    update = match s.update.as_ref() {
-        State::Available(pkg) => update
-            .child(subtle(u.available(&pkg.version, bytes(pkg.size))))
-            .child(primary_action(u.download, true, || {
-                session::send(Message::Update(Update::Download))
-            })),
+    let mut update = view().gap_3().child(
+        view()
+            .child(setting_toggle(
+                u.auto_check,
+                None,
+                s.prefs.auto_update_check,
+                true,
+                || {
+                    session::send(Message::Set(Change::AutoUpdateCheck(
+                        !session::status().prefs.auto_update_check,
+                    )))
+                },
+            ))
+            .child(divider())
+            .child(setting_row(
+                u.channel,
+                Some(u.channel_hint.to_owned()),
+                update_channel(s.prefs.update_channel),
+            )),
+    );
+    let status_panel = match s.update.as_ref() {
+        State::Available(pkg) => metric_well(
+            view()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(status_dot(accent(), 7.))
+                        .child(version_transition(pkg, u.beta))
+                        .child(view().flex_1())
+                        .child(primary_action(u.download, true, || {
+                            session::send(Message::Update(Update::Download))
+                        })),
+                )
+                .child(subtle(u.available(&pkg.version, bytes(pkg.size)))),
+        ),
         State::Downloading {
             received,
             speed,
             package,
             retries,
             port,
-        } => update
-            .child(subtle(format!(
-                "v{} · {}",
-                package.version,
-                route(*retries, *port)
-            )))
-            .child(progress(*received, *speed, package))
-            .child(danger_action(u.cancel_download, true, || {
-                session::send(Message::Update(Update::Cancel))
-            })),
+        } => metric_well(
+            view()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(status_dot(accent(), 7.))
+                                .child(version_transition(package, u.beta)),
+                        )
+                        .child(danger_action(u.cancel_download, true, || {
+                            session::send(Message::Update(Update::Cancel))
+                        })),
+                )
+                .child(subtle(route(*retries, *port)))
+                .child(progress(*received, *speed, package)),
+        ),
         State::Ready(pkg) => {
-            if let Some((hint, label)) = installer(pkg) {
-                update = update
-                    .child(subtle(hint))
-                    .child(primary_action(label, true, install));
-            }
-            update.child(action(u.open_folder, true, || {
-                session::send(Message::Update(Update::Open))
-            }))
+            let install_opt = installer(pkg);
+            metric_well(
+                view()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(status_dot(mint(), 7.))
+                            .child(version_transition(pkg, u.beta))
+                            .child(semantic_badge(u.downloaded, mint())),
+                    )
+                    .when_some(install_opt, |v, (hint, _)| v.child(subtle(hint)))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .when_some(install_opt, |v, (_, label)| {
+                                v.child(primary_action(label, true, install))
+                            })
+                            .child(action(u.open_folder, true, || {
+                                session::send(Message::Update(Update::Open))
+                            })),
+                    ),
+            )
         }
         state => {
             let busy = matches!(state, State::Checking | State::Verifying(_));
             let failed = matches!(state, State::Missing(_) | State::Failed(_));
-            let label = match state {
+            let dot_color = match state {
+                State::Checking | State::Verifying(_) => accent(),
+                State::Missing(_) | State::Failed(_) => danger_color(),
+                State::Current => mint(),
+                _ => faint(),
+            };
+            let channel_badge = match s.prefs.update_channel {
+                crate::preferences::UpdateChannel::Beta => semantic_badge(u.beta, warn_color()),
+                crate::preferences::UpdateChannel::Stable => semantic_badge(u.stable, accent()),
+            };
+            let btn_label = match state {
                 State::Checking => u.checking,
                 State::Verifying(_) => u.verifying,
                 State::Missing(_) | State::Failed(_) => u.retry,
@@ -74,55 +132,95 @@ pub(super) fn update_controls() -> impl IntoElement {
                 State::Missing(_) | State::Failed(_) => u.failed,
                 _ => u.latest,
             };
-            update
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .h(px(42.))
-                        .child(text(status))
-                        .child(view().flex_1())
-                        .child(compact(label, !busy, || {
-                            session::send(Message::Update(Update::Check))
-                        })),
-                )
-                .when(failed, |v| v.child(warning(update_label(state))))
+            metric_well(
+                view()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(status_dot(dot_color, 7.))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(160.))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text(status)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(ink())),
+                                    )
+                                    .child(semantic_badge(
+                                        format!("v{}", env!("CARGO_PKG_VERSION")),
+                                        muted(),
+                                    ))
+                                    .child(channel_badge),
+                            )
+                            .child(compact(btn_label, !busy, || {
+                                session::send(Message::Update(Update::Check))
+                            })),
+                    )
+                    .when(failed, |v| {
+                        v.child(super::library::danger_banner(update_label(state)))
+                    }),
+            )
         }
     };
+    update = update.child(status_panel);
 
     let processing = matches!(
         s.update.as_ref(),
         State::Downloading { .. } | State::Verifying(_)
     );
+    let mut links = view().flex_row().flex_wrap().items_center().gap_1();
     if package(&s.update).is_some() || processing {
-        update = update.child(
-            view()
-                .flex_row()
-                .gap_2()
-                .flex_wrap()
-                .child(action(
-                    if processing { u.progress } else { u.notes },
-                    true,
-                    || session::send(Message::Update(Update::Details)),
-                ))
-                .when(!processing, |v| {
-                    v.child(action(u.check, true, || {
-                        session::send(Message::Update(Update::Check))
-                    }))
-                }),
-        );
+        links = links
+            .child(ghost_button(
+                if processing { u.progress } else { u.notes },
+                true,
+                || session::send(Message::Update(Update::Details)),
+            ))
+            .when(!processing, |v| {
+                v.child(ghost_button(u.check, true, || {
+                    session::send(Message::Update(Update::Check))
+                }))
+            });
     }
     update.child(
-        view()
-            .flex_row()
-            .gap_2()
-            .child(action(u.releases, true, || {
+        links
+            .child(ghost_button(u.releases, true, || {
                 crate::commands::open_url(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases"));
             }))
-            .child(action(u.repository, true, || {
+            .child(ghost_button(u.repository, true, || {
                 crate::commands::open_url(env!("CARGO_PKG_REPOSITORY"));
             })),
     )
+}
+fn version_transition(pkg: &Package, beta_label: &'static str) -> View {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(semantic_badge(
+            format!("v{}", env!("CARGO_PKG_VERSION")),
+            muted(),
+        ))
+        .child(
+            text("→")
+                .text_size(px(TEXT_CAPTION))
+                .text_color(rgb(faint())),
+        )
+        .child(semantic_badge(format!("v{}", pkg.version), accent()))
+        .child(semantic_badge(bytes(pkg.size), muted()))
+        .when(pkg.version.contains('-'), |v| {
+            v.child(semantic_badge(beta_label, warn_color()))
+        })
 }
 fn package(state: &State) -> Option<&Package> {
     match state {
@@ -151,8 +249,9 @@ fn progress(received: u64, speed: Option<u64>, package: &Package) -> impl IntoEl
         .child(
             view()
                 .h(px(6.))
+                .w_full()
                 .rounded(px(PILL_RADIUS))
-                .bg(inset_bg())
+                .bg(tone_rgba(alpha(0x000000, 0x4a), alpha(0x0f172a, 0x10)))
                 .overflow_hidden()
                 .child(
                     view()
@@ -163,16 +262,29 @@ fn progress(received: u64, speed: Option<u64>, package: &Package) -> impl IntoEl
                 ),
         )
         .child(
-            text(format!(
-                "{:.1}%   {} / {}    {}/s",
-                percent * 100.,
-                bytes(received),
-                bytes(package.size),
-                bytes(speed.unwrap_or_default())
-            ))
-            .tabular_nums()
-            .text_size(px(TEXT_SMALL))
-            .text_color(rgb(muted())),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(format!(
+                        "{:.1}%  ·  {} / {}",
+                        percent * 100.,
+                        bytes(received),
+                        bytes(package.size),
+                    ))
+                    .tabular_nums()
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(rgb(muted())),
+                )
+                .child(
+                    text(format!("{}/s", bytes(speed.unwrap_or_default())))
+                        .tabular_nums()
+                        .text_size(px(TEXT_CAPTION))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(accent())),
+                ),
         )
 }
 /// The hint and button label for handing a downloaded package to the system installer.
@@ -303,7 +415,7 @@ pub(in crate::ui) fn update_dialog() -> impl IntoElement {
                 } else {
                     u.downloaded
                 }))
-                .child(subtle(if installs {
+                .child(metric_well(subtle(if installs {
                     if cfg!(windows) {
                         u.windows_confirm
                     } else if cfg!(target_os = "linux") {
@@ -317,7 +429,7 @@ pub(in crate::ui) fn update_dialog() -> impl IntoElement {
                     }
                 } else {
                     u.open_confirm
-                }))
+                })))
                 .child(dialog_footer(vec![
                     action(t().common.cancel, true, close).into_element(),
                     primary_action(t().common.confirm, true, move || {
@@ -335,25 +447,11 @@ pub(in crate::ui) fn update_dialog() -> impl IntoElement {
     let pkg = package(&s.update);
     let failed = matches!(s.update.as_ref(), State::Missing(_) | State::Failed(_));
     let header = view()
-        .gap_1()
+        .gap_2()
         .child(title(if pkg.is_some() { u.found } else { u.title }))
         .child(match pkg {
-            Some(pkg) => view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(subtle(format!(
-                    "{} → {}  ·  {}",
-                    env!("CARGO_PKG_VERSION"),
-                    pkg.version,
-                    bytes(pkg.size)
-                )))
-                .when(pkg.version.contains('-'), |v| {
-                    v.child(tag(u.beta, accent()))
-                })
-                .into_element(),
-            None if failed => warning(update_label(&s.update)).into_element(),
+            Some(pkg) => version_transition(pkg, u.beta).into_element(),
+            None if failed => super::library::danger_banner(update_label(&s.update)).into_element(),
             None => subtle(update_label(&s.update)).into_element(),
         });
     let notes = pkg.map(|p| p.notes.trim()).filter(|n| !n.is_empty());
@@ -365,13 +463,25 @@ pub(in crate::ui) fn update_dialog() -> impl IntoElement {
             retries,
             port,
         } => Some(
-            view()
-                .gap_2()
-                .child(subtle(route(*retries, *port)))
-                .child(progress(*received, *speed, package))
-                .into_element(),
+            metric_well(
+                view()
+                    .gap_2()
+                    .child(subtle(route(*retries, *port)))
+                    .child(progress(*received, *speed, package)),
+            )
+            .into_element(),
         ),
-        State::Ready(pkg) => installer(pkg).map(|(hint, _)| subtle(hint).into_element()),
+        State::Ready(pkg) => installer(pkg).map(|(hint, _)| {
+            metric_well(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(status_dot(mint(), 7.))
+                    .child(view().flex_1().child(subtle(hint))),
+            )
+            .into_element()
+        }),
         _ => None,
     };
     let buttons = match s.update.as_ref() {
@@ -423,15 +533,25 @@ pub(in crate::ui) fn update_dialog() -> impl IntoElement {
             .child(header)
             .when_some(notes, |v, notes| {
                 v.child(
-                    scroll()
-                        .test_id("update-details")
+                    view()
+                        .gap(px(6.))
                         .flex_shrink(1.)
-                        .scrollbar(true)
-                        .rounded(px(SUBCARD_RADIUS))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(inset_bg())
-                        .px_3()
-                        .child(release_notes(notes)),
+                        .min_h(px(0.))
+                        .child(eyebrow_label(u.notes))
+                        .child(
+                            scroll()
+                                .test_id("update-details")
+                                .flex_shrink(1.)
+                                .min_h(px(0.))
+                                .scrollbar(true)
+                                .rounded(px(SUBCARD_RADIUS))
+                                .border_curve(BorderCurve::Continuous)
+                                .bg(inset_bg())
+                                .border_1()
+                                .border_color(well_edge())
+                                .px_3()
+                                .child(release_notes(notes)),
+                        ),
                 )
             })
             .when_some(status, |v, status| v.child(status))
