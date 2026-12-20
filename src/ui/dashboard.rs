@@ -312,37 +312,6 @@ pub(super) fn is_two_columns(width: usize) -> bool {
     width >= TWO_COLUMNS
 }
 
-/// A recessed well inside a card that holds one block of data.
-pub(super) fn inset(content: impl IntoElement) -> View {
-    view()
-        .p_3()
-        .rounded(px(SUBCARD_RADIUS))
-        .border_curve(BorderCurve::Continuous)
-        .bg(inset_bg())
-        .child(content)
-}
-
-/// One column of a figure strip: a caption above its value.
-pub(super) fn figure(label: &str, value: AnyElement) -> impl IntoElement {
-    view()
-        .flex_1()
-        .min_w(px(0.))
-        .items_center()
-        .gap_1()
-        .child(
-            text(label.to_owned())
-                .number_of_lines(1)
-                .text_size(px(TEXT_CAPTION))
-                .text_color(rgb(muted())),
-        )
-        .child(
-            view()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(TEXT_BODY))
-                .child(value),
-        )
-}
-
 /// Compact downloaded and uploaded bytes over one period for the recessed telemetry strip.
 fn totals_compact((down, up): (u64, u64)) -> AnyElement {
     let amount = |arrow: &'static str, value: u64, color: u32| {

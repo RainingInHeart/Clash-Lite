@@ -630,20 +630,6 @@ pub(super) fn empty_state_panel(
         })
 }
 
-/// A small label for a kind or a value, quieter than a status badge.
-pub(super) fn tag(label: impl Into<String>, color: u32) -> impl IntoElement {
-    text(label.into())
-        .tabular_nums()
-        .number_of_lines(1)
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(CHIP_RADIUS))
-        .bg(tone_rgba(alpha(color, 0x22), alpha(color, 0x16)))
-        .text_color(rgb(color))
-        .text_size(px(TEXT_CAPTION))
-        .font_weight(FontWeight::MEDIUM)
-}
-
 pub(super) fn icon_badge(id: Page, color: u32, size: f32) -> impl IntoElement {
     view()
         .flex_shrink_0()
@@ -860,38 +846,6 @@ pub(super) fn icon_action_btn(
                 .w(px(15.))
                 .h(px(15.)),
         )
-}
-
-/// A soft capsule filter chip that visually contrasts with squircle action buttons.
-pub(super) fn pill_chip(active: bool, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
-    let hover = hover_fill();
-    button()
-        .on_press(press)
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .h(px(28.))
-        .px_3()
-        .rounded(px(PILL_RADIUS))
-        .border_1()
-        .border_color(if active {
-            selected_ring()
-        } else {
-            control_edge()
-        })
-        .bg(rgb(if active { selected_fill() } else { control() }))
-        .text_color(rgb(if active { accent() } else { ink() }))
-        .text_size(px(TEXT_SMALL))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .cursor_pointer()
-        .transition()
-        .duration(MOTION_FAST)
-        .when(!active, move |b| b.hover(move |v| v.bg(rgb(hover))))
-        .active(|v| v.opacity(PRESSED_OPACITY).scale(PRESSED_SCALE))
 }
 
 pub(super) fn section_header(

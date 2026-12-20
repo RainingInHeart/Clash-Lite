@@ -37,21 +37,6 @@ impl Filter {
     fn search(self, hint: &'static str) -> impl IntoElement {
         search_field(self.query, self.page, hint)
     }
-    fn tabs(self, labels: &[&str]) -> impl IntoElement {
-        let active = self.tab.get();
-        let items = labels
-            .iter()
-            .enumerate()
-            .map(|(k, label)| {
-                segment_button(label, k == active, true, move || {
-                    self.tab.set(k);
-                    self.page.set(0);
-                })
-                .into_element()
-            })
-            .collect();
-        segmented_bar(items)
-    }
 }
 pub(super) fn title(t: impl Into<String>) -> impl IntoElement {
     text(t.into())
@@ -95,36 +80,6 @@ fn empty(page: Signal<Page>, msg: &'static str) -> impl IntoElement {
             .child(view().flex_1().child(subtle(msg)))
             .child(btn),
     )
-}
-/// A centered icon and message for a list or table with nothing in it.
-fn blank_state(icon: Page, msg: impl Into<String>) -> View {
-    view()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .py(px(48.))
-        .px_6()
-        .child(
-            view()
-                .w(px(44.))
-                .h(px(44.))
-                .rounded(px(13.))
-                .border_curve(BorderCurve::Continuous)
-                .bg(inset_bg())
-                .border_1()
-                .border_color(hairline())
-                .items_center()
-                .justify_center()
-                .text_color(rgb(faint()))
-                .child(glyph(icon)),
-        )
-        .child(
-            text(msg.into())
-                .text_center()
-                .max_w(px(360.))
-                .text_size(px(TEXT_SMALL))
-                .text_color(rgb(muted())),
-        )
 }
 pub(super) fn latency(ms: u64) -> u32 {
     match ms {
