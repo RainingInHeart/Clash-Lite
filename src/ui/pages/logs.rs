@@ -137,12 +137,7 @@ pub(in crate::ui) fn logs(i: Inputs) -> impl IntoElement {
         }));
     }
 
-    let (entries, status_dot_color, retention_caption, right_picker): (
-        Vec<(u64, &'static str, String)>,
-        u32,
-        &'static str,
-        Option<AnyElement>,
-    ) = if core {
+    let (entries, status_dot_color, retention_caption, right_picker) = if core {
         let s = session::status();
         let chosen = s.prefs.core_log;
         let picker = segmented_bar(

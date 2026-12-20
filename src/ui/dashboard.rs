@@ -21,13 +21,11 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
     };
     let d = &t().dashboard;
     let mut switches = view().gap_1();
-    let mut first = true;
     macro_rules! option {
-        ($label:expr,$key:ident) => {
-            if !first {
+        ($label:expr,$key:ident,$divided:expr) => {
+            if $divided {
                 switches = switches.child(divider());
             }
-            first = false;
             switches = switches.child(setting_switch($label, draft.$key, true, move || {
                 if let Some(mut layout) = state.get_untracked() {
                     layout.$key = !layout.$key;
@@ -36,12 +34,12 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
             }));
         };
     }
-    option!(d.traffic, traffic);
-    option!(d.groups, groups);
-    option!(d.subscription, subscription);
-    option!(d.ip, ip);
-    option!(d.sites, sites);
-    option!(d.protection, protection);
+    option!(d.traffic, traffic, false);
+    option!(d.groups, groups, true);
+    option!(d.subscription, subscription, true);
+    option!(d.ip, ip, true);
+    option!(d.sites, sites, true);
+    option!(d.protection, protection, true);
     let options = view()
         .test_id("card-options")
         .gap_3()
