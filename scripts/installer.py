@@ -1,5 +1,6 @@
 """Wrap the tested portable payload into native installers for all platforms (Python 3.9+)."""
 import argparse
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -14,7 +15,16 @@ import time
 import zipfile
 import zlib
 
-from package import APP_VERSION, ARCH_NAME, GEO, OS_NAME, ROOT, SYSTEM, TARGET, asset_version
+from package import (
+    ARCH_NAME,
+    GEO,
+    OS_NAME,
+    ROOT,
+    SYSTEM,
+    TARGET,
+    artifact_stem,
+    artifact_version,
+)
 
 REPO_URL = "https://github.com/RainingInHeart/Clash-Lite"
 
@@ -55,6 +65,54 @@ StartupWMClass=clashlite
 StartupNotify=false
 Terminal=false
 """
+
+APPSTREAM_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.clashlite.clashlite.desktop</id>
+  <name>Clash Lite</name>
+  <summary>Lightweight desktop proxy client with bundled Concord</summary>
+  <summary xml:lang="zh_CN">轻量桌面代理客户端（内置 Concord）</summary>
+  <description>
+    <p>Clash Lite is a lightweight desktop proxy client with bundled Concord. Closing the window hides the interface; the tray and Concord keep forwarding until you quit.</p>
+    <p xml:lang="zh_CN">Clash Lite 是轻量桌面代理客户端，内置 Concord。关闭窗口只隐藏界面，托盘与 Concord 继续转发，退出后才停止。</p>
+  </description>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-PolyForm-Noncommercial-1.0.0</project_license>
+  <developer id="io.github.clashlite">
+    <name>Clash Lite contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/ClashLite/Clash-Lite</url>
+  <launchable type="desktop-id">clashlite.desktop</launchable>
+  <provides>
+    <binary>clashlite</binary>
+  </provides>
+  <icon type="stock">clashlite</icon>
+  <categories>
+    <category>Network</category>
+  </categories>
+  <keywords>
+    <keyword>proxy</keyword>
+    <keyword>clash</keyword>
+    <keyword>network</keyword>
+    <keyword>concord</keyword>
+  </keywords>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence">none</content_attribute>
+    <content_attribute id="sex-nudity">none</content_attribute>
+    <content_attribute id="language-profanity">none</content_attribute>
+  </content_rating>
+</component>
+"""
+
+
+def write_appstream_metainfo(base):
+    """Write AppStream metadata under usr/share/metainfo (FHS root or AppDir root)."""
+    metainfo = Path(base) / "usr/share/metainfo/io.github.clashlite.clashlite.appdata.xml"
+    metainfo.parent.mkdir(parents=True, exist_ok=True)
+    metainfo.write_text(APPSTREAM_XML, encoding="utf-8")
+    metainfo.chmod(0o644)
+    return metainfo
+
 
 LINUX_WRAPPER = """#!/bin/sh
 exec /opt/clashlite/clashlite "$@"
@@ -150,12 +208,19 @@ def package_version(version):
 
 
 def file_version(version):
-    """Windows file version: four numbers, without the pre-release suffix."""
+    """Windows file version: four numbers, without the pre-release suffix.
+
+    Non-official dev labels (such as `2026-12-26 13:42 dev`) carry no leading
+    semver version numbers and map to `0.0.0.0` so VS_FIXEDFILEINFO stays valid.
+    """
+    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?(?:\.\d+)?(?:[-+][0-9A-Za-z.+-]+)?", version):
+        return "0.0.0.0"
     numbers = version.split("-", 1)[0].split("+", 1)[0].split(".")
     return ".".join((numbers + ["0"] * 4)[:4])
 
 
-def windows_exe(stage, stem, out_dir, *, version=APP_VERSION, arch_name=ARCH_NAME):
+def windows_exe(stage, stem, out_dir, *, version=None, arch_name=ARCH_NAME):
+    version = artifact_version() if version is None else version
     compiler = shutil.which("iscc") or str(
         Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
         / "Inno Setup 6/ISCC.exe"
@@ -430,7 +495,8 @@ def render_macos_distribution_xml(version, arch_name, component_pkg):
 """
 
 
-def macos_pkg(stage, stem, out_dir, *, version=APP_VERSION, arch_name=ARCH_NAME):
+def macos_pkg(stage, stem, out_dir, *, version=None, arch_name=ARCH_NAME):
+    version = artifact_version() if version is None else version
     output = out_dir / f"{stem}.pkg"
     app_src = stage / "Clash Lite.app"
     run("codesign", "--verify", "--deep", "--strict", app_src)
@@ -493,7 +559,7 @@ def prepare_linux_tree(stage, root):
         else:
             entry.chmod(0o644)
 
-    icon_src = ROOT / "icons/icon.png"
+    icon_src = ROOT / "icons/icon-512.png"
     shutil.copyfile(icon_src, payload / "icon.png")
     (payload / "icon.png").chmod(0o644)
 
@@ -501,9 +567,9 @@ def prepare_linux_tree(stage, root):
     try:
         from PIL import Image
 
-        with Image.open(icon_src) as im:
-            rgba = im.convert("RGBA")
+        with Image.open(icon_src) as im, Image.open(icon_src.with_name("tray-default.png")) as small:
             for sz in linux_icon_sizes:
+                rgba = small if sz <= 32 else im
                 dest = root / f"usr/share/icons/hicolor/{sz}x{sz}/apps/clashlite.png"
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if sz == 512 and rgba.size == (512, 512):
@@ -529,6 +595,7 @@ def prepare_linux_tree(stage, root):
         encoding="utf-8",
     )
     desktop.chmod(0o644)
+    write_appstream_metainfo(root)
 
     doc_dir = root / "usr/share/doc/clashlite"
     doc_dir.mkdir(parents=True, exist_ok=True)
@@ -583,7 +650,8 @@ def render_deb_control(version, deb_arch, installed_kib):
     )
 
 
-def linux_deb(stage, stem, out_dir, *, version=APP_VERSION, arch_name=ARCH_NAME):
+def linux_deb(stage, stem, out_dir, *, version=None, arch_name=ARCH_NAME):
+    version = artifact_version() if version is None else version
     deb_arch = {"x64": "amd64", "arm64": "arm64"}[arch_name]
     with tempfile.TemporaryDirectory(dir=stage.parent) as tmp:
         root = prepare_linux_tree(stage, Path(tmp) / "deb")
@@ -608,6 +676,7 @@ def linux_deb(stage, stem, out_dir, *, version=APP_VERSION, arch_name=ARCH_NAME)
         "./opt/clashlite/clashlite",
         "./opt/clashlite/concord",
         "./usr/share/applications/clashlite.desktop",
+        "./usr/share/metainfo/io.github.clashlite.clashlite.appdata.xml",
         "./usr/share/icons/hicolor/512x512/apps/clashlite.png",
     ):
         if required not in contents:
@@ -618,6 +687,9 @@ def linux_deb(stage, stem, out_dir, *, version=APP_VERSION, arch_name=ARCH_NAME)
 def render_rpm_spec(version, rpm_arch, stage_root):
     return f"""%global debug_package %{{nil}}
 %global _build_id_links none
+%global __os_install_post %{{nil}}
+%global __strip /bin/true
+%global _binary_filedigest_algorithm 8
 
 Name:           clashlite
 Version:        {package_version(version)}
@@ -642,10 +714,9 @@ cp -a "{stage_root}/." %{{buildroot}}/
 %files
 %defattr(-,root,root,-)
 /opt/clashlite
-%attr(0755,root,root) /opt/clashlite/clashlite
-%attr(0755,root,root) /opt/clashlite/concord
 %attr(0755,root,root) /usr/bin/clashlite
 /usr/share/applications/clashlite.desktop
+/usr/share/metainfo/io.github.clashlite.clashlite.appdata.xml
 /usr/share/icons/hicolor/*/apps/clashlite.png
 /usr/share/doc/clashlite
 
@@ -667,7 +738,37 @@ fi
 """
 
 
-def linux_rpm(stage, stem, out_dir, *, version=APP_VERSION, arch_name=ARCH_NAME):
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 256), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_rpm_concord_digest(output, stage):
+    """Ensure rpmbuild did not strip or alter the bundled Concord binary."""
+    expected = _sha256_file(Path(stage) / "concord")
+    digests_out = run(
+        "rpm",
+        "-qp",
+        "--qf",
+        "[%{FILENAMES}\t%{FILEDIGESTS}\n]",
+        output,
+        capture=True,
+    ).stdout
+    digests = dict(
+        line.split("\t", 1) for line in digests_out.splitlines() if "\t" in line
+    )
+    actual = digests.get("/opt/clashlite/concord", "").strip().lower()
+    if actual != expected:
+        raise ValueError(
+            f"RPM modified /opt/clashlite/concord: {actual!r} != {expected!r}"
+        )
+
+
+def linux_rpm(stage, stem, out_dir, *, version=None, arch_name=ARCH_NAME):
+    version = artifact_version() if version is None else version
     rpm_arch = {"x64": "x86_64", "arm64": "aarch64"}[arch_name]
     with tempfile.TemporaryDirectory(dir=stage.parent) as tmp:
         tmp_path = Path(tmp)
@@ -699,10 +800,12 @@ def linux_rpm(stage, stem, out_dir, *, version=APP_VERSION, arch_name=ARCH_NAME)
         "/opt/clashlite/clashlite",
         "/opt/clashlite/concord",
         "/usr/share/applications/clashlite.desktop",
+        "/usr/share/metainfo/io.github.clashlite.clashlite.appdata.xml",
         "/usr/share/icons/hicolor/512x512/apps/clashlite.png",
     ):
         if required not in contents:
             raise ValueError(f"Expected entry {required} missing from {output}")
+    verify_rpm_concord_digest(output, stage)
     return verify_artifact(output)
 
 
@@ -712,7 +815,7 @@ def linux_tarball(stage, stem, out_dir, *, min_size=1024 * 1024, **_kwargs):
     with tempfile.TemporaryDirectory(dir=stage.parent) as tmp:
         bundle = Path(tmp) / stem
         shutil.copytree(stage, bundle)
-        shutil.copyfile(ROOT / "icons/icon.png", bundle / "icon.png")
+        shutil.copyfile(ROOT / "icons/icon-512.png", bundle / "icon.png")
         (bundle / "install-desktop.sh").write_text(TARBALL_INSTALL_DESKTOP, encoding="utf-8")
         (bundle / "uninstall-desktop.sh").write_text(TARBALL_UNINSTALL_DESKTOP, encoding="utf-8")
 
@@ -804,8 +907,14 @@ def stage_linux_appdir(stage, appdir):
             shutil.copy2(entry, dest)
         if dest.is_file() and dest.name in ("clashlite", "concord"):
             dest.chmod(0o755)
-    shutil.copyfile(ROOT / "icons/icon.png", appdir / "clashlite.png")
+    shutil.copyfile(ROOT / "icons/icon-512.png", appdir / "clashlite.png")
     (appdir / "clashlite.desktop").write_text(APPIMAGE_DESKTOP, encoding="utf-8")
+    # validate-tree looks for the launchable desktop file under
+    # usr/share/applications, unlike the AppDir-root desktop above.
+    applications = appdir / "usr/share/applications"
+    applications.mkdir(parents=True, exist_ok=True)
+    (applications / "clashlite.desktop").write_text(APPIMAGE_DESKTOP, encoding="utf-8")
+    write_appstream_metainfo(appdir)
     (appdir / "AppRun").write_text(APPIMAGE_RUN, encoding="utf-8")
     (appdir / "AppRun").chmod(0o755)
     return appdir
@@ -822,7 +931,10 @@ def linux_appimage(stage, stem, out_dir, *, arch_name=ARCH_NAME, **_kwargs):
         env = os.environ.copy()
         env["ARCH"] = arch
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
-        subprocess.run([tool, str(appdir), str(output)], check=True, env=env)
+        # --no-appstream: appimagetool's validate-tree gate treats mere
+        # warnings as fatal; the shipped metainfo is pinned by unit tests
+        # instead of failing the whole AppImage build on catalog warnings.
+        subprocess.run([tool, "--no-appstream", str(appdir), str(output)], check=True, env=env)
     output.chmod(0o755)
     return verify_artifact(output)
 
@@ -849,17 +961,49 @@ def resolve_formats(system, requested):
     return chosen
 
 
-def build_installers(archive, out_dir, *, system=SYSTEM, formats="all", version=APP_VERSION, arch_name=ARCH_NAME):
+def build_installers(
+    archive,
+    out_dir,
+    *,
+    system=SYSTEM,
+    formats="all",
+    version=None,
+    arch_name=ARCH_NAME,
+    stem=None,
+):
     archive = Path(archive).resolve()
-    if not archive.is_file():
-        raise FileNotFoundError(
-            f"Portable ZIP not found: {archive}. Run `python scripts/package.py` first."
-        )
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = archive.stem
     chosen = resolve_formats(system, formats)
+    explicit_version = version is not None
+    version = artifact_version() if version is None else version
     outputs = []
+    if system == "darwin" and archive.is_dir():
+        if archive.name == "Clash Lite.app":
+            stage = archive.parent
+        elif (archive / "Clash Lite.app").is_dir():
+            stage = archive
+        else:
+            raise FileNotFoundError(
+                f"macOS bundle not found in {archive}. Run `python scripts/package.py` first."
+            )
+        default_stem = (
+            f"ClashLite-{version}-macos-{arch_name}"
+            if explicit_version
+            else artifact_stem(os_name="macos", arch_name=arch_name)
+        )
+        installer_stem = stem or default_stem
+        for fmt in chosen:
+            builder = BUILDERS[(system, fmt)]
+            result = builder(stage, installer_stem, out_dir, version=version, arch_name=arch_name)
+            outputs.append(result)
+            print(result)
+        return outputs
+    if not archive.is_file():
+        raise FileNotFoundError(
+            f"Portable payload not found: {archive}. Run `python scripts/package.py` first."
+        )
+    installer_stem = stem or archive.stem
     with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
         stage = Path(tmp) / "payload"
         stage.mkdir()
@@ -870,15 +1014,19 @@ def build_installers(archive, out_dir, *, system=SYSTEM, formats="all", version=
                 z.extractall(stage)
         for fmt in chosen:
             builder = BUILDERS[(system, fmt)]
-            result = builder(stage, stem, out_dir, version=version, arch_name=arch_name)
+            result = builder(stage, installer_stem, out_dir, version=version, arch_name=arch_name)
             outputs.append(result)
             print(result)
     return outputs
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build native platform installers from a portable Clash Lite ZIP.")
-    parser.add_argument("--archive", type=Path, help="Path to portable ClashLite-*.zip (default: target/ClashLite-...).")
+    parser = argparse.ArgumentParser(description="Build native platform installers from a portable Clash Lite payload.")
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        help="Path to portable ClashLite-*.zip or macOS Clash Lite.app (default: target/Clash Lite.app on macOS, target/ClashLite-*.zip elsewhere).",
+    )
     parser.add_argument("--output-dir", type=Path, help="Directory for generated installers (default: CARGO_TARGET_DIR).")
     parser.add_argument(
         "--formats",
@@ -886,7 +1034,8 @@ if __name__ == "__main__":
         help="Comma-separated formats to build, or 'all' (windows: exe; macos: dmg; linux: deb,rpm,AppImage,tar.gz).",
     )
     args = parser.parse_args()
-    default_stem = f"ClashLite-{asset_version(APP_VERSION)}-{OS_NAME}-{ARCH_NAME}"
-    archive_path = args.archive or (TARGET / f"{default_stem}.zip")
+    default_stem = artifact_stem(OS_NAME, ARCH_NAME)
+    default_payload = (TARGET / "Clash Lite.app") if SYSTEM == "darwin" else (TARGET / f"{default_stem}.zip")
+    archive_path = args.archive or default_payload
     output_dir = args.output_dir or TARGET
     build_installers(archive_path, output_dir, formats=args.formats)

@@ -81,6 +81,7 @@ fn mock_with(
         Worker {
             port: None,
             beta: false,
+            mirror: crate::preferences::UpdateMirror::Direct,
             manifest: String::new(),
             repository,
             events,
@@ -99,7 +100,7 @@ fn exit_then_restart_or_cancel() {
     for discard in [false, true] {
         let (data, json, p) = fixture();
         let tmp = tempfile::tempdir().unwrap();
-        let mut manager = Manager::new(tmp.path(), false);
+        let mut manager = Manager::with_release(tmp.path(), false, true);
         let dir = manager.dir.clone();
         fs::create_dir(&dir).unwrap();
         let (worker, rx, server) = mock(vec![(full(data.clone()).0, data[..131072].to_vec())]);
@@ -231,6 +232,42 @@ fn mac_preview_tag_is_platform_and_channel_specific() {
     } else {
         assert!(matches!(result, State::Missing(_)));
     }
+}
+
+#[test]
+fn stable_channel_accepts_fix_hotfix_release() {
+    let body = serde_json::json!({
+        "tag_name": "v0.6.1-fix",
+        "draft": false,
+        "prerelease": false,
+        "assets": [{
+            "name": filename("0.6.1-fix", false).unwrap(),
+            "size": 64,
+            "digest": format!("sha256:{}", "ab".repeat(32)),
+        }]
+    })
+    .to_string();
+    let State::Available(pkg) = select(body.as_bytes(), "0.6.0").unwrap() else {
+        panic!("expected v0.6.1-fix update for 0.6.0")
+    };
+    assert_eq!(pkg.version, "0.6.1-fix");
+    let State::Available(pkg) = select(body.as_bytes(), "0.6.1").unwrap() else {
+        panic!("expected v0.6.1-fix update for 0.6.1")
+    };
+    assert_eq!(pkg.version, "0.6.1-fix");
+    assert!(matches!(
+        select(body.as_bytes(), "0.6.1-fix"),
+        Ok(State::Current)
+    ));
+
+    let list = serde_json::to_vec(&serde_json::json!([
+        {"tag_name":"v0.6.1-fix","draft":false,"prerelease":false,"assets":[]}
+    ]))
+    .unwrap();
+    assert!(matches!(
+        select_list(&list, "0.6.0", false),
+        Ok(State::Missing(v)) if v == "0.6.1-fix"
+    ));
 }
 
 #[cfg(target_os = "macos")]
@@ -407,7 +444,7 @@ fn current_manifest_survives_github_failure() {
 fn switching_channel_cancels_the_current_job() {
     use std::sync::atomic::{AtomicU8, Ordering};
     let dir = tempfile::tempdir().unwrap();
-    let mut manager = Manager::new(dir.path(), false);
+    let mut manager = Manager::with_release(dir.path(), false, true);
     let cancel = Arc::new(AtomicU8::new(0));
     let (tx, rx) = mpsc::channel();
     manager.job = Some(Job {
@@ -471,7 +508,7 @@ fn speed_excludes_partial_and_drops_to_zero() {
 #[test]
 fn check_prompts_once_and_details_can_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let mut m = Manager::new(dir.path(), false);
+    let mut m = Manager::with_release(dir.path(), false, true);
     let (_, _, pkg) = fixture();
     let (tx, rx) = mpsc::channel();
     m.state = State::Checking;
@@ -588,6 +625,7 @@ fn live_update_via_proxy() {
     let worker = Worker {
         port: Some(port),
         beta: false,
+        mirror: crate::preferences::UpdateMirror::Direct,
         manifest: String::new(),
         repository: env!("CARGO_PKG_REPOSITORY").into(),
         events,
@@ -704,7 +742,7 @@ fn prefers_installer_and_rechecks_before_launch() {
     let path = p.path(dir.path()).unwrap();
     assert!(verified(&path, &p));
     fs::write(&path, b"MZ-test-changed").unwrap();
-    let mut m = Manager::new(dir.path(), false);
+    let mut m = Manager::with_release(dir.path(), false, true);
     m.dir = dir.path().to_owned();
     m.state = state;
     assert!(!m.install());
@@ -716,7 +754,7 @@ fn prefers_installer_and_rechecks_before_launch() {
 #[test]
 fn background_ready_only_confirms_once() {
     let dir = tempfile::tempdir().unwrap();
-    let mut m = Manager::new(dir.path(), false);
+    let mut m = Manager::with_release(dir.path(), false, true);
     let (_, _, pkg) = fixture();
     let (tx, rx) = mpsc::channel();
     m.job = Some(Job {
@@ -737,132 +775,16 @@ fn background_ready_only_confirms_once() {
 }
 
 #[test]
-fn fork_endpoints_target_custom_repo_and_skip_web_manifest() {
-    assert_eq!(
-        env!("CARGO_PKG_REPOSITORY"),
-        "https://github.com/RainingInHeart/Clash-Lite"
-    );
-    assert_eq!(
-        API,
-        "https://api.github.com/repos/RainingInHeart/Clash-Lite/releases/latest"
-    );
-    assert_eq!(
-        BETA_API,
-        "https://api.github.com/repos/RainingInHeart/Clash-Lite/releases?per_page=8"
-    );
-    assert_eq!(
-        LATEST_PAGE,
-        "https://github.com/RainingInHeart/Clash-Lite/releases/latest"
-    );
-    assert!(MANIFEST.is_empty());
-}
-
-#[test]
-fn ui_revisions_upgrade_monotonically_and_yield_to_upstream_bumps() {
-    let make_release = |ver: &str| {
-        serde_json::json!({
-            "tag_name": format!("v{ver}"),
-            "draft": false,
-            "prerelease": false,
-            "body": "## 本版更新\n- **UI**：卡片升级",
-            "assets": [{
-                "name": filename(ver, false).unwrap(),
-                "size": 64,
-                "digest": format!("sha256:{}", "ab".repeat(32)),
-            }]
-        })
-    };
-    let r_ui1 = make_release("0.5.0+ui.1").to_string().into_bytes();
-    let r_ui2 = make_release("0.5.0+ui.2").to_string().into_bytes();
-    let r_ui10 = make_release("0.5.0+ui.10").to_string().into_bytes();
-    let r_plain_050 = make_release("0.5.0").to_string().into_bytes();
-    let r_plain_051 = make_release("0.5.1").to_string().into_bytes();
-    let r_051_ui1 = make_release("0.5.1+ui.1").to_string().into_bytes();
-
-    // Plain upstream 0.5.0 -> 0.5.0+ui.1 upgrades.
-    assert!(matches!(
-        select(&r_ui1, "0.5.0"),
-        Ok(State::Available(ref p)) if p.version == "0.5.0+ui.1"
-    ));
-    // Same UI revision -> Current.
-    assert!(matches!(select(&r_ui1, "0.5.0+ui.1"), Ok(State::Current)));
-    // Plain 0.5.0 never downgrades 0.5.0+ui.1.
-    assert!(matches!(
-        select(&r_plain_050, "0.5.0+ui.1"),
-        Ok(State::Current)
-    ));
-    // 0.5.0+ui.1 -> 0.5.0+ui.2 -> 0.5.0+ui.10 (numeric, not lexicographic!).
-    assert!(matches!(
-        select(&r_ui2, "0.5.0+ui.1"),
-        Ok(State::Available(ref p)) if p.version == "0.5.0+ui.2"
-    ));
-    assert!(matches!(
-        select(&r_ui10, "0.5.0+ui.2"),
-        Ok(State::Available(ref p)) if p.version == "0.5.0+ui.10"
-    ));
-    assert!(matches!(select(&r_ui2, "0.5.0+ui.10"), Ok(State::Current)));
-    // Upstream bump (with or without +ui.N) upgrades 0.5.0+ui.10.
-    assert!(matches!(
-        select(&r_plain_051, "0.5.0+ui.10"),
-        Ok(State::Available(ref p)) if p.version == "0.5.1"
-    ));
-    assert!(matches!(
-        select(&r_051_ui1, "0.5.0+ui.10"),
-        Ok(State::Available(ref p)) if p.version == "0.5.1+ui.1"
-    ));
-
-    // Release list selection picks ui.10 over ui.2 numerically.
-    let list = serde_json::to_vec(&serde_json::json!([
-        make_release("0.5.0+ui.2"),
-        make_release("0.5.0+ui.10"),
-    ]))
-    .unwrap();
-    let State::Available(best) = select_list(&list, "0.5.0+ui.1", false).unwrap() else {
-        panic!("expected ui.10 from list")
-    };
-    assert_eq!(best.version, "0.5.0+ui.10");
-}
-
-#[test]
-fn ui_revision_download_percent_encodes_plus_in_tag_and_verifies_payload() {
-    let mut data = vec![7; 4096];
-    data[..4].copy_from_slice(b"PK\x03\x04");
-    let sha: String = Sha256::digest(&data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let asset_name = filename("9.10.0+ui.2", false).unwrap();
-    assert!(!asset_name.contains('+'));
-    let release = serde_json::json!({
-        "tag_name": "v9.10.0+ui.2",
-        "draft": false,
-        "prerelease": false,
-        "assets": [{
-            "name": asset_name,
-            "size": data.len(),
-        }]
-    });
+fn dev_build_disables_all_update_checks() {
     let dir = tempfile::tempdir().unwrap();
-    let (worker, _, server) = mock(vec![
-        full(release.to_string().into_bytes()),
-        full(format!("{sha}  {asset_name}\n").into_bytes()),
-        full(data),
-    ]);
-    let api = format!("{}/releases/latest", worker.repository);
-    let State::Available(pkg) = worker.check(dir.path(), &api).unwrap() else {
-        panic!("expected available ui.2 package")
-    };
-    assert_eq!(pkg.tag, "v9.10.0+ui.2");
-    assert_eq!(pkg.sha256, sha);
-    assert!(matches!(
-        worker.download(dir.path(), &pkg),
-        Ok(State::Ready(_))
-    ));
-    let requests = server.join().unwrap();
-    assert!(requests[1].contains("/releases/download/v9.10.0%2bui.2/sha256sums.txt"));
-    assert!(requests[2].contains(&format!(
-        "/releases/download/v9.10.0%2bui.2/{}",
-        asset_name.to_ascii_lowercase()
-    )));
-    assert!(verified(&pkg.path(dir.path()).unwrap(), &pkg));
+    let mut m = Manager::with_release(dir.path(), true, false);
+    assert!(matches!(m.state, State::Current));
+    assert!(m.wait().is_none());
+    assert!(!m.tick(true));
+    assert!(!m.set_beta(true));
+    m.command(Action::Check);
+    assert!(matches!(m.state, State::Current));
+    assert!(m.job.is_none());
 }
+
+mod ui_revisions;

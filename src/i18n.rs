@@ -13,8 +13,49 @@ pub fn t() -> &'static Strings {
     LOCALES[current()].1
 }
 
-pub(crate) fn current_tag() -> &'static str {
+pub fn current_tag() -> &'static str {
     LOCALES[current()].0
+}
+
+impl FeatureTable {
+    fn entry_at(&self, offset: u32) -> (&'static str, &'static str, &'static str) {
+        let rest = &self.blob[offset as usize..];
+        let mut parts = rest.split('\x1f');
+        let k = parts.next().unwrap_or("");
+        let en = parts.next().unwrap_or("");
+        let zh = parts.next().unwrap_or("");
+        (k, en, zh)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.offsets.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+        let this = *self;
+        this.offsets.iter().map(move |&off| this.entry_at(off))
+    }
+}
+
+pub fn feature_lookup(table: FeatureTable, tag: &str, key: &str) -> Option<&'static str> {
+    let idx = table
+        .offsets
+        .binary_search_by(|&off| table.entry_at(off).0.cmp(key))
+        .ok()?;
+    let (_, en, zh) = table.entry_at(table.offsets[idx]);
+    Some(if tag.starts_with("zh") { zh } else { en })
+}
+
+pub fn feature_tr(table: FeatureTable, key: &str) -> Option<&'static str> {
+    feature_lookup(table, current_tag(), key)
+}
+
+pub fn feature_format(template: &str, args: &[(&str, &str)]) -> String {
+    let mut out = template.to_owned();
+    for (name, value) in args {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
 }
 
 fn current() -> usize {

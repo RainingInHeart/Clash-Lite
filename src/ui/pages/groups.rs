@@ -1,181 +1,42 @@
 use super::*;
-use crate::proxy::{GLOBAL, Group, ProxyMode, Request, Snapshot};
-use crate::ui::regions::{node_flag, node_region, region_flag, without_flag};
+use crate::ui::regions::{node_flag, node_region, without_flag};
+use clashlite::proxy::{Group, Node, ProxyMode, Request, Snapshot};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
-const CHECK_ICON: &str = include_str!("../../../assets/ui/check.svg");
-const PIN_ICON: &str = include_str!("../../../assets/ui/pin.svg");
-const LOADER_ICON: &str = include_str!("../../../assets/ui/loader-circle.svg");
-const PLUS_ICON: &str = include_str!("../../../assets/ui/plus.svg");
-const CLOSE_ICON: &str = include_str!("../../../assets/ui/window-close.svg");
-const REFRESH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>"#;
-const SLIDERS_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>"#;
-const SEARCH_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>"#;
+mod model;
+mod node_card;
+mod region_bar;
 
-fn tip(label: impl Into<String>) -> View {
-    view()
-        .px_2()
-        .py_1()
-        .rounded(px(CHIP_RADIUS))
-        .bg(rgb(surface_elevated()))
-        .border_1()
-        .border_color(card_edge())
-        .shadow(thumb_shadow())
-        .child(
-            text(label.into())
-                .text_size(px(TEXT_CAPTION))
-                .text_color(rgb(ink())),
-        )
-}
+use model::{
+    effective_delay, effective_delay_indexed, filtered_members, format_delay, group_index,
+    group_kind_label, group_regions,
+};
+pub(in crate::ui) use model::{node_columns, node_rows};
+use node_card::{
+    ctx_menu_item, ctx_separator, direct_mode_view, no_subscription, node, node_detail_dialog,
+    providers_card,
+};
 
-fn node_latency_color(ms: u64) -> u32 {
-    match ms {
-        1..=149 => mint(),
-        150..=399 => warn_color(),
-        _ => tone(0xd98080, 0xb84c54),
-    }
-}
-
-fn timeout_color() -> u32 {
-    tone(0xd98080, 0xb84c54)
-}
-
-/// Compact capsule chip for Band 2 filter ribbon inside `toolbar_tray`.
-fn filter_chip(active: bool, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
-    let hover = hover_fill();
-    button()
-        .on_press(press)
-        .flex_row()
-        .items_center()
-        .gap(px(5.))
-        .h(px(26.))
-        .px(px(10.))
-        .rounded(px(PILL_RADIUS))
-        .border_1()
-        .border_color(if active {
-            selected_ring()
-        } else {
-            rgba(0x00000000)
-        })
-        .bg(if active {
-            rgb(selected_fill())
-        } else {
-            rgba(0x00000000)
-        })
-        .text_color(rgb(if active { accent() } else { muted() }))
-        .text_size(px(TEXT_CAPTION))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .cursor_pointer()
-        .transition()
-        .duration(MOTION_FAST)
-        .when(!active, move |b| {
-            b.hover(move |v| v.bg(rgb(hover)).text_color(rgb(ink())))
-        })
-        .active(|v| v.opacity(PRESSED_OPACITY))
-}
-
-fn columns(width: f32) -> usize {
-    ((width - 26. + 8.) / 180.).floor().max(1.) as usize
-}
-
-fn kind_label(kind: &str) -> &str {
-    let gt = &t().groups;
-    if kind.eq_ignore_ascii_case("Selector") || kind.eq_ignore_ascii_case("select") {
-        gt.kind_select
-    } else if kind.eq_ignore_ascii_case("URLTest") || kind.eq_ignore_ascii_case("url-test") {
-        gt.kind_urltest
-    } else if kind.eq_ignore_ascii_case("Fallback") {
-        gt.kind_fallback
-    } else if kind.eq_ignore_ascii_case("LoadBalance") || kind.eq_ignore_ascii_case("load-balance")
-    {
-        gt.kind_loadbalance
-    } else if kind.eq_ignore_ascii_case("Relay") {
-        gt.kind_relay
-    } else {
-        kind
-    }
-}
-
-/// If `member` is itself a proxy group in `data`, follows its `now` chain (loop-safely)
-/// down to the active leaf node and returns `(direct_group, resolved_leaf, leaf_delay)`.
-fn resolve_nested_group<'a>(
-    member: &'a str,
-    data: &'a Snapshot,
-) -> Option<(&'a Group, &'a str, Option<u64>)> {
-    let first = data.groups.iter().find(|g| g.name == member)?;
-    let mut visited = Vec::with_capacity(8);
-    visited.push(first.name.as_str());
-    let mut now = first.now.as_str();
-    while !now.is_empty() {
-        let Some(next) = data.groups.iter().find(|g| g.name == now) else {
-            break;
-        };
-        if visited.len() >= 8 || visited.contains(&next.name.as_str()) {
-            break;
-        }
-        visited.push(next.name.as_str());
-        now = next.now.as_str();
-    }
-    let delay = (!now.is_empty())
-        .then(|| data.nodes.get(now).and_then(|v| v.delay))
-        .flatten();
-    Some((first, now, delay))
-}
-
-fn effective_delay(member: &str, data: &Snapshot) -> Option<u64> {
-    data.nodes
-        .get(member)
-        .and_then(|v| v.delay)
-        .or_else(|| resolve_nested_group(member, data).and_then(|(_, _, d)| d))
-}
-
-// Measured nodes first by delay, then timeouts, then untested. Ties keep profile order.
-#[cfg(test)]
-fn sort_members(
-    members: &mut [&String],
-    nodes: &std::collections::BTreeMap<String, crate::proxy::Node>,
-    by_delay: bool,
-) {
-    if by_delay {
-        members.sort_by_key(|n| match nodes.get(n.as_str()).and_then(|v| v.delay) {
-            Some(t) if t > 0 => (0, t),
-            Some(_) => (1, 0),
-            None => (2, 0),
-        });
-    }
-}
-
-fn sort_members_resolved(members: &mut [&String], data: &Snapshot, by_delay: bool) {
-    if by_delay {
-        members.sort_by_key(|n| match effective_delay(n.as_str(), data) {
-            Some(t) if t > 0 => (0, t),
-            Some(_) => (1, 0),
-            None => (2, 0),
-        });
-    }
-}
-
+const KEYCAP_MOTION_MS: f32 = 95.;
 pub(super) fn options_bar<T: Copy + PartialEq + 'static>(
     items: impl IntoIterator<Item = (String, T)>,
     current: T,
     enabled: bool,
     pick: impl Fn(T) + Copy + 'static,
 ) -> impl IntoElement {
-    segmented_bar(
+    sliding_segmented(
+        "groups-options-bar",
         items
             .into_iter()
             .map(|(label, value)| {
-                segment_button(&label, value == current, enabled, move || pick(value))
-                    .into_element()
+                SegmentSpec::new(label, value == current, enabled, move || pick(value))
             })
             .collect(),
     )
 }
 
-fn toggle(set: Signal<std::collections::HashSet<String>>, key: &str) {
+fn toggle(set: Signal<HashSet<String>>, key: &str) {
     let mut values = set.get_untracked();
     if !values.remove(key) {
         values.insert(key.to_owned());
@@ -183,73 +44,442 @@ fn toggle(set: Signal<std::collections::HashSet<String>>, key: &str) {
     set.set(values);
 }
 
-fn clear_filter_flips(set: Signal<std::collections::HashSet<String>>) {
+fn set_remove(set: Signal<HashSet<String>>, key: &str) {
     let mut values = set.get_untracked();
-    let before = values.len();
-    values.retain(|k| !k.starts_with("filter:"));
-    if values.len() != before {
+    if values.remove(key) {
         set.set(values);
     }
 }
 
-fn group_default_open(idx: usize, name: &str, mode: ProxyMode, filtering_active: bool) -> bool {
-    if filtering_active {
-        true
-    } else if mode == ProxyMode::Global {
-        name == GLOBAL
+fn set_map_value(map: Signal<HashMap<String, String>>, key: &str, value: String) {
+    let mut values = map.get_untracked();
+    if value.is_empty() {
+        values.remove(key);
     } else {
-        idx < 2 || name == GLOBAL
+        values.insert(key.to_owned(), value);
+    }
+    map.set(values);
+}
+
+fn copy_node_name(i: Inputs, name: String) {
+    run_task(i.owner, async move {
+        let result = nsh_core::element::set_clipboard_text(name).await;
+        if matches!(result, nsh_core::element::ClipboardWrite::Failed) {
+            i.notify_error(t().files.copy_failed);
+        } else {
+            i.notify_info(t().groups.copied);
+        }
+    });
+}
+fn mode_icon(mode: ProxyMode) -> &'static str {
+    match mode {
+        ProxyMode::Rule => ROUTE,
+        ProxyMode::Global => EARTH,
+        ProxyMode::Direct => ARROW_RIGHT,
     }
 }
 
-fn group_flip_key(name: &str, filtering_active: bool) -> String {
-    if filtering_active {
-        format!("filter:{name}")
-    } else {
-        name.to_owned()
-    }
-}
+/// Persistent reactive mode switcher for the proxy groups header. Keeping the
+/// pill and segment buttons mounted across mode changes lets NSH's GPU spring
+/// animate smoothly between Rule, Global, and Direct without remounting.
+fn mode_tabs_reactive(
+    mode_sig: Signal<ProxyMode>,
+    running_sig: Signal<bool>,
+) -> impl IntoElement + use<> {
+    let seg_h = BTN_H - 6.;
+    let widths: [f32; 3] =
+        ProxyMode::ALL.map(|m| segment_width(m.label(), true, SegmentSize::Default));
+    let row_w: f32 = widths.iter().sum::<f32>() + (widths.len().saturating_sub(1) as f32) * 2.;
+    let bar_w = row_w + 6.;
+    let pill_metrics = move |mode: ProxyMode| -> (f32, f32) {
+        let idx = ProxyMode::ALL.iter().position(|&m| m == mode).unwrap_or(0);
+        let left: f32 = 2. + widths[..idx].iter().sum::<f32>() + (idx as f32) * 2.;
+        (left, widths[idx])
+    };
 
-fn is_group_open(
-    idx: usize,
-    name: &str,
-    mode: ProxyMode,
-    filtering_active: bool,
-    flips: &std::collections::HashSet<String>,
-) -> bool {
-    let default_open = group_default_open(idx, name, mode, filtering_active);
-    let key = group_flip_key(name, filtering_active);
-    default_open ^ flips.contains(&key)
-}
-
-pub(in crate::ui) fn mode_bar(mode: ProxyMode, running: bool) -> impl IntoElement + use<> {
-    segmented_bar(
-        ProxyMode::ALL
-            .into_iter()
-            .map(|m| {
-                segment_button(m.label(), mode == m, running, move || {
-                    session::send(Message::Proxy(Request::Mode(m)))
-                })
-                .into_element()
+    let mut row = view().flex_row().items_center().gap(px(2.));
+    for (idx, m) in ProxyMode::ALL.into_iter().enumerate() {
+        let w = widths[idx];
+        let id = match m {
+            ProxyMode::Rule => "proxy-mode-rule",
+            ProxyMode::Global => "proxy-mode-global",
+            ProxyMode::Direct => "proxy-mode-direct",
+        };
+        let icon = view().child(dynamic(move || {
+            let active = mode_sig.get() == m;
+            let running = running_sig.get();
+            let color = if active && running {
+                on_primary()
+            } else if active {
+                accent()
+            } else {
+                muted()
+            };
+            symbol(mode_icon(m), 15., color)
+        }));
+        let hover = hover_fill();
+        let b = button()
+            .test_id(id)
+            .disabled(move || !running_sig.get())
+            .on_press(move || session::send(Message::Proxy(Request::Mode(m))))
+            .w(px(w))
+            .h(px(seg_h))
+            .items_center()
+            .justify_center()
+            .rounded(px(PILL_RADIUS))
+            .text_size(px(TEXT_SMALL))
+            .transition_colors()
+            .duration(MOTION_CONTROL)
+            .flex_row()
+            .gap(px(6.))
+            .cursor_pointer()
+            .opacity(move || {
+                if running_sig.get() {
+                    1.
+                } else {
+                    DISABLED_OPACITY
+                }
             })
-            .collect(),
-    )
+            .text_color(move || {
+                let active = mode_sig.get() == m;
+                let running = running_sig.get();
+                if active && running {
+                    on_primary()
+                } else if active {
+                    accent()
+                } else {
+                    muted()
+                }
+            })
+            .hover(move |s| {
+                if running_sig.get_untracked() && mode_sig.get_untracked() != m {
+                    s.bg(hover).text_color(ink())
+                } else {
+                    s
+                }
+            })
+            .active(|s| s.scale(PRESSED_SCALE))
+            .child(icon)
+            .child(dynamic(move || {
+                text(m.label())
+                    .number_of_lines(1)
+                    .font_weight(if mode_sig.get() == m {
+                        crate::ui::components::weight_semibold()
+                    } else {
+                        crate::ui::components::weight_medium()
+                    })
+            }));
+        row = row.child(b);
+    }
+
+    let pill = view()
+        .key("pill")
+        .absolute()
+        .top(px(2.))
+        .left(px(0.))
+        .h(px(seg_h))
+        .w(move || px(pill_metrics(mode_sig.get()).1))
+        .rounded(px(PILL_RADIUS))
+        .bg(move || {
+            if running_sig.get() {
+                primary_fill()
+            } else {
+                selected_fill()
+            }
+        })
+        .pointer_events(PointerEvents::None)
+        .transition()
+        .ease_spring(pill_spring())
+        .translate_x(move || px(pill_metrics(mode_sig.get()).0));
+
+    view()
+        .key("proxy-mode-pill")
+        .test_id("proxy-mode-tabs")
+        .flex_row()
+        .flex_shrink(0.)
+        .w(px(bar_w))
+        .max_w_full()
+        .min_w(px(0.))
+        .items_center()
+        .p(px(2.))
+        .rounded(px(PILL_RADIUS))
+        .bg(control())
+        .border_1()
+        .border_color(edge())
+        .child(pill)
+        .child(row)
 }
 
-/// The mode control stretched across its parent, with equal segments.
+/// Prominent home outbound mode switcher using the shared `SegmentSize::Large` pill bar.
 pub(in crate::ui) fn mode_bar_wide(mode: ProxyMode, running: bool) -> impl IntoElement + use<> {
-    segmented_bar(
+    home_segmented(
+        "home-mode-pill",
+        SegmentSize::Large,
         ProxyMode::ALL
             .into_iter()
             .map(|m| {
-                segment_button(m.label(), mode == m, running, move || {
+                let active = m == mode;
+                let icon: AnyElement = match m {
+                    ProxyMode::Rule => glyph(Page::Rules).into_element(),
+                    ProxyMode::Global => glyph(Page::Proxy).into_element(),
+                    ProxyMode::Direct => symbol(
+                        ARROW_RIGHT,
+                        15.,
+                        if active && running {
+                            on_primary()
+                        } else if active {
+                            accent()
+                        } else {
+                            muted()
+                        },
+                    )
+                    .into_element(),
+                };
+                SegmentSpec::new(m.label(), active, running, move || {
                     session::send(Message::Proxy(Request::Mode(m)))
                 })
-                .flex_1()
-                .into_element()
+                .icon(Some(icon))
+                .test_id(match m {
+                    ProxyMode::Rule => "home-mode-rule",
+                    ProxyMode::Global => "home-mode-global",
+                    ProxyMode::Direct => "home-mode-direct",
+                })
             })
             .collect(),
     )
+    .test_id("home-mode-bar")
+}
+
+fn header_tool_button(
+    icon: &'static str,
+    label: &str,
+    enabled: bool,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    chip_action(label, Some(icon), false, enabled, press)
+}
+
+fn toolset_icon_button(
+    icon: &'static str,
+    label: &'static str,
+    active: bool,
+    accent_idle: bool,
+    enabled: bool,
+    spinning: bool,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let tile_edge = tone(0x3c424b, 0xdfe3e9);
+    let hover_edge = tone(0x5c6b7e, 0xb5c7dc);
+    let hover_bg = tone(0x2d3239, 0xebedf1);
+    let glyph = svg(cached_svg(icon))
+        .w(px(16.))
+        .h(px(16.))
+        .when(spinning, |s| s.animate_spin());
+    let b = button()
+        .w(px(34.))
+        .h(px(32.))
+        .rounded(px(CONTROL_RADIUS))
+        .items_center()
+        .justify_center()
+        .accessibility_label(label)
+        .tooltip(icon_tooltip(label))
+        .disabled(!enabled)
+        .on_press(press)
+        .border_1()
+        .border_color(if active { selected_edge() } else { tile_edge })
+        .bg(if active { selected_fill() } else { surface() })
+        .text_color(if active || spinning || accent_idle {
+            accent()
+        } else {
+            muted()
+        })
+        .transition()
+        .duration(MOTION_FAST)
+        .child(glyph);
+    if !enabled {
+        if spinning {
+            b
+        } else {
+            b.opacity(DISABLED_OPACITY)
+        }
+    } else if active {
+        pressable(b)
+    } else {
+        pressable(b).hover(move |s| s.border_color(hover_edge).bg(hover_bg))
+    }
+}
+
+fn close_icon_button(label: &'static str, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    icon_button(WIN_CLOSE, 24., 12., true, false, false, label, press).tooltip(icon_tooltip(label))
+}
+
+pub(in crate::ui) fn header_controls(i: Inputs, rev: Signal<u64>) -> impl IntoElement {
+    // Split tools and mode tabs into separate dynamic slots so toggling Direct
+    // mode never shifts or remounts the sliding segmented pill control.
+    let tools = dynamic(move || {
+        let _ = rev.get();
+        let _ = i.locale_rev.get();
+        let status = session::status();
+        if status.yaml.is_empty() {
+            return view();
+        }
+        let running = status.phase == Phase::Running;
+        let snapshot = session::groups().unwrap_or_default();
+        let mode = if running { status.mode } else { snapshot.mode };
+        if mode == ProxyMode::Direct {
+            return view();
+        }
+        let chain_count = custom::chain_count();
+        let group_count = custom::group_count();
+        let chains_label = if chain_count > 0 {
+            format!("{} {chain_count}", t().custom.chains_title)
+        } else {
+            t().custom.chains_title.to_owned()
+        };
+        let groups_label = if group_count > 0 {
+            format!("{} {group_count}", t().custom.groups_title)
+        } else {
+            t().custom.groups_title.to_owned()
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .mr(px(12.))
+            .child(
+                header_tool_button(LINK, &chains_label, true, move || {
+                    i.proxy_modal.set(Some(0));
+                })
+                .test_id("proxy-chains-btn"),
+            )
+            .child(
+                header_tool_button(LAYERS, &groups_label, true, move || {
+                    i.proxy_modal.set(Some(1));
+                })
+                .test_id("proxy-custom-groups-btn"),
+            )
+    });
+    let read_header_state = || {
+        let status = session::status();
+        let has_yaml = !status.yaml.is_empty();
+        let running = status.phase == Phase::Running;
+        let mode = if !has_yaml {
+            ProxyMode::Rule
+        } else if running {
+            status.mode
+        } else {
+            session::groups().map_or(status.mode, |g| g.mode)
+        };
+        (has_yaml, running, mode)
+    };
+    let (init_yaml, init_running, init_mode) = read_header_state();
+    let has_yaml_sig = signal(init_yaml);
+    let running_sig = signal(init_running);
+    let mode_sig = signal(init_mode);
+    effect(move || {
+        let _ = rev.get();
+        let (has_yaml, running, mode) = read_header_state();
+        if has_yaml_sig.get_untracked() != has_yaml {
+            has_yaml_sig.set(has_yaml);
+        }
+        if running_sig.get_untracked() != running {
+            running_sig.set(running);
+        }
+        if mode_sig.get_untracked() != mode {
+            mode_sig.set(mode);
+        }
+    });
+    let tabs = dynamic(move || {
+        let _ = i.locale_rev.get();
+        if !has_yaml_sig.get() {
+            return view().into_element();
+        }
+        mode_tabs_reactive(mode_sig, running_sig).into_element()
+    });
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .child(tools)
+        .child(tabs)
+}
+
+fn proxy_management_modal(i: Inputs) -> impl IntoElement {
+    dynamic(move || {
+        let Some(kind) = i.proxy_modal.get() else {
+            return view().into_element();
+        };
+        let close = move || i.proxy_modal.set(None);
+        if kind == 0 {
+            return custom::chains_modal(i, close).into_element();
+        }
+        custom::groups_modal(i, close).into_element()
+    })
+}
+
+/// Handle to one rendered group. Cloning it copies an `Arc` and an index, never
+/// the group's member list, so switching groups stays cheap even for large profiles.
+#[derive(Clone)]
+enum GroupSource {
+    /// A group inside the shared snapshot, addressed by position.
+    Indexed(Arc<Snapshot>, usize),
+    /// The synthetic all-nodes group, which has no snapshot slot.
+    Synthetic(Arc<Snapshot>, Arc<Group>),
+}
+
+impl GroupSource {
+    fn group(&self) -> &Group {
+        match self {
+            Self::Indexed(snapshot, index) => &snapshot.groups[*index],
+            Self::Synthetic(_, group) => group,
+        }
+    }
+
+    fn snapshot(&self) -> &Arc<Snapshot> {
+        match self {
+            Self::Indexed(snapshot, _) | Self::Synthetic(snapshot, _) => snapshot,
+        }
+    }
+}
+
+/// The keycap icon of a group: by kind, then by words common in the names
+/// subscriptions give their groups. Those names are third-party data, so the
+/// Chinese terms are matched rather than translated.
+fn group_keycap_icon(g: &Group) -> &'static str {
+    match g.kind.as_str() {
+        "URLTest" => return AUTO_GAUGE,
+        "LoadBalance" => return SLIDERS,
+        "Fallback" => return ROUTE,
+        _ => {}
+    }
+    let lower = g.name.to_lowercase();
+    if lower.contains("流媒体") // l10n: data
+        || lower.contains("media")
+        || lower.contains("netflix")
+        || lower.contains("youtube")
+        || lower.contains("stream")
+        || lower.contains("video")
+        || lower.contains("bili")
+        || lower.contains("disney")
+        || lower.contains("spotify")
+    {
+        return MEDIA_PLAY;
+    }
+    if lower.contains("其他") // l10n: data
+        || lower.contains("other")
+        || lower.contains("final")
+        || lower.contains("漏网") // l10n: data
+        || lower.contains("全球") // l10n: data
+        || lower.contains("global")
+    {
+        return EARTH;
+    }
+    if lower.contains("自动") // l10n: data
+        || lower.contains("auto")
+    {
+        return AUTO_GAUGE;
+    }
+    SELECT_CURSOR
 }
 
 pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement {
@@ -257,1005 +487,828 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
     let running = s.phase == Phase::Running;
     let snapshot = session::groups().unwrap_or_default();
     let mode = if running { s.mode } else { snapshot.mode };
-    let modes = mode_bar(mode, running);
-    let f = i.proxy;
     let gt = &t().groups;
 
-    let search_slot: AnyElement = if !s.yaml.is_empty() {
-        view()
-            .flex_1()
-            .min_w(px(190.))
-            .h(px(BTN_H))
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .child(f.search(gt.search))
-            .child(dynamic(move || {
-                view().when(!f.query.get().is_empty(), |v| {
-                    v.child(
-                        icon_action_btn(CLOSE_ICON, true, move || {
-                            f.query.set(String::new());
-                            clear_filter_flips(i.flips);
-                        })
-                        .accessibility_label(t().common.clear)
-                        .tooltip(tip(t().common.clear)),
-                    )
-                })
-            }))
-            .into_element()
-    } else {
-        view().flex_1().into_element()
-    };
-
-    // Band 1: mode bar + inline flex search + primary delay test + compact icon actions.
-    let command_band = toolbar_tray(
-        view()
-            .flex_1()
-            .min_w(px(0.))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(modes)
-            .child(search_slot)
-            .child(task_action(
-                gt.test_delay,
-                running && !s.testing(),
-                s.delay_group.as_deref() == Some(GLOBAL),
-                true,
-                || session::send(Message::Proxy(Request::Delay(GLOBAL.into()))),
-            ))
-            .child(
-                icon_action_btn(REFRESH_ICON, !s.yaml.is_empty(), || refresh(Page::Proxy))
-                    .accessibility_label(t().common.refresh)
-                    .tooltip(tip(t().common.refresh)),
-            )
-            .child(
-                icon_action_btn(
-                    PLUS_ICON,
-                    !s.yaml.is_empty() && !s.library.busy,
-                    move || custom::new_group(i),
-                )
-                .accessibility_label(t().custom.new_group)
-                .tooltip(tip(t().custom.new_group)),
-            )
-            .child(probe_settings(i, &s)),
-    );
-
-    let by_delay = i.node_sort.get() == 1;
-    let hide = i.hide_timeouts.get();
-    let mut counts = std::collections::BTreeMap::<String, usize>::new();
-    for (name, node) in &snapshot.nodes {
-        if let Some(code) = node_region(name, Some(&node.kind)) {
-            *counts.entry(code).or_default() += 1;
-        }
-    }
-    let servers: usize = counts.values().sum();
-    let mut regions: Vec<_> = counts.into_iter().collect();
-    // Most nodes first; names that give no region go last.
-    regions.sort_by_key(|(code, n)| (code.is_empty(), std::cmp::Reverse(*n)));
-    let region = i
-        .region
-        .get()
-        .filter(|r| regions.iter().any(|(code, _)| code == r));
-
-    let mut groups: Vec<_> = snapshot
-        .groups
-        .iter()
-        .filter(|g| g.shown(mode))
-        .cloned()
-        .collect();
-    if mode == ProxyMode::Global {
-        // Hoist GLOBAL to the top so Global mode edits the actual active outbound group.
-        groups.sort_by_key(|g| g.name != GLOBAL);
-    }
-    if groups.is_empty() && !snapshot.nodes.is_empty() {
-        groups.push(crate::proxy::Group {
-            name: gt.all_nodes.into(),
-            kind: gt.all_kind.into(),
-            members: snapshot.nodes.keys().cloned().collect(),
-            ..Default::default()
-        });
-    }
-    let groups = std::sync::Arc::new(groups);
-    let groups_for_fold = std::sync::Arc::clone(&groups);
-    let snap_for_fold = std::sync::Arc::clone(&snapshot);
-    let region_for_fold = region.clone();
-    let fold_all_chip = dynamic(move || {
-        let q = f.query.get().trim().to_lowercase();
-        let filtering = hide || region_for_fold.is_some();
-        let filtering_active = !q.is_empty() || filtering;
-        let flips = i.flips.get();
-        let visible: Vec<(usize, String)> = groups_for_fold
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| {
-                let matching = g.name.to_lowercase().contains(&q);
-                let has_members = g.members.iter().any(|n| {
-                    group_member_matches(
-                        n,
-                        matching,
-                        &q,
-                        hide,
-                        region_for_fold.as_deref(),
-                        &snap_for_fold,
-                    )
-                });
-                has_members || (matching && !filtering)
-            })
-            .map(|(idx, g)| (idx, g.name.clone()))
-            .collect();
-        let any_open = visible
-            .iter()
-            .any(|(idx, name)| is_group_open(*idx, name, mode, filtering_active, &flips));
-        let label = if any_open {
-            t().groups.collapse_all
-        } else {
-            t().groups.expand_all
-        };
-        filter_chip(false, move || {
-            let want_open = !any_open;
-            let mut next = i.flips.get_untracked();
-            for (idx, name) in &visible {
-                let default_open = group_default_open(*idx, name, mode, filtering_active);
-                let key = group_flip_key(name, filtering_active);
-                if default_open != want_open {
-                    next.insert(key);
-                } else {
-                    next.remove(&key);
-                }
-            }
-            animate_next(true);
-            i.flips.set(next);
-        })
-        .child(text(label))
-    });
-
-    // A subscription can span dozens of regions, so they scroll sideways in one row
-    // instead of wrapping into rows that push the nodes off screen.
-    let mut places = view().flex_row().items_center().gap_1().child(
-        filter_chip(region.is_none(), move || {
-            i.region.set(None);
-            clear_filter_flips(i.flips);
-        })
-        .child(text(gt.all(servers)).tabular_nums()),
-    );
-    if regions.len() > 1 {
-        for (code, n) in regions {
-            let active = region.as_deref() == Some(code.as_str());
-            let flag = region_flag(&code);
-            places = places.child(
-                filter_chip(active, move || {
-                    let next = (!active).then(|| code.clone());
-                    if next.is_none() {
-                        clear_filter_flips(i.flips);
-                    }
-                    i.region.set(next);
-                })
-                .child(emoji(flag, TEXT_CAPTION))
-                .child(text(n.to_string()).tabular_nums()),
-            );
-        }
-    }
-
-    // Band 2: quiet toggle chips + divider + scrollable region pills.
-    let filter_band = toolbar_tray(
-        view()
-            .flex_1()
-            .min_w(px(0.))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(
-                filter_chip(by_delay, move || i.node_sort.set(usize::from(!by_delay)))
-                    .child(text(gt.sort_delay)),
-            )
-            .child(
-                filter_chip(hide, move || {
-                    if hide {
-                        clear_filter_flips(i.flips);
-                    }
-                    i.hide_timeouts.set(!hide);
-                })
-                .child(text(gt.hide_timeouts)),
-            )
-            .child(fold_all_chip)
-            .child(view().mx_1().w(px(1.)).h(px(16.)).bg(hairline()))
-            .child(scroll().horizontal().flex_1().min_w(px(180.)).child(places)),
-    );
-
-    let mut out = view().gap_3().child(toolbar(
-        view()
-            .gap_2()
-            .child(command_band)
-            .when(!snapshot.nodes.is_empty(), |v| v.child(filter_band)),
-    ));
     if s.yaml.is_empty() {
-        return out.child(no_subscription(page));
+        return view().gap_4().child(no_subscription(page));
     }
+
+    if mode == ProxyMode::Direct {
+        return view()
+            .gap_3()
+            .child(direct_mode_view(running))
+            .child(proxy_management_modal(i));
+    }
+
+    let mut out = view().gap_3();
     if let Some(e) = session::error() {
-        let banner = if session::groups_stale() {
-            t().groups.stale(e)
-        } else {
-            e
-        };
-        let err_color = danger_color();
+        let stale = session::groups_stale();
+        let banner = if stale { t().groups.stale(e) } else { e };
         out = out.child(
             view()
+                .flex_row()
+                .items_center()
+                .gap_3()
                 .px_3()
                 .py_2()
-                .rounded(px(SUBCARD_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .border_1()
-                .border_color(tone_rgba(alpha(err_color, 0x42), alpha(err_color, 0x34)))
-                .bg(rgb(danger_soft()))
-                .child(warning(banner)),
-        );
-    }
-    if !running {
-        out = out.child(preview_banner(page, &s));
-    } else if mode == ProxyMode::Direct {
-        let warn = warn_color();
-        out = out.child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .rounded(px(CARD_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .border_1()
-                .border_color(tone_rgba(alpha(warn, 0x45), alpha(warn, 0x36)))
-                .bg(rgb(warn_soft()))
-                .child(status_dot(warn, 8.))
-                .child(
-                    text(gt.direct_mode_hint)
-                        .flex_1()
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(rgb(ink())),
-                )
-                .child(compact(gt.switch_to_rule, true, || {
-                    session::send(Message::Proxy(Request::Mode(ProxyMode::Rule)))
-                })),
-        );
-    }
-
-    let sources = running.then(providers_card);
-    out.child(
-        view()
-            .on_layout(move |frame: &nsh_core::Bounds<nsh_core::Points>| {
-                let count = columns(frame.size.width.0);
-                if i.columns.get_untracked() != count {
-                    i.columns.set(count);
-                }
-            })
-            .child(dynamic(move || {
-                let mine = custom::group_names();
-                let cols = i.columns.get();
-                let q = f.query.get().trim().to_lowercase();
-                let flips = i.flips.get();
-                let all = i.more.get();
-                let filtering = hide || region.is_some();
-                let filtering_active = !q.is_empty() || filtering;
-                let has_global =
-                    mode == ProxyMode::Global && groups.iter().any(|g| g.name == GLOBAL);
-                let mut showed_rule_divider = false;
-                let mut list = view().gap_3();
-                let mut found = false;
-
-                for (idx, g) in groups.iter().enumerate() {
-                    let matching = g.name.to_lowercase().contains(&q);
-                    let mut members: Vec<_> = g
-                        .members
-                        .iter()
-                        .filter(|n| {
-                            group_member_matches(
-                                n,
-                                matching,
-                                &q,
-                                hide,
-                                region.as_deref(),
-                                &snapshot,
-                            )
-                        })
-                        .collect();
-                    if members.is_empty() && (!matching || filtering) {
-                        continue;
-                    }
-                    sort_members_resolved(&mut members, &snapshot, by_delay);
-                    found = true;
-
-                    if has_global && g.name != GLOBAL && !showed_rule_divider {
-                        showed_rule_divider = true;
-                        list = list.child(
-                            view()
-                                .pt_2()
-                                .gap_1()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(eyebrow_label(t().groups.other_groups))
-                                        .child(view().flex_1().child(divider())),
-                                )
-                                .child(
-                                    text(t().groups.global_mode_hint)
-                                        .text_size(px(TEXT_CAPTION))
-                                        .text_color(rgb(faint())),
-                                ),
-                        );
-                    }
-
-                    let open = is_group_open(idx, &g.name, mode, filtering_active, &flips);
-                    let flip_key = group_flip_key(&g.name, filtering_active);
-                    let localized_kind = kind_label(&g.kind).to_owned();
-                    let resolved_now = resolve_nested_group(&g.now, &snapshot)
-                        .and_then(|(_, leaf, _)| (!leaf.is_empty()).then_some(leaf))
-                        .unwrap_or(g.now.as_str());
-                    let now_flag = node_flag(
-                        resolved_now,
-                        snapshot.nodes.get(resolved_now).map(|v| v.kind.as_str()),
-                    )
-                    .or_else(|| {
-                        node_flag(&g.now, snapshot.nodes.get(&g.now).map(|v| v.kind.as_str()))
-                    });
-                    let caption = |value: String| {
-                        text(value)
-                            .text_color(rgb(muted()))
-                            .text_size(px(TEXT_CAPTION))
-                            .number_of_lines(1)
-                    };
-                    let now_summary = if resolved_now != g.now && !resolved_now.is_empty() {
-                        format!("{} → {}", without_flag(&g.now), without_flag(resolved_now))
-                    } else {
-                        without_flag(&g.now).to_owned()
-                    };
-                    let desc = match (&now_flag, g.now.is_empty()) {
-                        (_, true) => view().flex_1(),
-                        (Some(flag), _) => view()
-                            .flex_1()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(emoji(flag.clone(), TEXT_CAPTION))
-                            .child(caption(now_summary).flex_1()),
-                        (None, _) => view().flex_1().child(caption(now_summary)),
-                    };
-                    let mut head = view().flex_row().gap_2().items_center().child(
-                        button()
-                            .flex_row()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .items_center()
-                            .gap_2()
-                            .h(px(34.))
-                            .px_2()
-                            .mx(px(-8.))
-                            .rounded(px(CONTROL_RADIUS))
-                            .border_curve(BorderCurve::Continuous)
-                            .cursor_pointer()
-                            .hover(|v| v.bg(rgb(hover_fill())))
-                            .on_press(move || {
-                                animate_next(true);
-                                toggle(i.flips, &flip_key);
-                            })
-                            .child(chevron(open))
-                            .child(
-                                text(g.name.clone())
-                                    .number_of_lines(1)
-                                    .max_w(px(220.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(TEXT_TITLE))
-                                    .text_color(rgb(ink())),
-                            )
-                            .child(
-                                text(members.len().to_string())
-                                    .tabular_nums()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded(px(PILL_RADIUS))
-                                    .bg(inset_bg())
-                                    .border_1()
-                                    .border_color(well_edge())
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(muted())),
-                            )
-                            .child(semantic_badge(localized_kind, muted()).self_center())
-                            .when(mine.contains(&g.name), |v| {
-                                v.child(semantic_badge(t().rules.custom, accent()).self_center())
-                            })
-                            .child(desc),
-                    );
-                    let can = running && !g.members.is_empty() && g.kind != gt.all_kind;
-                    if can {
-                        if g.fixed {
-                            let unpin_id = g.name.clone();
-                            head = head.child(ghost_button(gt.unpin, !s.testing(), move || {
-                                session::send(Message::Proxy(Request::Unpin(unpin_id.clone())))
-                            }));
-                        }
-                        let delay_id = g.name.clone();
-                        head = head.child(task_action(
-                            gt.test_delay,
-                            !s.testing(),
-                            s.delay_group.as_ref() == Some(&delay_id),
-                            false,
-                            move || session::send(Message::Proxy(Request::Delay(delay_id.clone()))),
-                        ));
-                    }
-                    let is_active_global = has_global && g.name == GLOBAL;
-                    let mut tile = view().gap_3().child(head);
-                    if open {
-                        let more = members.len() > cols * 10;
-                        let expanded = all.contains(&g.name);
-                        if !expanded {
-                            members.truncate(cols * 10);
-                        }
-                        if members.is_empty() {
-                            tile = tile.child(subtle(if running {
-                                gt.no_nodes
-                            } else {
-                                gt.providers_idle
-                            }));
-                        }
-                        for chunk in members.chunks(cols) {
-                            let mut row = view().flex_row().gap_2();
-                            for n in chunk {
-                                row = row.child(node(g, n, &snapshot, running, &s));
-                            }
-                            for _ in chunk.len()..cols {
-                                row = row.child(view().flex_1());
-                            }
-                            tile = tile.child(row);
-                        }
-                        if more {
-                            let name = g.name.clone();
-                            tile = tile.child(ghost_button(
-                                if expanded { gt.collapse } else { gt.expand },
-                                true,
-                                move || {
-                                    animate_next(true);
-                                    toggle(i.more, &name)
-                                },
-                            ));
-                        }
-                    }
-                    let framed = if is_active_global {
-                        card_tinted(surface(), selected_ring(), tile)
-                    } else {
-                        card(tile)
-                    };
-                    list = list.child(framed);
-                }
-                list.when(!found, |v| {
-                    let is_empty_cfg = q.is_empty() && !hide && region.is_none();
-                    v.child(card(empty_state_panel(
-                        SEARCH_ICON,
-                        if is_empty_cfg { gt.none } else { gt.no_match },
-                        "",
-                    )))
-                })
-            })),
-    )
-    .when_some(sources, |v, c| v.child(c))
-    .child(custom::groups_card(i))
-}
-
-fn group_member_matches(
-    n: &str,
-    group_matching: bool,
-    q: &str,
-    hide_timeouts: bool,
-    region: Option<&str>,
-    data: &Snapshot,
-) -> bool {
-    let meta = data.nodes.get(n);
-    let nested = resolve_nested_group(n, data);
-    let resolved_delay = effective_delay(n, data);
-    let text_match = group_matching
-        || n.to_lowercase().contains(q)
-        || meta.is_some_and(|v| v.kind.to_lowercase().contains(q))
-        || nested.is_some_and(|(_, leaf, _)| !leaf.is_empty() && leaf.to_lowercase().contains(q));
-    let region_target = nested
-        .and_then(|(_, leaf, _)| (!leaf.is_empty()).then_some(leaf))
-        .unwrap_or(n);
-    let region_kind = data
-        .nodes
-        .get(region_target)
-        .map(|v| v.kind.as_str())
-        .or_else(|| meta.map(|v| v.kind.as_str()));
-    text_match
-        && !(hide_timeouts && resolved_delay == Some(0))
-        && region.is_none_or(|r| node_region(region_target, region_kind).as_deref() == Some(r))
-}
-
-/// The test URL and timeout, which change rarely, in a popover off the command bar.
-fn probe_settings(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
-    let gt = &t().groups;
-    let prefs = s.prefs;
-    let open = i.probe_open.get();
-    let hover = hover_fill();
-    let hover_edge = tone_rgba(alpha(0xffffff, 0x1c), alpha(0x0f172a, 0x20));
-    let section = |label: &'static str, control: AnyElement| {
-        view().gap_2().child(eyebrow_label(label)).child(control)
-    };
-    nsh_base::popover()
-        .open(Some(open))
-        .on_open_change(move |e: &nsh_base::PopoverEvent| {
-            if let nsh_base::PopoverEvent::OpenChange(open, _) = e {
-                i.probe_open.set(*open);
-            }
-        })
-        .align(Align::End)
-        .offset(px(6.))
-        .margin(px(8.))
-        .trigger(
-            view()
-                .label(gt.probe_settings)
-                .tooltip(tip(gt.probe_settings))
-                .w(px(BTN_H))
-                .h(px(BTN_H))
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
                 .rounded(px(CONTROL_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .border_1()
-                .border_color(if open {
-                    selected_ring()
-                } else {
-                    control_edge()
-                })
-                .bg(rgb(if open { selected_fill() } else { control() }))
-                .shadow(control_shadow_like())
-                .text_color(rgb(if open { accent() } else { muted() }))
-                .cursor_pointer()
-                .transition()
-                .duration(MOTION_FAST)
-                .when(!open, move |v| {
-                    v.hover(move |s| {
-                        s.bg(rgb(hover))
-                            .border_color(hover_edge)
-                            .text_color(rgb(ink()))
-                    })
-                })
-                .child(
-                    svg(nsh_core::element::ImageSrc::svg_markup(SLIDERS_ICON))
-                        .w(px(15.))
-                        .h(px(15.)),
-                ),
-        )
-        .child(
-            view()
-                .gap_4()
-                .p_4()
-                .rounded(px(CARD_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .bg(rgb(surface_elevated()))
-                .border_1()
-                .border_color(card_edge())
-                .border_t_color(card_top_edge())
-                .shadow_lg()
-                .child(section(
-                    gt.probe_target,
-                    segmented_bar(
-                        crate::proxy::ProbeTarget::ALL
-                            .into_iter()
-                            .map(|target| {
-                                segment_button_with_icon(
-                                    target.label(),
-                                    super::super::site_icons::probe_mark(target),
-                                    prefs.probe_target == target,
-                                    !s.testing(),
-                                    move || {
-                                        let ms = session::status().prefs.probe_timeout_ms;
-                                        session::send(Message::Set(Change::Probe(target, ms)));
-                                    },
-                                )
-                                .into_element()
-                            })
-                            .collect(),
-                    )
-                    .into_element(),
-                ))
-                .child(section(
-                    gt.timeout,
-                    options_bar(
-                        crate::proxy::PROBE_TIMEOUTS
-                            .map(|ms| (format!("{} s", f32::from(ms) / 1000.), ms)),
-                        prefs.probe_timeout_ms,
-                        !s.testing(),
-                        move |ms| {
-                            let target = session::status().prefs.probe_target;
-                            session::send(Message::Set(Change::Probe(target, ms)))
-                        },
-                    )
-                    .into_element(),
-                )),
-        )
-}
-
-fn control_shadow_like() -> [BoxShadow; 1] {
-    [BoxShadow {
-        offset_x: px(0.),
-        offset_y: px(1.),
-        blur: px(if dark() { 0. } else { 2. }),
-        spread: px(0.),
-        color: tone_rgba(alpha(0xffffff, 0x07), alpha(0x0f172a, 0x07)).to_packed(),
-        inset: dark(),
-    }]
-}
-
-fn preview_banner(page: Signal<Page>, s: &crate::service::Status) -> impl IntoElement {
-    let gt = &t().groups;
-    let starting = s.phase == Phase::Starting;
-    hero_card(
-        Some(accent()),
-        view()
-            .flex_row()
-            .flex_wrap()
-            .gap_3()
-            .items_center()
-            .child(icon_badge(Page::Proxy, accent(), ICON_BADGE_SIZE))
-            .child(view().flex_1().min_w(px(180.)).child(subtle(if starting {
-                t().home.hint_starting
-            } else {
-                gt.preview
-            })))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(ghost_button(t().common.back_home, true, move || {
-                        navigate(page, Page::Home)
-                    }))
-                    .child(task_action(
-                        gt.start_service,
-                        can_start(s),
-                        starting,
-                        true,
-                        || session::send(Message::Run(Action::Start)),
-                    )),
-            ),
-    )
-}
-
-fn no_subscription(page: Signal<Page>) -> impl IntoElement {
-    let gt = &t().groups;
-    card(
-        empty_state_panel(PLUS_ICON, gt.empty_title, gt.empty).child(primary_action(
-            t().common.import_subscription,
-            true,
-            move || navigate(page, Page::Files),
-        )),
-    )
-}
-
-fn providers_card() -> AnyElement {
-    use crate::proxy::ProviderKind;
-    let gt = &t().groups;
-    let Some(list) = session::providers() else {
-        return card(subtle(gt.providers_loading)).into_element();
-    };
-    if list.is_empty() {
-        return view().into_element();
-    }
-    let busy = session::provider_busy();
-    let mut body = view().gap_2().child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(title(gt.providers))
-            .child(view().flex_1())
-            .child(ghost_button(
-                gt.reload,
-                busy.is_none(),
-                session::reload_providers,
-            )),
-    );
-    for p in list.iter() {
-        let kind = match p.kind {
-            ProviderKind::Proxy => gt.proxy_provider,
-            ProviderKind::Rule => gt.rule_provider,
-        };
-        let count = match p.kind {
-            ProviderKind::Proxy => gt.node_count(p.count),
-            ProviderKind::Rule => gt.rule_count(p.count),
-        };
-        let updated = if p.updated.is_empty() {
-            gt.not_downloaded.to_owned()
-        } else {
-            gt.updated(&p.updated)
-        };
-        let updating = busy.as_deref() == Some(p.name.as_str());
-        let remote = p.vehicle == "HTTP";
-        let (k, name) = (p.kind, p.name.clone());
-        body = body.child(divider()).child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .py_1()
-                .child(semantic_badge(kind, muted()).self_center())
-                .child(text(p.name.clone()).number_of_lines(1).flex_1())
-                .child(
-                    text(format!("{count}  ·  {updated}"))
-                        .tabular_nums()
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(rgb(muted())),
-                )
-                .when(remote, |v| {
-                    v.child(task_action(
-                        t().common.update,
-                        busy.is_none(),
-                        updating,
-                        false,
-                        move || session::update_provider(k, name.clone()),
-                    ))
+                .bg(with_alpha(danger_color(), 22))
+                .child(view().flex_1().child(warning(banner)))
+                .when(stale, |v| {
+                    v.child(compact(t().common.refresh, true, || refresh(Page::Proxy)))
                 }),
         );
     }
-    card(body).into_element()
-}
 
-fn node(
-    g: &Group,
-    n: &str,
-    data: &Snapshot,
-    running: bool,
-    status: &crate::service::Status,
-) -> impl IntoElement {
-    let can_test = running && !status.testing();
-    let meta = data.nodes.get(n);
-    let nested = resolve_nested_group(n, data);
-    let is_nested_group = nested.is_some();
-    let busy = if is_nested_group {
-        status.delay_group.as_deref() == Some(n)
-    } else {
-        status.delay_node.as_deref() == Some(n)
+    let synthetic_all = |snapshot: &Arc<Snapshot>| {
+        GroupSource::Synthetic(
+            Arc::clone(snapshot),
+            Arc::new(Group {
+                name: gt.all_nodes.into(),
+                kind: gt.all_kind.into(),
+                members: snapshot.nodes.keys().cloned().collect(),
+                ..Default::default()
+            }),
+        )
     };
-    let ms = effective_delay(n, data);
-    let selected = g.now == n;
-    let group = g.name.clone();
-    let id = n.to_string();
-    let enabled = running && g.selectable();
-    let direct_flag = node_flag(n, meta.map(|v| v.kind.as_str()));
-    let flag = direct_flag.clone().or_else(|| {
-        nested.and_then(|(_, leaf, _)| {
-            (!leaf.is_empty())
-                .then(|| node_flag(leaf, data.nodes.get(leaf).map(|v| v.kind.as_str())))
-                .flatten()
-        })
+
+    let sources = running.then(providers_card).flatten();
+    // Keep one shared reactive pair for delay progress so 200ms ticks update
+    // only each card's latency/spinner badge and the toolbar test button
+    // without tearing down the scroll view, search box, or context menus.
+    let delay_snap = signal_with(
+        Arc::clone(&snapshot),
+        nsh_core::element::reactive::SignalEquals::Never,
+    );
+    let delay_flags = signal((s.delay_group.clone(), s.delay_node.clone()));
+    let delay_settle_rev = signal(0u64);
+    let was_testing = stored(s.testing());
+    effect(move || {
+        let _ = i.proxy_delay_rev.get();
+        if let Some(next) = session::groups() {
+            delay_snap.set(next);
+        }
+        let st = session::status();
+        let now_testing = st.testing();
+        let flags = (st.delay_group.clone(), st.delay_node.clone());
+        if delay_flags.get_untracked() != flags {
+            delay_flags.set(flags);
+        }
+        if was_testing.replace(now_testing) && !now_testing {
+            delay_settle_rev.set(delay_settle_rev.get_untracked().wrapping_add(1));
+        }
     });
-    let shown = if direct_flag.is_some() {
-        without_flag(n)
-    } else {
-        n
-    };
+    let detail = node_detail_dialog(i, delay_snap, delay_flags, running);
 
-    // Restrained 2-signal selection: subtle tinted card + 1px ring, plus one quiet accent icon.
-    let mut top = view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .when_some(flag, |v, flag| v.child(emoji(flag, TEXT_BODY)))
-        .child(
-            text(shown.to_string())
-                .text_size(px(TEXT_SMALL))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(ink()))
-                .number_of_lines(1)
-                .flex_1(),
-        );
-    if selected {
-        top = top.child(
-            view()
-                .flex_shrink_0()
-                .w(px(16.))
-                .h(px(16.))
-                .rounded(px(PILL_RADIUS))
-                .bg(tone_rgba(alpha(accent(), 0x22), alpha(accent(), 0x16)))
-                .items_center()
-                .justify_center()
-                .child(symbol(
-                    if g.fixed { PIN_ICON } else { CHECK_ICON },
-                    10.,
-                    accent(),
-                )),
-        );
+    if mode == ProxyMode::Global {
+        let global_source = snapshot
+            .groups
+            .iter()
+            .position(|g| g.name == clashlite::proxy::GLOBAL)
+            .map(|idx| GroupSource::Indexed(Arc::clone(&snapshot), idx))
+            .or_else(|| {
+                (!snapshot.groups.is_empty())
+                    .then(|| GroupSource::Indexed(Arc::clone(&snapshot), 0))
+            })
+            .or_else(|| (!snapshot.nodes.is_empty()).then(|| synthetic_all(&snapshot)));
+
+        // Column count comes from the shell breakpoint signal (same effective
+        // content width); no page-local on_layout needed here.
+        return out
+            .child(
+                view().child(match global_source {
+                    Some(source) => group_board(
+                        i,
+                        source,
+                        running,
+                        s.clone(),
+                        delay_snap,
+                        delay_flags,
+                        delay_settle_rev,
+                    )
+                    .into_element(),
+                    None => card(subtle(gt.none)).into_element(),
+                }),
+            )
+            .when_some(sources, |v, c| v.child(c))
+            .child(proxy_management_modal(i))
+            .child(detail);
     }
 
-    let meta_text = if let Some((target_group, leaf, _)) = nested {
-        let k = kind_label(&target_group.kind);
-        if leaf.is_empty() {
-            k.to_owned()
-        } else {
-            format!("{k} · {}", without_flag(leaf))
+    let mut group_sources: Vec<GroupSource> = Vec::with_capacity(snapshot.groups.len());
+    for (index, g) in snapshot.groups.iter().enumerate() {
+        if g.shown(ProxyMode::Rule) {
+            group_sources.push(GroupSource::Indexed(Arc::clone(&snapshot), index));
         }
-    } else {
-        let kind = meta.map_or(n, |v| v.kind.as_str());
-        if meta.is_some_and(|v| v.udp) {
-            format!("{kind} · UDP")
-        } else {
-            kind.to_owned()
-        }
-    };
-    let bottom = text(meta_text)
-        .number_of_lines(1)
-        .text_size(px(TEXT_CAPTION))
-        .text_color(rgb(if selected { muted() } else { faint() }));
+    }
+    if group_sources.is_empty() && !snapshot.nodes.is_empty() {
+        group_sources.push(synthetic_all(&snapshot));
+    }
 
-    let probe = n.to_owned();
-    let delay_readout: AnyElement = match ms {
-        None => text("—")
-            .tabular_nums()
-            .text_size(px(TEXT_CAPTION))
-            .text_color(rgb(faint()))
-            .into_element(),
-        Some(0) => semantic_badge(t().probes.timeout, timeout_color())
-            .self_center()
-            .into_element(),
-        Some(t) => semantic_badge(format!("{t} ms"), node_latency_color(t))
-            .self_center()
-            .into_element(),
+    let delay_index: Arc<HashMap<String, usize>> = Arc::new(if snapshot.groups.len() > 16 {
+        group_index(&snapshot.groups)
+    } else {
+        HashMap::new()
+    });
+
+    out.child(view().child(dynamic(move || {
+        if group_sources.is_empty() {
+            return card(subtle(gt.none)).into_element();
+        }
+        let mine = custom::group_names();
+        let picked_name = i.selected_group.get();
+        let active_idx = group_sources
+            .iter()
+            .position(|src| src.group().name == picked_name)
+            .unwrap_or(0);
+        let active_source = group_sources[active_idx].clone();
+
+        let mut keycap_row = view()
+            .test_id("proxy-keycaps")
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(2.))
+            .pb(px(6.));
+        let scrollable = group_sources.len() > 5;
+        for (idx, src) in group_sources.iter().enumerate() {
+            let g = src.group();
+            keycap_row = keycap_row.child(group_keycap(
+                i,
+                idx,
+                src.clone(),
+                idx == active_idx,
+                scrollable,
+                Arc::clone(&delay_index),
+                running,
+                s.clone(),
+                mine.contains(&g.name),
+            ));
+        }
+        let keycaps: AnyElement = if scrollable {
+            scroll()
+                .horizontal()
+                .w_full()
+                .child(keycap_row)
+                .into_element()
+        } else {
+            keycap_row.w_full().into_element()
+        };
+
+        view()
+            .gap(px(6.))
+            .child(keycaps)
+            .child(group_board(
+                i,
+                active_source,
+                running,
+                s.clone(),
+                delay_snap,
+                delay_flags,
+                delay_settle_rev,
+            ))
+            .into_element()
+    })))
+    .when_some(sources, |v, c| v.child(c))
+    .child(proxy_management_modal(i))
+    .child(detail)
+}
+
+/// Independent thin mechanical keycap without a gray tray base.
+/// Features a 2px bottom solid lip, top-left micro indicator (no glow), recessed
+/// light-blue selected state (`translate_y(2px)`), and tactile press displacement.
+#[allow(clippy::too_many_arguments)]
+fn group_keycap(
+    i: Inputs,
+    idx: usize,
+    source: GroupSource,
+    chosen: bool,
+    scrollable: bool,
+    delay_index: Arc<HashMap<String, usize>>,
+    running: bool,
+    status: Arc<clashlite::service::Status>,
+    is_custom: bool,
+) -> impl IntoElement {
+    let gt = &t().groups;
+    let snapshot = source.snapshot();
+    let g = source.group();
+    let g_name = g.name.clone();
+    let has_members = !g.members.is_empty();
+    let can_test = running && has_members && g.kind != gt.all_kind;
+    let current_delay = if delay_index.is_empty() {
+        effective_delay(g, &snapshot.groups, &snapshot.nodes)
+    } else {
+        effective_delay_indexed(g, &snapshot.groups, &delay_index, &snapshot.nodes)
     };
-    let test = button()
-        .flex_row()
-        .items_center()
+
+    let tip = if g.now.is_empty() {
+        format!(
+            "{} · {}",
+            group_kind_label(&g.kind),
+            gt.node_count(g.members.len())
+        )
+    } else if current_delay.is_some() {
+        format!(
+            "{} {} ({}) · {}",
+            gt.current_node,
+            without_flag(&g.now),
+            format_delay(current_delay),
+            gt.node_count(g.members.len())
+        )
+    } else {
+        format!(
+            "{} {} · {}",
+            gt.current_node,
+            without_flag(&g.now),
+            gt.node_count(g.members.len())
+        )
+    };
+
+    let face = tone(0x343a43, 0xffffff);
+    let rim = tone(0x464d59, 0xd7dce4);
+    let side = tone(0x252a31, 0xe4e8ee);
+    let lip = tone(0x111418, 0xc6cdd7);
+    let recess = tone(0x243e60, 0xe2efff);
+    let rec_edge = tone(0x3f6897, 0xa6c8f6);
+    let stamp = tone(0x84bdfd, 0x1c67ca);
+    let hover_edge = tone(0x7595ba, 0x90aacc);
+
+    let select_name = g_name.clone();
+    let icon_markup = group_keycap_icon(g);
+    let cap_btn = button()
+        .test_id(&format!("proxy-keycap-{idx}"))
+        .w_full()
+        .h(px(38.))
         .justify_center()
-        .gap_1()
-        .h(px(28.))
-        .px(px(6.))
-        .mr_1()
-        .rounded(px(CHIP_RADIUS + 1.))
-        .disabled(!can_test)
+        .rounded(px(SUBCARD_RADIUS))
+        .border_1()
+        .border_color(if chosen { rec_edge } else { rim })
+        .bg(if chosen { recess } else { face })
+        .text_color(if chosen { stamp } else { ink() })
+        .cursor_pointer()
+        .tooltip(icon_tooltip(tip))
         .transition()
-        .duration(MOTION_FAST)
-        .when(can_test, |b| {
-            b.cursor_pointer()
-                .hover(|s| s.opacity(PRESSED_OPACITY))
-                .active(|s| s.opacity(DISABLED_OPACITY))
+        .duration(KEYCAP_MOTION_MS)
+        .translate_y(px(if chosen { 2. } else { 0. }))
+        .when(!chosen, move |b| {
+            b.hover(move |s| s.border_color(hover_edge).text_color(stamp))
         })
+        .active(|s| s.translate_y(px(3.)))
         .on_press(move || {
-            session::send(Message::Proxy(if is_nested_group {
-                Request::Delay(probe.clone())
-            } else {
-                Request::NodeDelay(probe.clone())
+            i.selected_group.set(select_name.clone());
+        })
+        // Top-left micro indicator bar (no glow).
+        .child(
+            view()
+                .absolute()
+                .left(px(9.))
+                .top(px(7.))
+                .w(px(11.))
+                .h(px(2.))
+                .rounded(px(3.))
+                .bg(if chosen { stamp } else { rim })
+                .pointer_events(PointerEvents::None),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .h_full()
+                .gap(px(8.))
+                .px(px(12.))
+                .min_w(px(0.))
+                .child(symbol(
+                    icon_markup,
+                    16.,
+                    if chosen { stamp } else { muted() },
+                ))
+                .child(
+                    text(g.name.clone())
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_BODY))
+                        .font_weight(if chosen {
+                            FontWeight::MEDIUM
+                        } else {
+                            crate::ui::components::weight_medium()
+                        }),
+                ),
+        );
+
+    let keycap = view()
+        .h(px(41.))
+        .when(scrollable, |v| v.min_w(px(128.)).flex_shrink(0.))
+        .when(!scrollable, |v| v.flex_1().min_w(px(104.)))
+        // Bottom ~2px solid keycap thickness layer underneath the cap face.
+        .child(
+            view()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .top(px(3.))
+                .bottom(px(0.))
+                .rounded(px(SUBCARD_RADIUS))
+                .bg(if chosen { rec_edge } else { side })
+                .border_1()
+                .border_color(if chosen { rec_edge } else { lip })
+                .pointer_events(PointerEvents::None),
+        )
+        .child(cap_btn);
+
+    let test_id = g_name.clone();
+    let unpin_id = g_name.clone();
+    let copy_now = g.now.clone();
+    let edit_id = g_name.clone();
+    let has_now = !g.now.is_empty();
+    let can_custom = !status.library.busy;
+
+    nsh_base::context_menu()
+        .margin(px(8.))
+        .trigger(keycap)
+        .popup_style(|s| menu_popup_style(s, 168., CONTROL_RADIUS, 4., false))
+        .popup_starting_style(|s| menu_starting_style(s, false))
+        .popup_ending_style(|s| menu_ending_style(s, false))
+        .child(ctx_menu_item(
+            gt.test_delay,
+            can_test && !status.testing(),
+            move || session::send(Message::Proxy(Request::Delay(test_id.clone()))),
+        ))
+        .when(g.fixed && running, |m| {
+            m.child(ctx_menu_item(gt.unpin, true, move || {
+                session::send(Message::Proxy(Request::Unpin(unpin_id.clone())))
             }))
         })
-        .when(busy, |b| {
-            b.child(
-                svg(nsh_core::element::ImageSrc::svg_markup(LOADER_ICON))
-                    .w(px(13.))
-                    .h(px(13.))
-                    .text_color(rgb(accent()))
-                    .animate_spin(),
-            )
+        .child(ctx_separator())
+        .when(has_now, |m| {
+            m.child(ctx_menu_item(gt.copy_current_node, true, move || {
+                copy_node_name(i, copy_now.clone())
+            }))
         })
-        .when(!busy, |b| b.child(delay_readout));
+        .child(ctx_menu_item(t().custom.new_group, can_custom, move || {
+            i.proxy_modal.set(Some(1));
+            custom::new_group(i, None)
+        }))
+        .child(ctx_menu_item(t().custom.new_chain, can_custom, move || {
+            i.proxy_modal.set(Some(0));
+            custom::new_chain(i)
+        }))
+        .when(is_custom, |m| {
+            m.child(ctx_menu_item(t().common.edit, can_custom, move || {
+                i.proxy_modal.set(Some(1));
+                custom::edit_group(i, &edit_id)
+            }))
+        })
+}
 
-    let hover = hover_fill();
-    let hover_edge = control_edge();
-    let card_bg = if selected {
-        tone(0x162133, 0xeef4ff)
-    } else {
-        surface_alt()
+/// Memoized `(member fingerprint, region counts)` for [`group_board`].
+type RegionsCache = std::rc::Rc<std::cell::RefCell<Option<(u64, Vec<(String, usize)>)>>>;
+
+fn group_board(
+    i: Inputs,
+    source: GroupSource,
+    running: bool,
+    status: Arc<clashlite::service::Status>,
+    delay_snap: Signal<Arc<Snapshot>>,
+    delay_flags: Signal<(Option<String>, Option<String>)>,
+    delay_settle_rev: Signal<u64>,
+) -> impl IntoElement {
+    let gt = &t().groups;
+    let snapshot = Arc::clone(source.snapshot());
+    let g = source.group();
+    let g_name = g.name.clone();
+    let has_members = !g.members.is_empty();
+    let can_test = running && has_members && g.kind != gt.all_kind;
+    let tile_edge = tone(0x3c424b, 0xdfe3e9);
+
+    let search_box = {
+        let g_name = g_name.clone();
+        dynamic(move || {
+            let focus_rev = i.proxy_search_focus.get();
+            let auto_focus = i.proxy_search_open.get();
+            let q_get = g_name.clone();
+            let q_set = g_name.clone();
+            let q_esc = g_name.clone();
+            let q_clear_check = g_name.clone();
+            let q_clear_run = g_name.clone();
+            view()
+                .flex_1()
+                .min_w(px(160.))
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .h(px(32.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(tile_edge)
+                .bg(surface())
+                .child(symbol(SEARCH, 15., muted()))
+                .child(
+                    nsh_base::input()
+                        .key(format!("proxy-node-search-{g_name}-{focus_rev}"))
+                        .test_id("proxy-node-search")
+                        .auto_focus(auto_focus)
+                        .select_text_on_focus(auto_focus)
+                        .value(move || {
+                            i.group_queries
+                                .get()
+                                .get(&q_get)
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                        .on_change(move |v: &str| {
+                            set_map_value(i.group_queries, &q_set, v.to_owned())
+                        })
+                        .on_key_press(move |k: &str| {
+                            if k == "Escape" {
+                                set_map_value(i.group_queries, &q_esc, String::new());
+                                i.proxy_search_open.set(false);
+                            }
+                        })
+                        .placeholder(gt.search_nodes_proto)
+                        .flex_1()
+                        .h(px(28.))
+                        .bg(rgba(0)),
+                )
+                .child(dynamic(move || {
+                    let has_text = i
+                        .group_queries
+                        .get()
+                        .get(&q_clear_check)
+                        .is_some_and(|v| !v.is_empty());
+                    let key = q_clear_run.clone();
+                    view().when(has_text, |v| {
+                        v.child(close_icon_button(t().common.clear, move || {
+                            set_map_value(i.group_queries, &key, String::new());
+                        }))
+                    })
+                }))
+        })
     };
-    view()
-        .flex_1()
+
+    let fav_btn = {
+        let name = g_name.clone();
+        dynamic(move || {
+            let only_fav = i.group_only_favorites.get().contains(&name);
+            let id = name.clone();
+            toolset_icon_button(
+                if only_fav { STAR_FILLED } else { STAR },
+                gt.only_favorites,
+                only_fav,
+                false,
+                true,
+                false,
+                move || toggle(i.group_only_favorites, &id),
+            )
+            .test_id("proxy-filter-fav")
+        })
+    };
+
+    let sort_btn = {
+        let name = g_name.clone();
+        dynamic(move || {
+            let by_delay = i.group_sort.get().contains(&name);
+            let id = name.clone();
+            toolset_icon_button(
+                SORT,
+                if by_delay {
+                    gt.sort_default
+                } else {
+                    gt.sort_delay
+                },
+                by_delay,
+                false,
+                true,
+                false,
+                move || toggle(i.group_sort, &id),
+            )
+            .test_id("proxy-filter-sort")
+        })
+    };
+
+    let hide_btn = {
+        let name = g_name.clone();
+        dynamic(move || {
+            let hide = i.group_hide_timeouts.get().contains(&name);
+            let id = name.clone();
+            toolset_icon_button(
+                if hide { EYE } else { EYE_OFF },
+                if hide {
+                    gt.show_timeouts
+                } else {
+                    gt.hide_timeouts
+                },
+                hide,
+                false,
+                true,
+                false,
+                move || toggle(i.group_hide_timeouts, &id),
+            )
+            .test_id("proxy-filter-hide")
+        })
+    };
+
+    let test_btn = {
+        let name = g_name.clone();
+        dynamic(move || {
+            let (ref dg, ref dn) = delay_flags.get();
+            let testing_this = dg.as_deref() == Some(name.as_str());
+            let any_testing = dg.is_some() || dn.is_some();
+            let id = name.clone();
+            if testing_this {
+                toolset_icon_button(LOADER, gt.cancel_delay, true, true, true, true, || {
+                    session::send(Message::Proxy(Request::CancelDelay))
+                })
+                .test_id("proxy-test-delay")
+            } else {
+                toolset_icon_button(
+                    ZAP,
+                    gt.test_delay,
+                    false,
+                    true,
+                    can_test && !any_testing,
+                    false,
+                    move || session::send(Message::Proxy(Request::Delay(id.clone()))),
+                )
+                .test_id("proxy-test-delay")
+            }
+        })
+    };
+
+    let unpin_btn = (g.fixed && running).then(|| {
+        let id = g_name.clone();
+        chip_action(gt.unpin, Some(PIN), true, true, move || {
+            session::send(Message::Proxy(Request::Unpin(id.clone())))
+        })
+    });
+
+    let toolbar = view()
         .flex_row()
         .items_center()
-        .h(px(56.))
-        .rounded(px(SUBCARD_RADIUS))
-        .border_curve(BorderCurve::Continuous)
-        .border_1()
-        .bg(rgb(card_bg))
-        .border_color(if selected {
-            selected_ring()
-        } else {
-            hairline()
-        })
-        .transition()
-        .duration(MOTION_FAST)
-        .when(enabled && !selected, move |v| {
-            v.hover(move |s| s.bg(rgb(hover)).border_color(hover_edge))
-        })
+        .gap(px(12.))
+        .child(search_box)
+        .when_some(unpin_btn, |v, b| v.child(b))
         .child(
-            button()
-                .flex_1()
-                .min_w(px(0.))
-                .flex_col()
-                .h_full()
-                .justify_center()
-                .gap(px(2.))
-                .pl_3()
-                .pr_1()
-                .text_color(rgb(ink()))
-                .disabled(!enabled)
-                .when(enabled, |b| {
-                    b.cursor_pointer()
-                        .active(|s| s.opacity(PRESSED_OPACITY).scale(0.99))
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(fav_btn)
+                .child(sort_btn)
+                .child(hide_btn)
+                .child(view().w(px(1.)).h(px(17.)).bg(edge()).mx(px(4.)))
+                .child(test_btn),
+        );
+
+    // Region counts depend only on member names/kinds, not on delays or
+    // filters, so memoize them by a member fingerprint: typing in the search
+    // box or toggling filters must not rescan every member on each keystroke.
+    let regions_cache: RegionsCache = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let region_state = region_bar::RegionBarState::new();
+    let body = dynamic(move || {
+        let g = source.group();
+        let chains = custom::chain_names();
+        let cols = i.columns.get();
+        let all = i.more.get();
+        let by_delay = i.group_sort.get().contains(&g.name);
+        let hide = i.group_hide_timeouts.get().contains(&g.name);
+        let only_fav = i.group_only_favorites.get().contains(&g.name);
+        if by_delay || hide {
+            let _ = delay_settle_rev.get();
+        }
+        let current_snap = if by_delay || hide {
+            delay_snap.get_untracked()
+        } else {
+            Arc::clone(&snapshot)
+        };
+        let group_q = i
+            .group_queries
+            .get()
+            .get(&g.name)
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        let regions = {
+            use std::hash::{Hash, Hasher};
+            let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+            // Kinds participate because region detection reads them too.
+            for member in &g.members {
+                member.hash(&mut fingerprint);
+                current_snap
+                    .nodes
+                    .get(member)
+                    .map_or("", |v| v.kind.as_str())
+                    .hash(&mut fingerprint);
+            }
+            let fingerprint = fingerprint.finish();
+            let mut cache = regions_cache.borrow_mut();
+            match cache.as_ref() {
+                Some((cached, regions)) if *cached == fingerprint => regions.clone(),
+                _ => {
+                    let (_, regions) = group_regions(g, &current_snap.nodes);
+                    *cache = Some((fingerprint, regions.clone()));
+                    regions
+                }
+            }
+        };
+        let region = i
+            .group_regions
+            .get()
+            .get(&g.name)
+            .filter(|r| regions.iter().any(|(code, _)| code == *r))
+            .cloned();
+
+        let mut members = filtered_members(
+            g,
+            &current_snap.nodes,
+            "",
+            &group_q,
+            hide,
+            only_fav.then_some(&status.favorites),
+            region.as_deref(),
+            by_delay,
+        );
+        let total_filtered = members.len();
+        let any_filter = !group_q.is_empty() || hide || only_fav || region.is_some();
+
+        let mut body = view().gap(px(12.));
+
+        if regions.len() > 1 {
+            body = body.child(region_bar::region_filter_bar(
+                i,
+                g.name.clone(),
+                regions,
+                region.clone(),
+                region_state,
+            ));
+        }
+
+        let page_limit = cols * i.node_rows.get().max(2);
+        let more = members.len() > page_limit;
+        let expanded = all.contains(&g.name);
+        if !expanded {
+            members.truncate(page_limit);
+        }
+
+        if members.is_empty() {
+            let clear_name = g.name.clone();
+            body = body.child(
+                view()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .py(px(36.))
+                    .gap(px(12.))
+                    .child(subtle(if any_filter { gt.no_match } else { gt.no_nodes }))
+                    .when(any_filter, |v| {
+                        v.child(compact(gt.clear_filters, true, move || {
+                            set_map_value(i.group_queries, &clear_name, String::new());
+                            set_map_value(i.group_regions, &clear_name, String::new());
+                            set_remove(i.group_hide_timeouts, &clear_name);
+                            set_remove(i.group_only_favorites, &clear_name);
+                        }))
+                    }),
+            );
+        } else if expanded {
+            // Expanded lists can hold thousands of cards: virtualize by row
+            // so only rows near the viewport exist, reusing the page's outer
+            // scroll view (`ListViewport::Parent`, as the rules page does).
+            // Each list row is one visual row of `cols` cards at the fixed
+            // 60px card height plus the 8px row gap.
+            let names: std::rc::Rc<Vec<String>> =
+                std::rc::Rc::new(members.iter().map(|n| (*n).clone()).collect());
+            let row_source = source.clone();
+            let row_status = Arc::clone(&status);
+            let row_chains: std::rc::Rc<std::collections::HashSet<String>> =
+                std::rc::Rc::new(chains);
+            let row_count = names.len().div_ceil(cols);
+            let key_names = std::rc::Rc::clone(&names);
+            let list = nsh_core::element::list(row_count, move |at| {
+                let names = std::rc::Rc::clone(&names);
+                let row_source = row_source.clone();
+                let row_status = Arc::clone(&row_status);
+                let row_chains = std::rc::Rc::clone(&row_chains);
+                dynamic(move || {
+                    let start = at.index() * cols;
+                    let Some(chunk) = names.get(start..(start + cols).min(names.len())) else {
+                        return view().into_element();
+                    };
+                    let g = row_source.group();
+                    let mut row = view().flex_row().gap(px(8.)).pb(px(8.));
+                    for n in chunk {
+                        row = row.child(node(
+                            i,
+                            g,
+                            n,
+                            row_source.snapshot(),
+                            running,
+                            &row_status,
+                            row_chains.contains(n.as_str()),
+                            delay_snap,
+                            delay_flags,
+                        ));
+                    }
+                    for _ in chunk.len()..cols {
+                        row = row.child(view().flex_1());
+                    }
+                    row.into_element()
                 })
-                .on_press(move || {
-                    session::send(Message::Proxy(Request::Select(group.clone(), id.clone())))
+            })
+            .key_at(move |idx| key_names.get(idx * cols).cloned().unwrap_or_default())
+            .viewport(nsh_core::ListViewport::Parent)
+            .estimated_item_size(px(68.))
+            .w_full();
+            body = body.child(list);
+        } else {
+            let mut grid = view().gap(px(8.));
+            for chunk in members.chunks(cols) {
+                let mut row = view().flex_row().gap(px(8.));
+                for n in chunk {
+                    row = row.child(node(
+                        i,
+                        g,
+                        n,
+                        &snapshot,
+                        running,
+                        &status,
+                        chains.contains(n.as_str()),
+                        delay_snap,
+                        delay_flags,
+                    ));
+                }
+                for _ in chunk.len()..cols {
+                    row = row.child(view().flex_1());
+                }
+                grid = grid.child(row);
+            }
+            body = body.child(grid);
+        }
+
+        if more {
+            let name = g.name.clone();
+            body = body.child(compact(
+                if expanded { gt.collapse } else { gt.expand },
+                true,
+                move || toggle(i.more, &name),
+            ));
+        }
+
+        let now_flag = node_flag(&g.now, snapshot.nodes.get(&g.now).map(|v| v.kind.as_str()));
+        let clear_for_now = g.name.clone();
+        let footer = view().mt(px(4.)).child(divider()).child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .h(px(40.))
+                .when(!g.now.is_empty(), |v| {
+                    let shown_now = if now_flag.is_some() {
+                        without_flag(&g.now).to_owned()
+                    } else {
+                        g.now.clone()
+                    };
+                    v.child(
+                        text(gt.current_node)
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(muted()),
+                    )
+                    .child(
+                        button()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(CHIP_RADIUS))
+                            .bg(selected_fill())
+                            .text_color(accent())
+                            .cursor_pointer()
+                            .transition()
+                            .duration(MOTION_FAST)
+                            .on_press(move || {
+                                set_map_value(i.group_queries, &clear_for_now, String::new());
+                                set_map_value(i.group_regions, &clear_for_now, String::new());
+                                set_remove(i.group_hide_timeouts, &clear_for_now);
+                                set_remove(i.group_only_favorites, &clear_for_now);
+                            })
+                            .when_some(now_flag, |b, f| b.child(emoji(f, 12.)))
+                            .child(
+                                text(shown_now)
+                                    .text_size(px(TEXT_SMALL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(1),
+                            ),
+                    )
                 })
-                .child(top)
-                .child(bottom),
-        )
-        .child(test)
-}
+                .child(view().flex_1())
+                .child(
+                    text(gt.nodes_ratio(total_filtered, g.members.len()))
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(muted()),
+                ),
+        );
 
-#[test]
-fn compact_rows() {
-    assert_eq!([520., 750., 1330.].map(columns), [2, 4, 7]);
-}
+        body.child(footer)
+    });
 
-#[test]
-fn delay_order_puts_timeouts_and_untested_last() {
-    let node = |delay| crate::proxy::Node {
-        delay,
-        ..Default::default()
-    };
-    let nodes: std::collections::BTreeMap<String, _> = [
-        ("a", node(None)),
-        ("b", node(Some(0))),
-        ("c", node(Some(300))),
-        ("D", node(Some(80))),
-        ("e", node(Some(300))),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v))
-    .collect();
-    let names: Vec<String> = ["a", "b", "c", "D", "e"].map(str::to_owned).into();
-    let mut members: Vec<&String> = names.iter().collect();
-    sort_members(&mut members, &nodes, true);
-    assert_eq!(members, ["D", "c", "e", "b", "a"]);
-}
-
-#[test]
-fn nested_group_resolution_follows_chains_and_stops_on_cycles() {
-    let mut snap = Snapshot {
-        groups: vec![
-            Group {
-                name: "Proxy".into(),
-                kind: "Selector".into(),
-                now: "Auto".into(),
-                members: vec!["Auto".into(), "HK 01".into()],
-                fixed: false,
-            },
-            Group {
-                name: "Auto".into(),
-                kind: "URLTest".into(),
-                now: "HK 01".into(),
-                members: vec!["HK 01".into()],
-                fixed: false,
-            },
-        ],
-        ..Snapshot::default()
-    };
-    snap.nodes.insert(
-        "HK 01".into(),
-        crate::proxy::Node {
-            kind: "vless".into(),
-            udp: true,
-            delay: Some(42),
-        },
-    );
-    let (g, leaf, delay) = resolve_nested_group("Auto", &snap).unwrap();
-    assert_eq!(g.kind, "URLTest");
-    assert_eq!(leaf, "HK 01");
-    assert_eq!(delay, Some(42));
-    assert_eq!(effective_delay("Auto", &snap), Some(42));
-
-    // Cycle protection
-    snap.groups[0].now = "Auto".into();
-    snap.groups[1].now = "Proxy".into();
-    assert!(resolve_nested_group("Proxy", &snap).is_some());
+    view().gap(px(12.)).child(toolbar).child(body)
 }

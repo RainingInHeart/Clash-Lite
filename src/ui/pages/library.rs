@@ -1,897 +1,1448 @@
 use super::*;
 mod backup;
+mod check;
 mod editor;
-use backup::backup;
-pub(in crate::ui::pages) use backup::backup_controls;
-use editor::document;
+mod history;
+mod quota;
+mod state;
+pub(super) use backup::backup_controls;
+use backup::legacy;
+use check::Check;
+use editor::{compare_lines, document};
+use history::History;
+use quota::{QuotaView, interval, quota_body, remove_hint};
+pub(in crate::ui) use quota::{age, profile_columns, usage_line};
+pub(in crate::ui) use state::Editor;
+use state::{paste_clipboard_link, paste_qr, pick, pick_qr, submit};
+
+const ICON_MORE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/><circle cx="5" cy="12" r="1.6" fill="currentColor"/></svg>"#;
+
+fn card_switch_button(enabled: bool, id: u64) -> nsh_base::ButtonElement {
+    let hover = hover_fill();
+    button()
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(edge())
+        .bg(control())
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .accessibility_label(t().common.switch)
+        .disabled(!enabled)
+        .when(!enabled, |b| b.opacity(DISABLED_OPACITY))
+        .when(enabled, move |b| {
+            pressable(b)
+                .hover(move |s| s.bg(hover))
+                .transition()
+                .duration(MOTION_FAST)
+        })
+        .on_press(move || submit(Operation::Select(id)))
+        .child(
+            text(t().common.switch)
+                .text_size(px(TEXT_SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(accent()),
+        )
+}
+
+fn card_refresh_button(enabled: bool, refreshing: Option<u64>, id: u64) -> nsh_base::ButtonElement {
+    let hover = hover_fill();
+    let spinning = refreshing == Some(id);
+    let fg = if spinning { accent() } else { muted() };
+    button()
+        .test_id(&format!("library-update-{id}"))
+        .accessibility_label(t().common.update)
+        .tooltip(icon_tooltip(t().common.update))
+        .disabled(!enabled)
+        .w(px(28.))
+        .h(px(28.))
+        .rounded(px(CONTROL_RADIUS))
+        .items_center()
+        .justify_center()
+        .when(!enabled && refreshing.is_none(), |b| {
+            b.opacity(DISABLED_OPACITY)
+        })
+        .when(enabled, move |b| {
+            pressable(b)
+                .hover(move |s| s.bg(hover))
+                .transition()
+                .duration(MOTION_FAST)
+        })
+        .on_press(move || submit(Operation::Update(id)))
+        .child(
+            svg(nsh_core::element::ImageSrc::svg_markup(REFRESH))
+                .w(px(15.))
+                .h(px(15.))
+                .text_color(fg)
+                .when(spinning, |s| {
+                    s.test_id(&format!("library-spinner-{id}")).animate_spin()
+                }),
+        )
+}
+
 use nsh_base::editor::{
     Editor as CodeEditor, EditorApi, EditorCommand, EditorFoldRange, EditorPosition,
     EditorSelection,
 };
-#[derive(Clone, Copy)]
-pub(in crate::ui) struct Editor {
-    owner: Owner,
-    generation: Signal<u64>,
-    crlf: Signal<bool>,
-    id: Signal<Option<u64>>,
-    name: Signal<String>,
-    auto: Signal<bool>,
-    interval: Signal<String>,
-    request: Signal<u64>,
-    revealed: Signal<Option<String>>,
-    link: Signal<String>,
-    saving: Signal<bool>,
-    loading: Signal<bool>,
-    hash: Signal<Option<String>>,
-    body: Signal<SharedString>,
-    json: Signal<bool>,
-    cursor: Signal<EditorPosition>,
-    confirm: Signal<Option<u64>>,
-    notice: Signal<String>,
-    links: Signal<bool>,
-    url_masked: Signal<bool>,
-    backup_open: Signal<bool>,
-    file_name: Signal<String>,
-    restore: Signal<Option<std::path::PathBuf>>,
-}
-impl Editor {
-    pub(in crate::ui) fn new() -> Self {
-        Self {
-            owner: Owner::current(),
-            generation: signal(0),
-            crlf: signal(false),
-            id: signal(None),
-            name: signal(String::new()),
-            auto: signal(false),
-            interval: signal(String::new()),
-            request: signal(0),
-            revealed: signal(None),
-            link: signal(String::new()),
-            saving: signal(false),
-            loading: signal(false),
-            hash: signal(None),
-            body: signal(SharedString::from("")),
-            json: signal(false),
-            cursor: signal(EditorPosition::default()),
-            confirm: signal(None),
-            notice: signal(String::new()),
-            links: signal(false),
-            url_masked: signal(false),
-            backup_open: signal(false),
-            file_name: signal(String::new()),
-            restore: signal(None),
-        }
-    }
-    pub(in crate::ui) fn complete(self, status: &crate::service::Status) {
-        if self.saving.get_untracked()
-            && !status.library.busy
-            && let Some(result) = &status.library.result
-        {
-            self.saving.set(false);
-            match result {
-                Ok(_) => self.close(),
-                Err(err) => self.notice.set(err.clone()),
-            }
-        }
-    }
-    pub(in crate::ui) fn conceal(self) {
-        self.request
-            .set(self.request.get_untracked().wrapping_add(1));
-        self.revealed.set(None);
-    }
-    fn reveal(self, id: u64, i: Inputs, copy: bool) {
-        if !copy && self.revealed.get_untracked().is_some() {
-            self.conceal();
-            return;
-        }
-        let generation = self.request.get_untracked();
-        let (tx, rx) = async_channel::bounded(1);
-        session::send(Message::ReadLink(id, tx));
-        run_task(self.owner, async move {
-            let url = rx.recv().await.ok().flatten();
-            if self.request.get_untracked() != generation
-                || self.id.get_untracked() != Some(id)
-                || !session::VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return;
-            }
-            let Some(url) = url else {
-                i.notify(t().files.link_unreadable);
-                return;
-            };
-            if copy {
-                let result = nsh_core::element::set_clipboard_text(url).await;
-                i.notify(
-                    if matches!(result, nsh_core::element::ClipboardWrite::Failed) {
-                        t().files.copy_failed
-                    } else {
-                        t().files.copied
-                    },
-                );
-            } else {
-                self.revealed.set(Some(url));
-                set_timeout(std::time::Duration::from_secs(20), move || {
-                    if self.request.get_untracked() == generation {
-                        self.conceal();
-                    }
-                });
-            }
-        });
-    }
-    fn close(self) {
-        self.conceal();
-        self.generation
-            .set(self.generation.get_untracked().wrapping_add(1));
-        self.saving.set(false);
-        self.id.set(None);
-        self.link.set(String::new());
-        self.hash.set(None);
-        self.body.set(SharedString::from(""));
-        self.cursor.set(EditorPosition::default());
-        self.notice.set(String::new());
-        self.confirm.set(None);
-        self.loading.set(false);
-        self.file_name.set(String::new());
-    }
-    fn load(self, id: u64, path: std::path::PathBuf) {
-        self.close();
-        self.id.set(Some(id));
-        self.file_name.set(
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+pub(in crate::ui) fn header_controls(
+    i: Inputs,
+    rev: Signal<u64>,
+    selected: Signal<Option<crate::ui::features::Tab>>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let _ = rev.get();
+        let _ = i.locale_rev.get();
+        let s = session::status();
+        let ready = !s.library.busy && s.phase != Phase::Starting;
+        let e = i.files;
+        let f = &t().files;
+        let remote_count = s.library.cards.iter().filter(|c| c.remote).count();
+        let batch_running = s.library.busy && s.library.updates.is_some();
+        let global_enhance = chip_action(
+            t().studio.enhance_global,
+            Some(SLIDERS),
+            false,
+            true,
+            move || {
+                crate::ui::features::enhance::open(None);
+                selected.set(Some(crate::ui::features::Tab::Enhance));
+            },
         );
-        self.json.set(
-            path.extension()
-                .is_some_and(|v| v.eq_ignore_ascii_case("json")),
-        );
-        self.loading.set(true);
-        let token = self.generation.get_untracked();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(crate::subscriptions::read_snapshot(&path).map(|s| {
-                let crlf = s.contains("\r\n");
-                let hash = crate::subscriptions::file_hash(&s);
-                (hash, if crlf { s.replace("\r\n", "\n") } else { s }, crlf)
-            }));
-        });
-        run_task(self.owner, async move {
-            let deadline = rx.clone();
-            let timeout = set_timeout(std::time::Duration::from_secs(12), move || {
-                deadline.close();
-            });
-            let result = rx.recv().await.unwrap_or(Err(t().files.read_timeout));
-            timeout.cancel();
-            if self.generation.get_untracked() == token
-                && self.id.get_untracked() == Some(id)
-                && self.loading.get_untracked()
-            {
-                self.loading.set(false);
-                match result {
-                    Ok((hash, raw, crlf)) => {
-                        self.crlf.set(crlf);
-                        self.body.set(raw.into());
-                        self.hash.set(Some(hash));
-                    }
-                    Err(e) => {
-                        self.close();
-                        self.notice.set(e.into());
-                    }
-                }
-            }
-        });
-    }
+        view()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .child(global_enhance)
+            .when(s.library.cards.len() >= 2, |v| {
+                let open = e.merge_open.get();
+                v.child(
+                    compact(f.merge_title, ready, move || {
+                        e.merge_open.set(!open);
+                    })
+                    .when(s.library.refreshing.is_some(), |b| b.opacity(1.)),
+                )
+            })
+            .when(remote_count >= 2 && !batch_running, |v| {
+                v.child(
+                    compact(f.update_all, ready, move || submit(Operation::UpdateAll))
+                        .when(s.library.refreshing.is_some(), |b| b.opacity(1.)),
+                )
+            })
+            .when(batch_running, |v| {
+                v.child(compact(f.batch_cancel, !s.library.cancelling, || {
+                    session::send(Message::CancelUpdates)
+                }))
+                .when(s.library.cancelling, |v| {
+                    v.child(subtle(f.batch_cancelling))
+                })
+            })
+    })
 }
-fn submit(op: Operation) {
-    session::send(Message::Subscription(op));
-}
-fn pick(owner: Owner, replace: Option<(u64, String)>) {
-    run_task(owner, async move {
-        if let Ok(Some(path)) = file_dialog().title(t().files.pick_title).open_file().await {
-            let source = Source::Local(path);
-            submit(match replace {
-                Some((id, name)) => Operation::Edit {
-                    id,
-                    name,
-                    source: Some(source),
-                    interval: None,
-                },
-                None => Operation::Import(source),
-            });
-        }
-    });
-}
-pub(in crate::ui) fn age(time: u64) -> String {
-    let f = &t().files;
-    if time == 0 {
-        return f.never_updated.into();
-    }
-    match crate::subscriptions::now().saturating_sub(time) {
-        0..60 => f.just_updated.into(),
-        v @ 60..3600 => f.minutes_ago(v / 60),
-        v @ 3600..86400 => f.hours_ago(v / 3600),
-        v => f.days_ago(v / 86400),
-    }
-}
-pub(in crate::ui) fn usage_line(u: &crate::subscriptions::Usage, now: u64) -> String {
-    let f = &t().files;
-    let mut parts = Vec::new();
-    if u.total > 0 {
-        parts.push(f.usage(super::bytes(u.used()), super::bytes(u.total)));
-    } else if u.used() > 0 {
-        parts.push(f.used(super::bytes(u.used())));
-    }
-    if let Some(expire) = u.expire {
-        let (y, m, d) = crate::logs::civil((expire / 86400) as i64);
-        let date = format!("{y}-{m:02}-{d:02}");
-        parts.push(if expire <= now {
-            f.expired(date)
-        } else {
-            f.expires(date)
-        });
-    }
-    parts.join("  ·  ")
-}
-fn format_card_counts(
-    static_nodes: Option<usize>,
-    providers: usize,
-    live_nodes: Option<usize>,
-) -> Option<String> {
-    let f = &t().files;
-    if let Some(live) = live_nodes.filter(|&n| n > 0) {
-        return Some(if providers > 0 {
-            f.nodes_and_providers(live, providers)
-        } else {
-            f.nodes(live)
-        });
-    }
-    match (static_nodes, providers) {
-        (Some(n), p) if n > 0 && p > 0 => Some(f.nodes_and_providers(n, p)),
-        (None | Some(0), p) if p > 0 => Some(f.providers(p)),
-        (Some(n), _) => Some(f.nodes(n)),
-        (None, _) => None,
-    }
-}
-pub(in crate::ui) fn card_nodes_summary(
-    c: &crate::subscriptions::Card,
-    running: bool,
-) -> Option<String> {
-    let live_nodes = (c.active && running)
-        .then(session::groups)
-        .flatten()
-        .map(|snap| {
-            snap.nodes
-                .iter()
-                .filter(|(name, node)| regions::node_region(name, Some(&node.kind)).is_some())
-                .count()
-        })
-        .filter(|&n| n > 0);
-    format_card_counts(c.nodes, c.providers, live_nodes)
-}
-fn interval(s: &str) -> Result<Option<u32>, &'static str> {
-    if s.trim().is_empty() {
-        return Ok(None);
-    }
-    s.trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|n| (1..=10080).contains(n))
-        .map(Some)
-        .ok_or(t().subscription.interval_range)
-}
-pub(in crate::ui::pages) fn danger_banner(msg: impl Into<String>) -> View {
-    view()
-        .px_3()
-        .py(px(10.))
-        .rounded(px(SUBCARD_RADIUS))
-        .border_curve(BorderCurve::Continuous)
-        .bg(rgb(danger_soft()))
-        .border_1()
-        .border_color(alpha(danger_color(), 0x45))
-        .child(
-            text(msg.into())
-                .text_size(px(TEXT_SMALL))
-                .text_color(rgb(danger_color())),
-        )
-}
-fn icon_tooltip(label: &str) -> View {
-    view()
-        .px_2()
-        .py_1()
-        .rounded(px(CHIP_RADIUS))
-        .border_curve(BorderCurve::Continuous)
-        .bg(rgb(surface_elevated()))
-        .border_1()
-        .border_color(card_edge())
-        .shadow(thumb_shadow())
-        .child(
-            text(label.to_owned())
-                .text_size(px(TEXT_CAPTION))
-                .text_color(rgb(ink())),
-        )
-}
-pub(super) fn feedback() -> impl IntoElement {
-    let s = session::status();
-    let mut v = view();
-    if s.library.busy {
-        return v.child(semantic_badge(crate::i18n::t().files.applying, accent()));
-    }
-    if let Some(r) = &s.library.result {
-        v = match r {
-            Ok(t) => v.child(semantic_badge(t, mint())),
-            Err(e) => v.child(semantic_badge(e, danger_color())),
-        };
-    }
-    v
-}
-pub(in crate::ui) fn files(i: Inputs) -> impl IntoElement {
+
+pub(in crate::ui) fn files(
+    i: Inputs,
+    selected: Signal<Option<crate::ui::features::Tab>>,
+) -> impl IntoElement {
     let s = session::status();
     let ready = !s.library.busy && s.phase != Phase::Starting;
     let e = i.files;
+    let refreshing = s.library.refreshing;
     let url = i.url;
+    let url_ref = element_ref();
     let f = &t().files;
-    let open_document = e.loading.get() || e.hash.get().is_some();
-    let active_modal_id = (!open_document)
-        .then(|| e.confirm.get().or_else(|| e.id.get()))
-        .flatten();
-    let managing_card =
-        active_modal_id.and_then(|target| s.library.cards.iter().find(|p| p.id == target).cloned());
-    let masked = e.url_masked.get();
-    let eye_label = if masked { f.show_link } else { f.hide_link };
-    let eye_toggle = icon_action_btn(
-        if masked {
-            include_str!("../../../assets/ui/eye.svg")
+    let do_import = move || {
+        if !ready {
+            return;
+        }
+        let value = url.get_untracked().trim().to_owned();
+        if value.is_empty() {
+            url_ref.focus();
+            i.notify_field_warn("library-url", f.link_required, true);
+            return;
+        }
+        i.clear_field_warn("library-url");
+        e.notice.set(String::new());
+        e.importing
+            .set(Some((value.clone(), session::library_results())));
+        let http = ["http://", "https://"].iter().any(|s| {
+            value
+                .get(..s.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(s))
+        });
+        if http && Source::Remote(value.clone()).validate().is_err() {
+            url_ref.focus();
+            i.notify_field_warn("library-url", t().subscription.invalid_link, true);
+            return;
+        }
+        submit(if http {
+            Operation::Import(Source::Remote(value))
         } else {
-            include_str!("../../../assets/ui/eye-off.svg")
-        },
-        true,
-        move || e.url_masked.set(!e.url_masked.get_untracked()),
+            Operation::Paste(value)
+        });
+    };
+    let hover = hover_fill();
+    let primary_hover = tone(0x3695f8, 0x1266c7);
+    let fill = primary_fill();
+    let paste_button = icon_button(
+        CLIPBOARD,
+        24.,
+        15.,
+        ready,
+        false,
+        false,
+        f.paste,
+        move || paste_clipboard_link(i),
     )
-    .accessibility_label(eye_label)
-    .tooltip(icon_tooltip(eye_label));
-    let import_row = view()
-        .flex_1()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .gap_2()
+    .test_id("library-paste")
+    .tooltip(icon_tooltip(f.paste));
+    let import_button = button()
+        .test_id("library-import")
+        .accessibility_label(f.import)
+        .tooltip(icon_tooltip(f.import))
+        .disabled(!ready)
+        .w(px(36.))
+        .h(px(BTN_H))
+        .rounded(px(CONTROL_RADIUS))
         .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(fill)
+        .bg(fill)
+        .text_color(on_primary())
+        .when(!ready && refreshing.is_none(), |b| {
+            b.opacity(DISABLED_OPACITY)
+        })
+        .when(ready, move |b| {
+            pressable(b).hover(move |s| s.bg(primary_hover).border_color(primary_hover))
+        })
+        .on_press(do_import)
         .child(
+            svg(nsh_core::element::ImageSrc::svg_markup(DOWNLOAD))
+                .w(px(16.))
+                .h(px(16.)),
+        );
+    let new_menu = nsh_base::menu()
+        .align(nsh_core::overlay::Align::End)
+        .offset(px(4.))
+        .margin(px(8.))
+        .trigger(
             view()
-                .flex_1()
-                .min_w(px(240.))
+                .test_id("library-new-menu")
+                .accessible(true)
+                .tooltip(icon_tooltip(f.new_menu))
                 .flex_row()
-                .gap(px(6.))
                 .items_center()
-                .child(if masked {
-                    masked_field(url, f.paste_link).into_element()
-                } else {
-                    field(url, f.paste_link).into_element()
-                })
-                .child(eye_toggle),
+                .justify_center()
+                .gap(px(4.))
+                .h(px(BTN_H))
+                .px(px(12.))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(edge())
+                .bg(control())
+                .cursor_pointer()
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(hover))
+                .child(symbol(PLUS, 15., ink()))
+                .child(
+                    svg(nsh_core::element::ImageSrc::svg_markup(ARROW_DOWN))
+                        .w(px(13.))
+                        .h(px(13.))
+                        .text_color(muted()),
+                ),
         )
+        .popup_style(|s| menu_popup_style(s, 164., CONTROL_RADIUS, 4., true))
+        .popup_starting_style(|s| menu_starting_style(s, true))
+        .popup_ending_style(|s| menu_ending_style(s, true))
+        .child(menu_item(f.local_file, ready, move || pick(i.owner, None)))
+        .child(menu_item(f.qr_import, ready, move || pick_qr(i)))
+        .child(menu_item(f.qr_clipboard, ready, move || paste_qr(i)))
+        .child(menu_separator())
+        .child(menu_item(t().studio.nodes, true, move || {
+            crate::ui::features::nodes::open(None);
+            selected.set(Some(crate::ui::features::Tab::Nodes))
+        }));
+    let url_shake = feedback::field_shake_motion(i.feedback, "library-url");
+    let link_input = view()
+        .relative()
+        .flex_1()
+        .min_w(px(200.))
+        .bind_motion(&url_shake)
         .child(dynamic(move || {
-            view().when(!url.get().is_empty(), |v| {
-                v.child(ghost_button(t().common.clear, true, move || {
-                    url.set(String::new())
-                }))
+            let warned = i.feedback.is_field_warn("library-url");
+            view().when(warned, |v| {
+                v.absolute()
+                    .top(px(-2.))
+                    .bottom(px(-2.))
+                    .left(px(-2.))
+                    .right(px(-2.))
+                    .rounded(px(CONTROL_RADIUS + 2.))
+                    .bg(feedback::warn_ring_halo())
+                    .pointer_events(PointerEvents::None)
             })
         }))
-        .child(view().w(px(1.)).h(px(20.)).bg(hairline()).mx(px(2.)))
-        .child(button_group(vec![
-            primary_action(f.import, ready, move || {
-                let value = url.get_untracked().trim().to_owned();
-                if value.is_empty() {
-                    e.notice.set(f.link_required.into());
-                    return;
-                }
-                e.notice.set(String::new());
-                url.set(String::new());
-                let http = ["http://", "https://"].iter().any(|s| {
-                    value
-                        .get(..s.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(s))
-                });
-                submit(if http {
-                    Operation::Import(Source::Remote(value))
-                } else {
-                    Operation::Paste(value)
-                });
-            })
-            .into_element(),
-            action(f.local_file, ready, move || pick(i.owner, None)).into_element(),
-        ]));
-    let out = view()
-        .gap_4()
         .child(
             view()
-                .gap_2()
-                .child(toolbar_tray(import_row))
-                .when(managing_card.is_none() && !e.notice.get().is_empty(), |v| {
-                    v.child(danger_banner(e.notice.get()))
-                }),
-        )
-        .child(
-            view()
+                .w_full()
+                .h(px(BTN_H))
+                .pl(px(12.))
+                .pr(px(4.))
+                .rounded(px(CONTROL_RADIUS))
+                .border(move || {
+                    px(if i.feedback.is_field_warn("library-url") {
+                        1.3
+                    } else {
+                        1.
+                    })
+                })
+                .border_color(move || {
+                    if i.feedback.is_field_warn("library-url") {
+                        feedback::warn_ring_border()
+                    } else {
+                        edge()
+                    }
+                })
+                .bg(control())
                 .flex_row()
-                .gap_3()
                 .items_center()
-                .child(title(f.mine))
-                .child(semantic_badge(s.library.cards.len().to_string(), muted()))
-                .child(view().flex_1())
-                .child(feedback()),
-        );
-    if s.library.cards.is_empty() {
-        return out
-            .child(card(empty_state_panel(
-                include_str!("../../../assets/ui/rss.svg"),
-                f.first,
-                f.first_hint,
-            )))
-            .child(view().pt_1().child(backup(i, ready)));
-    }
-    let columns = i.profile_cols.get();
-    let running = s.phase == Phase::Running;
-    let now = crate::subscriptions::now();
-    let mut grid = view().gap_3();
-    for chunk in s.library.cards.chunks(columns) {
-        let mut line = view().flex_row().gap_3();
-        for p in chunk {
-            let id = p.id;
-            let name = p.name.clone();
-            let remote = p.remote;
-            let minutes = p.interval;
-            let mut left_actions = view().flex_row().flex_wrap().items_center().gap_1();
-            if let Some(path) = p.local.clone() {
-                left_actions = left_actions.child(ghost_button(f.edit_file, ready, move || {
-                    e.load(id, path.clone())
-                }));
-            }
-            left_actions = left_actions.child(ghost_button(t().common.manage, ready, move || {
-                e.close();
-                e.name.set(name.clone());
-                e.auto.set(minutes.is_some());
-                e.interval.set(minutes.unwrap_or(60).to_string());
-                e.id.set(Some(id));
-            }));
-            let right_actions = button_group(
-                [
-                    Some(
-                        compact(t().common.update, ready, move || {
-                            submit(Operation::Update(id))
-                        })
-                        .into_element(),
-                    ),
-                    (!p.active).then(|| {
-                        primary_action(t().common.switch, ready, move || {
-                            submit(Operation::Select(id))
-                        })
-                        .into_element()
-                    }),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            );
-            let actions = view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
                 .gap_2()
-                .child(left_actions)
-                .child(right_actions);
-            let usage = p
-                .usage
-                .map(|u| (u, usage_line(&u, now)))
-                .filter(|(_, line)| !line.is_empty());
-            let nodes_text = card_nodes_summary(p, running).unwrap_or_else(|| "YAML".into());
-            let has_usage = usage.is_some();
-            let meta_well = metric_well(
-                view()
-                    .gap(px(10.))
-                    .when_some(usage, |v, (u, line)| {
-                        let ratio = if u.total == 0 {
-                            None
-                        } else {
-                            Some((u.used() as f32 / u.total as f32).clamp(0., 1.))
-                        };
-                        let pct_color = match ratio {
-                            Some(r) if r >= 0.9 => danger_color(),
-                            Some(r) if r >= 0.75 => warn_color(),
-                            _ => muted(),
-                        };
+                .child(symbol(LINK, 15., muted()))
+                .child(
+                    nsh_base::input()
+                        .test_id("library-url-input")
+                        .element_ref(&url_ref)
+                        .masked(true)
+                        .value(move || url.get())
+                        .on_change(move |v: &str| {
+                            url.set(v.to_owned());
+                            if !v.trim().is_empty() {
+                                i.clear_field_warn("library-url");
+                            }
+                            if !e.notice.get_untracked().is_empty() {
+                                e.notice.set(String::new());
+                            }
+                        })
+                        .on_key_press(move |k: &str| {
+                            if k == "Enter" {
+                                do_import();
+                            }
+                        })
+                        .placeholder(f.paste_link)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(BTN_H - 2.))
+                        .bg(rgba(0)),
+                )
+                .child(dynamic(move || {
+                    view().when(!url.get().is_empty(), |v| {
                         v.child(
-                            view()
-                                .gap(px(6.))
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(eyebrow_label(f.quota_title))
-                                        .when_some(ratio, |v, r| {
-                                            v.child(
-                                                text(format!("{:.0}%", r * 100.))
-                                                    .tabular_nums()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(pct_color)),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    text(line)
-                                        .tabular_nums()
-                                        .number_of_lines(1)
-                                        .text_size(px(TEXT_SMALL))
-                                        .text_color(rgb(ink())),
-                                )
-                                .when(u.total > 0, |v| v.child(quota_progress(u.used(), u.total))),
+                            icon_button(
+                                WIN_CLOSE,
+                                24.,
+                                12.,
+                                true,
+                                false,
+                                false,
+                                t().common.clear,
+                                move || url.set(String::new()),
+                            )
+                            .test_id("library-clear")
+                            .tooltip(icon_tooltip(t().common.clear)),
                         )
                     })
-                    .when(has_usage, |v| v.child(divider()))
+                }))
+                .child(paste_button),
+        );
+    let out = view()
+        .gap_4()
+        .child(toolbar(
+            view().gap_3().child(
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .items_center()
+                    .child(link_input)
+                    .child(import_button)
+                    .child(new_menu),
+            ),
+        ))
+        // The card removed last can be put back until the next change replaces content.
+        .when_some(s.library.removed.clone(), |v, name| {
+            v.child(card(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .test_id("library-removed")
+                    .child(text(f.removed_line(&name)))
+                    .child(subtle(f.removed_hint))
+                    .child(view().flex_1())
+                    .child(
+                        action(f.undo_remove, ready, move || submit(Operation::UndoRemove))
+                            .test_id("library-undo-remove"),
+                    )
+                    .child(
+                        action(t().common.close, true, move || {
+                            session::send(Message::DismissRemoval)
+                        })
+                        .test_id("library-removed-dismiss"),
+                    ),
+            ))
+        })
+        // Every item of the last batch stays listed here until the next operation.
+        .when_some(
+            s.library.updates.as_ref().filter(|_| !s.library.busy),
+            |v, batch| {
+                let name = |id: &u64| {
+                    s.library
+                        .cards
+                        .iter()
+                        .find(|c| c.id == *id)
+                        .map_or(String::new(), |c| c.name.clone())
+                };
+                let failed: Vec<(u64, String, String)> = batch
+                    .failed
+                    .iter()
+                    .map(|(id, reason)| (*id, name(id), reason.clone()))
+                    .collect();
+                let retry: Vec<u64> = failed.iter().map(|(id, _, _)| *id).collect();
+                v.when(!failed.is_empty() || !batch.cancelled.is_empty(), |v| {
+                    v.child(card(
+                        view()
+                            .flex_col()
+                            .gap_2()
+                            .child(subtle(batch.summary()))
+                            .when(!failed.is_empty(), |v| {
+                                v.child(subtle(f.batch_failed_title))
+                                    .children(failed.into_iter().map(|(_, name, reason)| {
+                                        view().flex_col().child(text(name)).child(warning(reason))
+                                    }))
+                                    .child(
+                                        view()
+                                            .relative()
+                                            .flex_row()
+                                            .child(dynamic(move || {
+                                                let ring = feedback::control_ring_color(
+                                                    false,
+                                                    i.feedback.is_emphasized("library-batch-retry"),
+                                                );
+                                                view().when(
+                                                    i.feedback.is_emphasized("library-batch-retry"),
+                                                    |r| {
+                                                        r.absolute()
+                                                            .top(px(-2.))
+                                                            .bottom(px(-2.))
+                                                            .left(px(-2.))
+                                                            .right(px(-2.))
+                                                            .rounded(px(CONTROL_RADIUS + 2.))
+                                                            .bg(ring)
+                                                            .pointer_events(PointerEvents::None)
+                                                    },
+                                                )
+                                            }))
+                                            .child(compact(
+                                                f.batch_retry_failed,
+                                                true,
+                                                move || {
+                                                    submit(Operation::UpdateMany(retry.clone()))
+                                                },
+                                            )),
+                                    )
+                            }),
+                    ))
+                })
+            },
+        )
+        .when(e.merge_open.get() && s.library.cards.len() >= 2, |v| {
+            let selected = e.merge_ids.get();
+            let selected_count = selected.len();
+            let mut chips = view().flex_row().flex_wrap().gap_2();
+            for c in &s.library.cards {
+                let cid = c.id;
+                let picked = selected.contains(&cid);
+                let label = c.name.clone();
+                chips = chips.child(filter_chip(label, picked, ready, move || {
+                    let mut next = e.merge_ids.get_untracked();
+                    if let Some(pos) = next.iter().position(|x| *x == cid) {
+                        next.remove(pos);
+                    } else {
+                        next.push(cid);
+                    }
+                    e.merge_ids.set(next);
+                }));
+            }
+            let do_merge = move || {
+                let ids = e.merge_ids.get_untracked();
+                if !ready || ids.len() < 2 {
+                    return;
+                }
+                let name = e.merge_name.get_untracked();
+                e.merge_open.set(false);
+                e.merge_ids.set(Vec::new());
+                e.merge_name.set(String::new());
+                submit(Operation::Merge { name, ids });
+            };
+            v.child(card(
+                view()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(title(f.merge_title))
+                            .child(subtle(f.merge_selected(selected_count))),
+                    )
+                    .child(chips)
                     .child(
                         view()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .justify_between()
                             .gap_2()
                             .child(
                                 view()
+                                    .flex_1()
+                                    .min_w(px(200.))
                                     .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        text(nodes_text)
-                                            .tabular_nums()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(muted())),
-                                    )
-                                    .when_some(minutes, |v, m| {
-                                        v.child(semantic_badge(f.auto_every(m), accent()))
-                                    }),
+                                    .child(field_submit(e.merge_name, f.merge_name, do_merge)),
                             )
-                            .child(
-                                text(age(p.updated))
-                                    .tabular_nums()
-                                    .text_size(px(TEXT_CAPTION))
-                                    .text_color(rgb(faint())),
-                            ),
+                            .child(action(t().common.cancel, true, move || {
+                                e.merge_open.set(false);
+                                e.merge_ids.set(Vec::new());
+                            }))
+                            .child(primary_action(
+                                f.merge_action,
+                                ready && selected_count >= 2,
+                                do_merge,
+                            )),
                     ),
-            );
-            let body = view()
-                .flex_1()
-                .gap_3()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .child(icon_badge(
-                            if remote { Page::Links } else { Page::Files },
-                            if p.active { mint() } else { accent() },
-                            36.,
-                        ))
-                        .child(
-                            view()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(3.))
-                                .child(
-                                    text(p.name.clone())
-                                        .text_size(px(TEXT_TITLE))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(ink()))
-                                        .number_of_lines(1),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(semantic_badge(
-                                            if remote { f.remote } else { f.local },
-                                            if remote { accent() } else { muted() },
-                                        ))
-                                        .child(
-                                            text(p.origin.clone())
-                                                .flex_1()
-                                                .number_of_lines(1)
-                                                .text_size(px(TEXT_CAPTION))
-                                                .text_color(rgb(faint())),
-                                        ),
-                                ),
-                        )
-                        .when(p.active, |v| {
-                            v.child(status_badge(f.current.into(), mint(), true))
-                        }),
-                )
-                .child(meta_well)
-                .child(view().flex_1())
-                .child(divider())
-                .child(actions);
-            let card_box = if p.active {
-                hero_card(Some(accent()), body)
-                    .border_color(selected_ring())
-                    .border_t_color(tone_rgba(alpha(accent(), 0x5c), alpha(accent(), 0x45)))
-            } else {
-                card(body)
-            };
-            line = line.child(card_box.flex_1());
-        }
-        for _ in chunk.len()..columns {
-            line = line.child(view().flex_1());
-        }
-        grid = grid.child(line);
-    }
-    out.child(grid)
-        .child(view().pt_1().child(backup(i, ready)))
-        .when_some(managing_card, |v, target| {
-            v.child(manage_modal(i, e, target, ready))
-        })
-        .when(open_document, |v| v.child(document(e, ready)))
-}
-
-fn quota_progress(used: u64, total: u64) -> View {
-    let ratio = if total == 0 {
-        0.
-    } else {
-        (used as f32 / total as f32).clamp(0., 1.)
-    };
-    let fill = if ratio >= 0.9 {
-        danger_color()
-    } else if ratio >= 0.75 {
-        warn_color()
-    } else {
-        accent()
-    };
-    view()
-        .h(px(5.))
-        .w_full()
-        .rounded(px(PILL_RADIUS))
-        .bg(tone_rgba(alpha(0x000000, 0x4a), alpha(0x0f172a, 0x10)))
-        .overflow_hidden()
-        .child(
-            view()
-                .h_full()
-                .w(relative(ratio))
-                .rounded(px(PILL_RADIUS))
-                .bg(rgb(fill)),
-        )
-}
-
-fn manage_modal(
-    i: Inputs,
-    e: Editor,
-    p: crate::subscriptions::Card,
-    ready: bool,
-) -> impl IntoElement {
-    let f = &t().files;
-    let id = p.id;
-    let name = p.name.clone();
-    let remote = p.remote;
-    let saving = e.saving.get();
-    let close = move || {
-        if !e.saving.get_untracked() {
-            e.close();
-        }
-    };
-    let header = view()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .child(icon_badge(
-            if remote { Page::Links } else { Page::Files },
-            if p.active { mint() } else { accent() },
-            38.,
-        ))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(3.))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(eyebrow_label(f.manage_title))
-                        .child(semantic_badge(
-                            if remote { f.remote } else { f.local },
-                            if remote { accent() } else { muted() },
-                        )),
-                )
-                .child(title(p.name.clone())),
-        );
-    if e.confirm.get() == Some(id) {
-        let body = view()
-            .gap_3()
-            .child(header)
-            .child(metric_well(
-                view()
-                    .gap(px(2.))
-                    .child(
-                        text(p.origin.clone())
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(rgb(muted())),
-                    )
-                    .when_some(p.interval, |v, m| {
-                        v.child(semantic_badge(f.auto_every(m), accent()))
-                    }),
             ))
-            .child(danger_banner(f.remove_hint))
-            .child(dialog_footer(vec![
-                action(t().common.cancel, true, move || e.confirm.set(None)).into_element(),
-                danger_action(f.confirm_remove, ready, move || {
-                    e.close();
-                    submit(Operation::Remove(id));
-                })
-                .into_element(),
-            ]));
-        return modal_shell(440., None, !saving, close, body);
-    }
-
-    let mut form = view().gap_3().child(header).child(divider()).child(
-        view()
-            .gap(px(6.))
-            .child(eyebrow_label(f.name))
-            .child(view().flex_row().child(field(e.name, f.name))),
-    );
-    if remote {
-        let visible = e.revealed.get();
-        let make_icon = |shape: &'static str, label: &'static str, copy: bool| {
-            icon_action_btn(shape, true, move || e.reveal(id, i, copy))
-                .accessibility_label(label)
-                .tooltip(icon_tooltip(label))
-        };
-        form = form
-            .child(metric_well(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        text(visible.clone().unwrap_or_else(|| f.hidden_link.into()))
-                            .flex_1()
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(muted())),
-                    )
-                    .child(make_icon(
-                        if visible.is_some() {
-                            include_str!("../../../assets/ui/eye-off.svg")
-                        } else {
-                            include_str!("../../../assets/ui/eye.svg")
-                        },
-                        if visible.is_some() {
-                            f.hide_link
-                        } else {
-                            f.show_link
-                        },
-                        false,
-                    ))
-                    .child(make_icon(
-                        include_str!("../../../assets/ui/copy.svg"),
-                        f.copied,
-                        true,
-                    )),
-            ))
-            .child(view().flex_row().child(field(e.link, f.new_link)))
+        });
+    if s.library.cards.is_empty() {
+        return out
             .child(
                 view()
-                    .flex_row()
-                    .child(switch(f.auto_update, e.auto.get(), ready, move || {
-                        e.auto.set(!e.auto.get_untracked())
-                    })),
+                    .test_id("library-empty")
+                    .w_full()
+                    .py(px(64.))
+                    .gap_3()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg(nsh_core::element::ImageSrc::svg_markup(EMPTY_SUBSCRIPTIONS))
+                            .w(px(44.))
+                            .h(px(44.))
+                            .text_color(muted()),
+                    )
+                    .child(text(f.empty).text_size(px(TEXT_BODY)).text_color(muted())),
             )
-            .when(e.auto.get(), |v| {
-                v.child(metric_well(
+            .when_some(legacy(i), |v, card| v.child(view().pt_4().child(card)));
+    }
+    let open_document = e.loading.get() || e.hash.get().is_some();
+    let total_cards = s.library.cards.len();
+    let now = clashlite::subscriptions::now();
+    let cols = if total_cards == 1 {
+        1
+    } else {
+        i.profile_cols.get().clamp(1, 2)
+    };
+    let mut card_els: Vec<AnyElement> = Vec::with_capacity(total_cards);
+    for (card_idx, p) in s.library.cards.iter().enumerate() {
+        let id = p.id;
+        let name = p.name.clone();
+        let minutes = p.interval;
+        let has_patch = p.routes.patch.is_some();
+        let source_name = p.name.clone();
+        let applied = p
+            .draft
+            .as_ref()
+            .is_some_and(|(key, _)| key.starts_with("enhanced:"));
+        // An applied copy points back to its original source for the
+        // next preview. Ordinary cards, active or not, address themselves.
+        let enhance_source = if applied {
+            p.draft
+                .as_ref()
+                .and_then(|(key, _)| key.strip_prefix("enhanced:"))
+                .map(|profile| profile.strip_prefix("native-").unwrap_or(profile))
+                .and_then(|source| source.parse::<u64>().ok())
+                .and_then(|source| {
+                    s.library.cards.iter().find(|c| {
+                        c.id == source
+                            && !c
+                                .draft
+                                .as_ref()
+                                .is_some_and(|(key, _)| key.starts_with("enhanced:"))
+                    })
+                })
+                .map(|c| (c.id.to_string(), c.name.clone()))
+        } else {
+            Some((id.to_string(), source_name.clone()))
+        };
+        let enhance_label = if applied {
+            clashlite::features::enhance::i18n::tr("enhance.ui.open_applied")
+        } else {
+            t().studio.enhance
+        };
+        let ctx_local = p.local.clone();
+        let build_card_menu_items = {
+            let enhance_source = enhance_source.clone();
+            let source_name = source_name.clone();
+            let ctx_local = ctx_local.clone();
+            let active = p.active;
+            move || -> Vec<AnyElement> {
+                let mut items = Vec::new();
+                if !active {
+                    items.push(
+                        menu_item(t().common.switch, ready, move || {
+                            submit(Operation::Select(id))
+                        })
+                        .into_element(),
+                    );
+                }
+                items.push(
+                    menu_item(t().common.update, ready, move || {
+                        submit(Operation::Update(id))
+                    })
+                    .into_element(),
+                );
+                items.push(
+                    menu_item(f.manage_subscription, ready, move || e.manage(id)).into_element(),
+                );
+                let check_name = source_name.clone();
+                items.push(
+                    menu_item(f.check_title, true, move || {
+                        e.check.open_card(id, &check_name);
+                    })
+                    .into_element(),
+                );
+                let hist_name = source_name.clone();
+                items.push(
+                    menu_item(f.history_title, true, move || {
+                        e.history.open(id, &hist_name);
+                    })
+                    .into_element(),
+                );
+                items.push(menu_separator().into_element());
+                if let Some(path) = ctx_local.clone() {
+                    items.push(
+                        menu_item(f.edit_file, ready, move || e.load(i, id, path.clone()))
+                            .into_element(),
+                    );
+                }
+                let enhance_source_item = enhance_source.clone();
+                items.push(
+                    menu_item(enhance_label, true, move || {
+                        crate::ui::features::enhance::open(enhance_source_item.clone());
+                        selected.set(Some(crate::ui::features::Tab::Enhance))
+                    })
+                    .into_element(),
+                );
+                let copy_name = source_name.clone();
+                items.push(
+                    menu_item(t().studio.copy_custom, ready, move || {
+                        crate::ui::features::nodes::open(Some((id, copy_name.clone())));
+                        selected.set(Some(crate::ui::features::Tab::Nodes))
+                    })
+                    .into_element(),
+                );
+                if total_cards > 1 {
+                    items.push(menu_separator().into_element());
+                    if card_idx > 0 {
+                        items.push(
+                            menu_item(f.pin_top, ready, move || {
+                                submit(Operation::Reorder { id, to: 0 })
+                            })
+                            .into_element(),
+                        );
+                        items.push(
+                            menu_item(f.move_up, ready, move || {
+                                submit(Operation::Reorder {
+                                    id,
+                                    to: card_idx - 1,
+                                })
+                            })
+                            .into_element(),
+                        );
+                    }
+                    if card_idx + 1 < total_cards {
+                        items.push(
+                            menu_item(f.move_down, ready, move || {
+                                submit(Operation::Reorder {
+                                    id,
+                                    to: card_idx + 1,
+                                })
+                            })
+                            .into_element(),
+                        );
+                    }
+                }
+                items.push(menu_separator().into_element());
+                items.push(
+                    menu_item(t().common.remove, ready, move || e.confirm.set(Some(id)))
+                        .into_element(),
+                );
+                items
+            }
+        };
+
+        let quota = QuotaView::from_usage(p.usage, now);
+        let age_text = age(p.updated);
+        let mut meta_parts: Vec<String> = s.library.node_summary(p).into_iter().collect();
+        if !age_text.is_empty() {
+            meta_parts.push(age_text);
+        }
+        if has_patch {
+            meta_parts.push(f.patch_active.to_owned());
+        }
+        if let Some(m) = minutes {
+            meta_parts.push(f.auto_every(m));
+        }
+
+        let title_trigger = button()
+            .test_id(&format!("library-card-title-{id}"))
+            .accessibility_label(format!("{name} · {}", f.manage_subscription))
+            .tooltip(icon_tooltip(name.clone()))
+            .flex_1()
+            .min_w(px(0.))
+            .disabled(!ready)
+            .when(ready, |b| b.cursor_pointer())
+            .on_press(move || e.manage(id))
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                text(name.clone())
+                    .min_w(px(0.))
+                    .text_size(px(TEXT_TITLE))
+                    .font_weight(crate::ui::components::weight_semibold())
+                    .text_color(ink())
+                    .number_of_lines(1),
+            )
+            .when(p.active, |v| {
+                v.child(
+                    view()
+                        .flex_shrink(0.)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            view()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded(px(PILL_RADIUS))
+                                .bg(accent())
+                                .items_center()
+                                .justify_center()
+                                .child(symbol(CHECK, 10., on_primary())),
+                        )
+                        .child(
+                            text(f.in_use)
+                                .text_size(px(TEXT_SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(accent()),
+                        ),
+                )
+            });
+
+        let menu_hover = hover_fill();
+        let more_trigger = nsh_base::menu()
+            .align(nsh_core::overlay::Align::End)
+            .offset(px(4.))
+            .margin(px(8.))
+            .trigger(
+                view()
+                    .test_id(&format!("library-card-menu-{id}"))
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .transition()
+                    .duration(MOTION_FAST)
+                    .hover(move |s| s.bg(menu_hover))
+                    .child(
+                        svg(nsh_core::element::ImageSrc::svg_markup(ICON_MORE))
+                            .w(px(15.))
+                            .h(px(15.))
+                            .text_color(muted()),
+                    ),
+            )
+            .popup_style(|s| menu_popup_style(s, 176., CONTROL_RADIUS, 4., true))
+            .popup_starting_style(|s| menu_starting_style(s, true))
+            .popup_ending_style(|s| menu_ending_style(s, true))
+            .children(build_card_menu_items());
+
+        let header_row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(title_trigger)
+            .when(!p.active, |v| v.child(card_switch_button(ready, id)))
+            .child(card_refresh_button(ready, refreshing, id))
+            .child(more_trigger);
+
+        let body_trigger = button()
+            .test_id(&format!("library-card-body-{id}"))
+            .accessibility_label(f.manage_subscription)
+            .w_full()
+            .flex_1()
+            .flex_col()
+            .items_start()
+            .justify_between()
+            .gap(px(12.))
+            .disabled(!ready)
+            .when(ready, |b| b.cursor_pointer())
+            .on_press(move || e.manage(id))
+            .when(!meta_parts.is_empty(), |v| {
+                v.child(
+                    text(meta_parts.join("  ·  "))
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(muted())
+                        .number_of_lines(1),
+                )
+            })
+            .when(quota.has_details(), |v| v.child(quota_body(&quota)));
+
+        let card_inner = view()
+            .w_full()
+            .flex_1()
+            .p_4()
+            .gap(px(4.))
+            .child(header_row)
+            .child(body_trigger);
+
+        let row_key = format!("lib:{id}");
+        let card_el = nsh_base::context_menu()
+            .margin(px(8.))
+            .trigger(
+                view()
+                    .test_id(&format!("library-card-{id}"))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .rounded(px(CARD_RADIUS))
+                    .border_1()
+                    .border_color(edge())
+                    .bg({
+                        let row_key = row_key.clone();
+                        move || {
+                            if i.feedback.is_added_row(&row_key) {
+                                feedback::added_row_tint()
+                            } else if i.feedback.is_highlighted_row(&row_key) {
+                                feedback::highlight_row_tint()
+                            } else {
+                                surface()
+                            }
+                        }
+                    })
+                    .transition_colors()
+                    .duration(220.)
+                    .child(card_inner),
+            )
+            .popup_style(|s| menu_popup_style(s, 176., CONTROL_RADIUS, 4., false))
+            .popup_starting_style(|s| menu_starting_style(s, false))
+            .popup_ending_style(|s| menu_ending_style(s, false))
+            .children(build_card_menu_items())
+            .into_element();
+        card_els.push(card_el);
+    }
+    let mut grid = view().w_full().gap_3();
+    let mut iter = card_els.into_iter();
+    while iter.len() > 0 {
+        let mut row = view().w_full().flex_row().gap_3().items_stretch();
+        let mut placed = 0;
+        for card_el in iter.by_ref().take(cols) {
+            row = row.child(card_el);
+            placed += 1;
+        }
+        for _ in placed..cols {
+            row = row.child(view().flex_1().min_w(px(0.)));
+        }
+        grid = grid.child(row);
+    }
+
+    // Confirmation modal for removing a subscription card.
+    let remove_modal = e.confirm.get().and_then(|target_id| {
+        let p = s.library.cards.iter().find(|c| c.id == target_id)?;
+        let (impact, allowed) = remove_hint(
+            p,
+            &s.library.cards,
+            s.phase == Phase::Running && s.network.active(),
+        );
+        let title_text = f.remove_title(&p.name);
+        Some(
+            popup_sized(
+                440.,
+                view()
+                    .gap_3()
+                    .child(title(title_text))
+                    .child(
+                        view()
+                            .gap_1()
+                            .child(if allowed {
+                                text(impact).text_size(px(TEXT_SMALL)).into_element()
+                            } else {
+                                warning(impact).into_element()
+                            })
+                            .child(subtle(f.remove_hint)),
+                    )
+                    .child(dialog_footer(vec![
+                        action(t().common.cancel, true, move || e.confirm.set(None)).into_element(),
+                        danger_action(f.remove_action, ready && allowed, move || {
+                            e.close();
+                            submit(Operation::Remove(target_id));
+                        })
+                        .test_id("library-remove-confirm")
+                        .into_element(),
+                    ])),
+                move || e.confirm.set(None),
+            )
+            .into_element(),
+        )
+    });
+
+    // Dedicated modal for managing subscription metadata, filters, and YAML patch.
+    let manage_modal = e
+        .id
+        .get()
+        .filter(|_| e.confirm.get().is_none() && e.hash.get().is_none() && !e.loading.get())
+        .and_then(|target_id| {
+            let p = s.library.cards.iter().find(|c| c.id == target_id)?;
+            let id = p.id;
+            let name = p.name.clone();
+            let remote = p.remote;
+            let has_patch = p.routes.patch.is_some();
+            let kind_label = if remote { f.remote } else { f.local };
+            let mut form = view()
+                .gap_3()
+                .child(view().flex_row().child(field(e.name, f.name)));
+            if remote {
+                let visible = e.revealed.get();
+                let icon_btn = |shape: &'static str, copy: bool| {
+                    icon_button(
+                        shape,
+                        32.,
+                        18.,
+                        true,
+                        false,
+                        false,
+                        String::new(),
+                        move || e.reveal(id, i, copy),
+                    )
+                };
+                form = form
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                text(visible.clone().unwrap_or_else(|| f.hidden_link.into()))
+                                    .flex_1()
+                                    .text_size(px(TEXT_CAPTION)),
+                            )
+                            .child(icon_btn(
+                                if visible.is_some() { EYE_OFF } else { EYE },
+                                false,
+                            ))
+                            .child(
+                                nsh_base::button()
+                                    .accessibility_label(t().common.copy)
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded(px(CONTROL_RADIUS))
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover({
+                                        let hover = hover_fill();
+                                        move |s| s.bg(hover)
+                                    })
+                                    .on_press(move || e.reveal(id, i, true))
+                                    .child(dynamic(move || {
+                                        feedback::copy_glyph(
+                                            COPY,
+                                            18.,
+                                            muted(),
+                                            i.feedback.is_copied("library-link"),
+                                        )
+                                    })),
+                            )
+                            .child(compact(f.qr_share, ready, move || {
+                                e.qr_svg.set(None);
+                                e.qr_confirm.set(Some(id));
+                            })),
+                    )
+                    .child(view().flex_row().child(masked_field(e.link, f.new_link)))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(subtle(f.keep_link_hint))
+                            .child(
+                                compact(f.save_local_copy, ready && !e.saving.get(), move || {
+                                    e.saving.set(true);
+                                    let base: String = name.chars().take(56).collect();
+                                    submit(Operation::SaveLocalCopy {
+                                        id,
+                                        name: f.local_copy_name(&base),
+                                    });
+                                })
+                                .test_id("library-save-local-copy"),
+                            ),
+                    )
+                    .child(view().flex_row().child(switch(
+                        f.auto_update,
+                        e.auto.get(),
+                        ready,
+                        move || e.auto.set(!e.auto.get_untracked()),
+                    )))
+                    .when(e.auto.get(), |v| {
+                        v.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(subtle(f.every))
+                                .child(field(e.interval, "60"))
+                                .child(subtle(f.minutes_update)),
+                        )
+                    })
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(subtle(f.fetch_via))
+                            .child(sliding_segmented(
+                                "library-fetch-via",
+                                [
+                                    (clashlite::subscriptions::FetchVia::Auto, f.fetch_auto),
+                                    (clashlite::subscriptions::FetchVia::Direct, f.fetch_direct),
+                                    (clashlite::subscriptions::FetchVia::Proxy, f.fetch_proxy),
+                                ]
+                                .into_iter()
+                                .map(|(mode, label)| {
+                                    SegmentSpec::new(label, e.via.get() == mode, ready, move || {
+                                        e.via.set(mode)
+                                    })
+                                })
+                                .collect(),
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(field(e.user_agent, f.user_agent_placeholder)),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(subtle(f.timeout_label))
+                            .child(field(e.timeout, "25"))
+                            .child(subtle(f.timeout_unit)),
+                    );
+            } else {
+                let pick_name = name.clone();
+                form = form.child(view().flex_row().child(action(
+                    f.replace_file,
+                    ready,
+                    move || pick(i.owner, Some((id, pick_name.clone()))),
+                )));
+            }
+            let patch_open = e.patch_open.get();
+            form = form
+                .child(view().flex_row().child(field(e.include, f.filter_include)))
+                .child(view().flex_row().child(field(e.exclude, f.filter_exclude)))
+                .child(view().flex_row().child(field(e.rename, f.filter_rename)))
+                .child(divider())
+                .child(
                     view()
                         .flex_row()
                         .items_center()
+                        .justify_between()
                         .gap_2()
-                        .child(subtle(f.every))
-                        .child(view().w(px(96.)).flex_row().child(field(e.interval, "60")))
-                        .child(subtle(f.minutes_update)),
-                ))
-            });
-    } else {
-        form = form.child(metric_well(
-            view()
+                        .child(subtle(if has_patch {
+                            f.patch_active
+                        } else {
+                            f.patch_label
+                        }))
+                        .child(compact(
+                            if patch_open {
+                                f.patch_hide
+                            } else {
+                                f.patch_edit
+                            },
+                            true,
+                            move || e.patch_open.set(!patch_open),
+                        )),
+                )
+                .when(patch_open, |v| v.child(subtle(f.patch_order)))
+                .when(patch_open, |v| {
+                    v.child(
+                        view()
+                            .h(px(140.))
+                            .rounded(px(CONTROL_RADIUS))
+                            .border_1()
+                            .border_color(edge())
+                            .overflow_hidden()
+                            .bg(control())
+                            .child(
+                                nsh_base::editor()
+                                    .accessibility_label(f.patch_label)
+                                    .language("yaml")
+                                    .tab_size(2u32)
+                                    .line_numbers(true)
+                                    .default_value(e.patch.get_untracked())
+                                    .on_change(move |v: &nsh_base::editor::EditorChange| {
+                                        e.patch.set(v.value.clone())
+                                    })
+                                    .size_full(),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(compact(f.patch_save, ready && !e.saving.get(), move || {
+                                let text = e.patch.get_untracked().to_string();
+                                e.saving.set(true);
+                                submit(Operation::Patch {
+                                    id,
+                                    patch: (!text.trim().is_empty()).then_some(text),
+                                });
+                            }))
+                            .when(has_patch, |v| {
+                                v.child(compact(
+                                    f.patch_clear,
+                                    ready && !e.saving.get(),
+                                    move || {
+                                        e.patch.set(SharedString::from(""));
+                                        e.saving.set(true);
+                                        submit(Operation::Patch { id, patch: None });
+                                    },
+                                ))
+                            }),
+                    )
+                });
+            let save_btn = dark_primary_action(
+                t().common.save,
+                ready && !e.loading.get() && !e.saving.get(),
+                move || {
+                    let value = if remote && e.auto.get_untracked() {
+                        e.interval.get_untracked()
+                    } else {
+                        String::new()
+                    };
+                    let Some(minutes) = interval(&value)
+                        .ok()
+                        .filter(|v| !(remote && e.auto.get_untracked() && v.is_none()))
+                    else {
+                        i.notify_warn(t().subscription.interval_range);
+                        e.notice.set(t().subscription.interval_range.into());
+                        return;
+                    };
+                    let link = e.link.get_untracked().trim().to_string();
+                    if !link.is_empty() && Source::Remote(link.clone()).validate().is_err() {
+                        i.notify_warn(t().subscription.invalid_link);
+                        e.notice.set(t().subscription.invalid_link.into());
+                        return;
+                    }
+                    let transform = clashlite::routing::NodeTransform {
+                        include: clashlite::routing::NodeTransform::parse_keywords(
+                            &e.include.get_untracked(),
+                        ),
+                        exclude: clashlite::routing::NodeTransform::parse_keywords(
+                            &e.exclude.get_untracked(),
+                        ),
+                        rename: clashlite::routing::NodeTransform::parse_renames(
+                            &e.rename.get_untracked(),
+                        ),
+                    };
+                    let user_agent = if remote {
+                        let raw = e.user_agent.get_untracked();
+                        match clashlite::subscriptions::sanitize_user_agent(Some(raw)) {
+                            Ok(ua) => ua,
+                            Err(err) => {
+                                i.notify_warn(err);
+                                e.notice.set(err.into());
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let timeout_secs = if remote {
+                        let raw = e.timeout.get_untracked();
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            match trimmed
+                                .parse::<u32>()
+                                .ok()
+                                .and_then(|n| {
+                                    clashlite::subscriptions::sanitize_timeout(Some(n)).ok()
+                                })
+                                .flatten()
+                            {
+                                Some(n) => Some(n),
+                                None => {
+                                    i.notify_warn(t().subscription.invalid_timeout);
+                                    e.notice.set(t().subscription.invalid_timeout.into());
+                                    return;
+                                }
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    e.saving.set(true);
+                    submit(Operation::Edit {
+                        id,
+                        name: e.name.get_untracked().trim().to_string(),
+                        interval: minutes,
+                        via: if remote {
+                            e.via.get_untracked()
+                        } else {
+                            clashlite::subscriptions::FetchVia::Auto
+                        },
+                        user_agent,
+                        timeout_secs,
+                        transform: Some(transform),
+                        source: (!link.is_empty()).then_some(Source::Remote(link)),
+                    });
+                    e.notice.set(String::new());
+                },
+            );
+            let footer = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .pt_2()
+                .child(danger_action(t().common.remove, ready, move || {
+                    e.confirm.set(Some(id))
+                }))
+                .child(compact(f.check_title, true, move || {
+                    let name = e.name.get_untracked();
+                    e.check.open_card(id, &name);
+                }))
+                .child(
+                    compact(f.history_title, true, move || {
+                        e.history.open(id, &e.name.get_untracked());
+                    })
+                    .test_id("history-open"),
+                )
+                .child(view().flex_1())
+                .child(action(t().common.cancel, true, move || e.close()))
+                .child(save_btn);
+            let modal_header = view()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_3()
-                .child(
-                    text(p.origin.clone())
-                        .flex_1()
-                        .number_of_lines(1)
-                        .text_size(px(TEXT_CAPTION))
-                        .text_color(rgb(muted())),
-                )
-                .child(action(f.replace_file, ready, move || {
-                    pick(i.owner, Some((id, name.clone())))
-                })),
-        ));
-    }
-    let remove_hover = danger_soft();
-    let remove_fg = danger_color();
-    let remove_btn = button()
-        .disabled(!ready)
-        .on_press(move || e.confirm.set(Some(id)))
-        .px(px(10.))
-        .h(px(BTN_H - 2.))
-        .items_center()
-        .justify_center()
-        .rounded(px(CONTROL_RADIUS - 1.))
-        .border_curve(BorderCurve::Continuous)
-        .text_color(rgb(remove_fg))
-        .text_size(px(TEXT_SMALL))
-        .transition()
-        .duration(MOTION_FAST)
-        .when(ready, |b| {
-            b.cursor_pointer()
-                .hover(move |s| s.bg(rgb(remove_hover)).text_color(rgb(remove_fg)))
-                .active(|s| s.opacity(PRESSED_OPACITY))
-        })
-        .when(!ready, |b| b.opacity(DISABLED_OPACITY))
-        .child(
-            text(t().common.remove)
-                .number_of_lines(1)
-                .font_weight(FontWeight::MEDIUM),
-        );
-    form = form
-        .when(!e.notice.get().is_empty(), |v| {
-            v.child(danger_banner(e.notice.get()))
-        })
-        .child(divider())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
                 .gap_2()
-                .child(remove_btn)
-                .child(view().flex_1())
-                .child(ghost_button(t().common.cancel, !saving, close))
-                .child(primary_action(
-                    t().common.save,
-                    ready && !e.loading.get() && !saving,
-                    move || {
-                        let value = if remote && e.auto.get_untracked() {
-                            e.interval.get_untracked()
-                        } else {
-                            String::new()
-                        };
-                        let Some(minutes) = interval(&value)
-                            .ok()
-                            .filter(|v| !(remote && e.auto.get_untracked() && v.is_none()))
-                        else {
-                            e.notice.set(t().subscription.interval_range.into());
-                            return;
-                        };
-                        let link = e.link.get_untracked().trim().to_string();
-                        e.saving.set(true);
-                        submit(Operation::Edit {
-                            id,
-                            name: e.name.get_untracked().trim().to_string(),
-                            interval: minutes,
-                            source: (!link.is_empty()).then_some(Source::Remote(link)),
-                        });
-                        e.notice.set(String::new());
-                    },
-                )),
-        );
-    modal_shell(460., None, !saving, close, form)
+                .child(
+                    view()
+                        .gap(px(2.))
+                        .child(title(p.name.clone()))
+                        .child(subtle(kind_label)),
+                );
+            Some(
+                modal_shell(
+                    580.,
+                    Some(if remote { 0.84 } else { 0.72 }),
+                    true,
+                    move || e.close(),
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .gap_3()
+                        .child(modal_header)
+                        .child(divider())
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .w_full()
+                                .scrollbar(true)
+                                .child(form.test_id("library-manage-form").pr_2()),
+                        )
+                        .when(!e.notice.get().is_empty(), |v| {
+                            v.child(warning(e.notice.get()))
+                        })
+                        .child(divider())
+                        .child(footer),
+                )
+                .into_element(),
+            )
+        });
+    let qr_modal = if let Some(svg_markup) = e.qr_svg.get() {
+        Some(
+            popup_sized(
+                380.,
+                view()
+                    .gap_3()
+                    .child(modal_header_close(f.qr_share_title, move || {
+                        e.qr_svg.set(None)
+                    }))
+                    .child(
+                        view().items_center().child(
+                            view()
+                                .p_3()
+                                .rounded(px(CONTROL_RADIUS))
+                                .bg(rgb(0xffffff))
+                                .child(
+                                    canvas(nsh_core::svg::drawing(&svg_markup).unwrap_or_default())
+                                        .w(px(220.))
+                                        .h(px(220.)),
+                                ),
+                        ),
+                    )
+                    .child(subtle(f.qr_share_hint)),
+                move || e.qr_svg.set(None),
+            )
+            .into_element(),
+        )
+    } else {
+        e.qr_confirm.get().map(|target_id| {
+            popup_sized(
+                420.,
+                view()
+                    .gap_3()
+                    .child(title(f.qr_share_title))
+                    .child(warning(f.qr_share_warning))
+                    .child(dialog_footer(vec![
+                        action(t().common.cancel, true, move || e.qr_confirm.set(None))
+                            .into_element(),
+                        dark_primary_action(f.qr_share_confirm, true, move || {
+                            e.qr_confirm.set(None);
+                            let (tx, rx) = async_channel::bounded(1);
+                            session::send(Message::ReadLink(target_id, tx));
+                            run_task(i.owner, async move {
+                                match rx.recv().await.ok().flatten() {
+                                    Some(url) => match clashlite::qr::encode_svg(&url) {
+                                        Ok(svg) => e.qr_svg.set(Some(svg)),
+                                        Err(err) => i.notify(err),
+                                    },
+                                    None => i.notify(t().files.link_unreadable),
+                                }
+                            });
+                        })
+                        .into_element(),
+                    ])),
+                move || e.qr_confirm.set(None),
+            )
+            .into_element()
+        })
+    };
+    out.child(grid)
+        .when_some(manage_modal, |v, m| v.child(m))
+        .when_some(remove_modal, |v, m| v.child(m))
+        .when_some(qr_modal, |v, m| v.child(m))
+        .when_some(e.check.modal(i, selected), |v, m| v.child(m))
+        .when_some(e.history.modal(ready), |v, m| v.child(m))
+        .when(open_document, |v| v.child(document(e, ready)))
+        .when_some(legacy(i), |v, card| v.child(view().pt_4().child(card)))
 }
-pub(in crate::ui) fn profile_columns(width: usize) -> usize {
-    ((width + 12) / 326).max(1)
+
+#[test]
+fn refresh_spinner_tracks_only_the_requested_card() {
+    #[component]
+    fn RefreshPreview() -> impl IntoElement {
+        let busy = signal(Some(2_u64));
+        view()
+            .child(dynamic(move || {
+                let id = busy.get();
+                view()
+                    .child(card_refresh_button(id.is_none(), id, 1))
+                    .child(card_refresh_button(id.is_none(), id, 2).test_id("remote"))
+            }))
+            .child(action("next", true, move || busy.set(Some(1))))
+            .child(action("done", true, move || busy.set(None)))
+    }
+    let config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<RefreshPreview>());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    let timeout = std::time::Duration::from_secs(2);
+    app.wait_for("id:library-spinner-2").unwrap();
+    assert!(app.press("id:remote").is_err());
+    app.press("next").unwrap();
+    app.wait_for("id:library-spinner-1").unwrap();
+    app.wait_for_gone("id:library-spinner-2", timeout).unwrap();
+    app.press("done").unwrap();
+    app.wait_for_gone("id:library-spinner-1", timeout).unwrap();
+    app.wait_for("id:remote").unwrap();
 }
+
+#[test]
+fn manage_reloads_profile_options_and_escape_dismisses_qr_first() {
+    use clashlite::subscriptions::{Card, FetchVia};
+    #[component]
+    fn ManagePreview() -> impl IntoElement {
+        let mut card = Card {
+            id: 11,
+            name: "demo".into(),
+            draft: None,
+            missing_targets: Vec::new(),
+            origin: "example.invalid".into(),
+            local: None,
+            active: false,
+            updated: 0,
+            remote: true,
+            nodes: None,
+            usage: None,
+            routes: Default::default(),
+            interval: None,
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
+        };
+        let other = card.clone();
+        card.id = 12;
+        card.via = FetchVia::Direct;
+        card.routes.transform.include = vec!["HK".into()];
+        card.routes.transform.exclude = vec!["expired".into()];
+        card.routes.transform.rename = vec![("old".into(), "new".into())];
+        card.routes.patch = Some("ipv6: true".into());
+        let e = Editor::new();
+        e.manage_card(&card);
+        assert_eq!(e.via.get_untracked(), FetchVia::Direct);
+        assert_eq!(e.include.get_untracked(), "HK");
+        assert_eq!(e.exclude.get_untracked(), "expired");
+        assert!(e.rename.get_untracked().contains("new"));
+        assert_eq!(e.patch.get_untracked().as_str(), "ipv6: true");
+        e.qr_confirm.set(Some(12));
+        e.dismiss();
+        assert!(e.qr_confirm.get_untracked().is_none());
+        assert_eq!(e.id.get_untracked(), Some(12));
+        e.manage_card(&other);
+        assert_eq!(e.via.get_untracked(), FetchVia::Auto);
+        assert!(e.include.get_untracked().is_empty());
+        assert!(e.exclude.get_untracked().is_empty());
+        assert!(e.rename.get_untracked().is_empty());
+        assert!(e.patch.get_untracked().is_empty());
+        text("managed")
+    }
+    let config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ManagePreview>());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("managed").unwrap();
+}
+
 #[test]
 fn profile_grid_tracks_content_width() {
     assert_eq!(
@@ -900,8 +1451,57 @@ fn profile_grid_tracks_content_width() {
     );
 }
 #[test]
+fn quota_view_classifies_full_near_limit_expired_and_limited() {
+    use clashlite::subscriptions::Usage;
+    let now = 1_700_000_000;
+    let normal = QuotaView::from_usage(
+        Some(Usage {
+            upload: 20,
+            download: 40,
+            total: 100,
+            expire: Some(now + 86400 * 10),
+        }),
+        now,
+    );
+    assert_eq!(normal.percent, 60);
+    assert_eq!(normal.remain, 40);
+    assert!(!normal.near_limit);
+    assert!(!normal.expired);
+    assert!(normal.has_details());
+
+    let near = QuotaView::from_usage(
+        Some(Usage {
+            upload: 10,
+            download: 82,
+            total: 100,
+            expire: Some(now - 86400),
+        }),
+        now,
+    );
+    assert_eq!(near.percent, 92);
+    assert!(near.near_limit);
+    assert!(near.expired);
+
+    let expiry_only = QuotaView::from_usage(
+        Some(Usage {
+            upload: 0,
+            download: 0,
+            total: 0,
+            expire: Some(now + 86400),
+        }),
+        now,
+    );
+    assert_eq!(expiry_only.total, 0);
+    assert!(expiry_only.expiry_date.is_some());
+    assert!(expiry_only.has_details());
+
+    let empty = QuotaView::from_usage(None, now);
+    assert!(!empty.has_details());
+}
+
+#[test]
 fn usage_and_expiry_text() {
-    use crate::subscriptions::Usage;
+    use clashlite::subscriptions::Usage;
     let u = Usage {
         upload: 512 * 1048576,
         download: 512 * 1048576,
@@ -927,20 +1527,92 @@ fn interval_bounds() {
     assert!(interval("0").is_err());
     assert!(interval("10081").is_err());
 }
+
 #[test]
-fn provider_only_and_hybrid_node_summaries_never_report_zero_nodes() {
+fn removal_hint_names_the_consequence_and_the_last_card_rule() {
+    use clashlite::subscriptions::{Card, FetchVia};
     let f = &t().files;
-    assert_eq!(format_card_counts(None, 0, None), None);
-    assert_eq!(format_card_counts(Some(12), 0, None), Some(f.nodes(12)));
-    assert_eq!(format_card_counts(Some(0), 3, None), Some(f.providers(3)));
-    assert_eq!(format_card_counts(None, 3, None), Some(f.providers(3)));
+    let mut a = Card {
+        id: 1,
+        name: "alpha".into(),
+        draft: None,
+        missing_targets: Vec::new(),
+        origin: "example.invalid".into(),
+        local: None,
+        active: true,
+        updated: 0,
+        remote: true,
+        nodes: None,
+        usage: None,
+        routes: Default::default(),
+        interval: None,
+        via: FetchVia::Auto,
+        user_agent: None,
+        timeout_secs: None,
+    };
+    let mut b = a.clone();
+    b.id = 2;
+    b.name = "beta".into();
+    b.active = false;
+    let cards = vec![a.clone(), b.clone()];
     assert_eq!(
-        format_card_counts(Some(2), 3, None),
-        Some(f.nodes_and_providers(2, 3))
+        remove_hint(&a, &cards, true),
+        (f.remove_replaces_active("beta"), true)
     );
     assert_eq!(
-        format_card_counts(Some(0), 3, Some(48)),
-        Some(f.nodes_and_providers(48, 3))
+        remove_hint(&b, &cards, true),
+        (f.remove_keeps_active.into(), true)
     );
-    assert_eq!(format_card_counts(Some(2), 0, Some(48)), Some(f.nodes(48)));
+    // An enabled card that is not the first one is still replaced by the first left.
+    assert_eq!(
+        remove_hint(&a, &[b.clone(), a.clone()], false).0,
+        f.remove_replaces_active("beta")
+    );
+    a.active = false;
+    assert_eq!(
+        remove_hint(&a, &[a.clone()], false),
+        (f.remove_last_stopped.into(), true)
+    );
+    assert_eq!(
+        remove_hint(&a, &[a.clone()], true),
+        (f.remove_last_running.into(), false)
+    );
+}
+
+#[test]
+fn an_import_clears_only_its_own_text_and_only_after_its_own_answer() {
+    #[component]
+    fn ImportPreview() -> impl IntoElement {
+        let e = Editor::new();
+        let url = signal("https://example.invalid/a".to_owned());
+        let mut status = clashlite::service::Status::default();
+        // An answer that was already there when the text was sent changes nothing.
+        e.importing
+            .set(Some(("https://example.invalid/a".into(), 3)));
+        status.library.result = Some(Ok("saved".into()));
+        e.complete(url, &status, 3);
+        assert!(e.importing.get_untracked().is_some());
+        assert_eq!(url.get_untracked(), "https://example.invalid/a");
+        // A failed import keeps its text for correcting.
+        status.library.result = Some(Err("invalid".into()));
+        e.complete(url, &status, 4);
+        assert!(e.importing.get_untracked().is_none());
+        assert_eq!(url.get_untracked(), "https://example.invalid/a");
+        // The answer to text that was replaced meanwhile leaves the newer text alone.
+        e.importing
+            .set(Some(("https://example.invalid/a".into(), 4)));
+        url.set("https://example.invalid/b".into());
+        status.library.result = Some(Ok("saved".into()));
+        e.complete(url, &status, 5);
+        assert_eq!(url.get_untracked(), "https://example.invalid/b");
+        // The answer to the text still in the field clears it.
+        e.importing
+            .set(Some(("https://example.invalid/b".into(), 5)));
+        e.complete(url, &status, 6);
+        assert_eq!(url.get_untracked(), "");
+        text("imported")
+    }
+    let config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ImportPreview>());
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("imported").unwrap();
 }

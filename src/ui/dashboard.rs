@@ -1,17 +1,7 @@
 use super::*;
-use crate::ipinfo::Route;
-use crate::preferences::Dashboard;
-use crate::service::Status;
-
-const LOADER_ICON: &str = include_str!("../../assets/ui/loader-circle.svg");
-
-fn exit_delay_color(ms: u64) -> u32 {
-    match ms {
-        1..=149 => mint(),
-        150..=399 => warn_color(),
-        _ => tone(0xd98080, 0xb84c54),
-    }
-}
+use clashlite::ipinfo::Route;
+use clashlite::preferences::{Dashboard, ProxySwitchStyle};
+use clashlite::service::Status;
 
 pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl IntoElement {
     let close = move || state.set(None);
@@ -20,13 +10,13 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
         session::send(Message::Set(Change::Dashboard(layout)));
     };
     let d = &t().dashboard;
-    let mut switches = view().gap_1();
+    let mut options = view()
+        .test_id("card-options")
+        .child(title(d.customize))
+        .child(subtle(d.customize_hint));
     macro_rules! option {
-        ($label:expr,$key:ident,$divided:expr) => {
-            if $divided {
-                switches = switches.child(divider());
-            }
-            switches = switches.child(setting_switch($label, draft.$key, true, move || {
+        ($label:expr,$key:ident) => {
+            options = options.child(setting_switch($label, draft.$key, true, move || {
                 if let Some(mut layout) = state.get_untracked() {
                     layout.$key = !layout.$key;
                     save(layout);
@@ -34,22 +24,41 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
             }));
         };
     }
-    option!(d.traffic, traffic, false);
-    option!(d.groups, groups, true);
-    option!(d.subscription, subscription, true);
-    option!(d.ip, ip, true);
-    option!(d.sites, sites, true);
-    option!(d.protection, protection, true);
-    let options = view()
-        .test_id("card-options")
-        .gap_3()
-        .child(
-            view()
-                .gap_1()
-                .child(title(d.customize))
-                .child(subtle(d.customize_hint)),
-        )
-        .child(metric_well(switches));
+    option!(d.traffic, traffic);
+    option!(d.ip, ip);
+    option!(d.subscription, subscription);
+    option!(d.groups, groups);
+    option!(d.sites, sites);
+    let styles = [
+        (ProxySwitchStyle::Standard, d.proxy_switch_standard),
+        (ProxySwitchStyle::Compact, d.proxy_switch_compact),
+        (ProxySwitchStyle::Detailed, d.proxy_switch_detailed),
+    ]
+    .into_iter()
+    .map(|(style, label)| {
+        SegmentSpec::new(label, draft.proxy_switch_style == style, true, move || {
+            if let Some(mut layout) = state.get_untracked() {
+                layout.proxy_switch_style = style;
+                save(layout);
+            }
+        })
+    })
+    .collect();
+    options = options.child(
+        view()
+            .gap_2()
+            .pt_2()
+            .child(
+                text(d.proxy_switch_style)
+                    .text_size(px(TEXT_SMALL))
+                    .font_weight(crate::ui::components::weight_semibold()),
+            )
+            .child(home_segmented(
+                "dashboard-switch-style",
+                SegmentSize::Default,
+                styles,
+            )),
+    );
     modal_shell(
         420.,
         None,
@@ -58,12 +67,9 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
         options.child(
             view()
                 .flex_row()
-                .items_center()
                 .gap_2()
-                .pt_1()
-                .child(ghost_button(d.reset, true, move || {
-                    save(Dashboard::default())
-                }))
+                .pt_3()
+                .child(action(d.reset, true, move || save(Dashboard::default())))
                 .child(view().flex_1())
                 .child(primary_action(t().common.close, true, close)),
         ),
@@ -74,660 +80,562 @@ pub(super) fn rate(value: u64) -> String {
     if value < 1024 {
         format!("{value} B/s")
     } else {
-        crate::bandwidth::speed(value)
+        clashlite::bandwidth::speed(value)
     }
 }
 
-/// Header, left-aligned hero download/upload KPIs, recessed sparkline well with
-/// peak scale guide, and a recessed today/month cumulative summary bar.
-fn traffic(page: Signal<Page>, i: Inputs, s: &session::HomeTraffic) -> View {
+/// Splits a formatted rate like `"8.42 MiB/s"` into `("8.42", "MiB/s")` for split-size display.
+fn split_metric(formatted: String) -> (String, String) {
+    match formatted.split_once(' ') {
+        Some((num, unit)) => (num.to_owned(), unit.to_owned()),
+        None => (formatted, String::new()),
+    }
+}
+
+/// Lightweight borderless accent link used in dashboard card headers.
+fn link_action(
+    label: impl Into<String>,
+    enabled: bool,
+    with_chevron: bool,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let label = label.into();
+    button()
+        .disabled(!enabled)
+        .on_press(press)
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .px(px(4.))
+        .py(px(2.))
+        .rounded(px(CHIP_RADIUS))
+        .text_size(px(TEXT_SMALL))
+        .text_color(if enabled { accent() } else { muted() })
+        .when(enabled, |b| pressable(b).hover(|s| s.opacity(0.8)))
+        .when(!enabled, |b| b.opacity(DISABLED_OPACITY))
+        .child(
+            text(label)
+                .number_of_lines(1)
+                .font_weight(FontWeight::MEDIUM),
+        )
+        .when(with_chevron, |b| {
+            b.child(text("›").font_weight(FontWeight::MEDIUM))
+        })
+}
+
+/// The chart sits beside the stacked live download/upload readouts, with today
+/// and month totals aligned on a single footer strip below a hairline divider.
+/// Only the live rate text, totals strip, and chart canvas update on 1-second
+/// ticks; the header, window selector, labels, and divider stay mounted, and
+/// identical idle frames skip canvas repaints completely. Without samples the
+/// chart keeps its size and shows only its grid, so arriving data changes no
+/// layout.
+fn traffic(i: Inputs) -> View {
+    let window = i.traffic_window;
+    let initial = session::home_traffic();
+    let totals = signal(Totals::of(&initial.traffic));
+    let chart_drawing = signal_with(
+        None::<nsh_core::canvas::Drawing>,
+        nsh_core::element::reactive::SignalEquals::Never,
+    );
+    let last_chart_key = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(bool, u32, usize, usize, bool)>,
+    ));
+    let last_chart_key_eff = last_chart_key.clone();
+    effect(move || {
+        let _ = i.home_tick.get();
+        let is_dark = dark();
+        let secs = window.get();
+        let s = session::home_traffic();
+        totals.set(Totals::of(&s.traffic));
+        let visible = secs.max(1) + 1;
+        let visible_len = s.samples.len().min(visible);
+        let all_zero = s
+            .samples
+            .iter()
+            .rev()
+            .take(visible)
+            .all(|&(d, u)| d == 0 && u == 0);
+        let accent_rgb = accent_hex();
+        let cur_key = (is_dark, accent_rgb, secs, visible_len, all_zero);
+        {
+            let mut prev = last_chart_key_eff.borrow_mut();
+            // Without samples the chart is only its grid and baseline, and once
+            // the visible window is full of idle zero samples it is flat. Both
+            // stay pixel-identical under the same theme and accent, so later
+            // idle ticks skip redrawing to keep idle CPU and GPU churn at 0.
+            let idle = visible_len == 0 || (all_zero && visible_len == visible);
+            if idle && *prev == Some(cur_key) {
+                return;
+            }
+            *prev = Some(cur_key);
+        }
+        chart_drawing.set(Some(traffic_drawing(
+            &s.samples,
+            secs,
+            edge_hex(),
+            accent_rgb,
+            mint_hex(),
+        )));
+    });
+    let chart = view()
+        .test_id("home-traffic-chart")
+        .w_full()
+        .h(px(CHART_HEIGHT))
+        .child(dynamic(move || match chart_drawing.get() {
+            // Before the first tick the chart already sits in place, grid only.
+            None => canvas(traffic_drawing(
+                &Default::default(),
+                window.get_untracked(),
+                edge_hex(),
+                accent_hex(),
+                mint_hex(),
+            ))
+            .w_full()
+            .h_full()
+            .into_element(),
+            Some(drawing) => canvas(drawing).w_full().h_full().into_element(),
+        }));
     let d = &t().dashboard;
-    let legend = |color: u32, label: &str| {
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(5.))
-            .child(status_dot(color, 6.))
-            .child(
-                text(label.to_owned())
-                    .text_size(px(11.5))
-                    .text_color(rgb(muted())),
-            )
-    };
-    let peak = s
-        .samples
-        .iter()
-        .map(|(down, up)| (*down).max(*up))
-        .max()
-        .unwrap_or(0);
-    let chart_body: AnyElement = if s.samples.is_empty() {
-        view()
-            .relative()
-            .w_full()
-            .h(px(CHART_HEIGHT))
-            .items_center()
-            .justify_center()
-            .child(
-                view()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(CHART_HEIGHT * 0.5))
-                    .h(px(1.))
-                    .bg(hairline()),
-            )
-            .child(
-                view()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(1.))
-                    .bg(well_edge()),
-            )
-            .child(subtle(d.waiting))
-            .into_element()
-    } else {
-        let plot = traffic_plot(&s.samples, edge(), accent(), upload_tint());
-        // Live frames rarely repeat. Use the same SVG drawing without retaining
-        // each plot in the shared image cache.
-        view()
-            .relative()
-            .w_full()
-            .h(px(CHART_HEIGHT))
-            .child(
-                canvas(nsh_core::svg::drawing(&plot).unwrap_or_default())
-                    .w_full()
-                    .h(px(CHART_HEIGHT)),
-            )
-            .child(
-                view()
-                    .absolute()
-                    .top(px(0.))
-                    .right(px(0.))
-                    .pointer_events(PointerEvents::None)
-                    .child(
-                        text(rate(peak))
-                            .tabular_nums()
-                            .text_size(px(10.5))
-                            .text_color(rgb(faint())),
-                    ),
-            )
-            .when(peak > 0, |v| {
-                v.child(
-                    view()
-                        .absolute()
-                        .top(px(CHART_HEIGHT * 0.5 - 15.))
-                        .right(px(0.))
-                        .pointer_events(PointerEvents::None)
-                        .child(
-                            text(rate(peak / 2))
-                                .tabular_nums()
-                                .text_size(px(10.5))
-                                .text_color(rgb(faint())),
-                        ),
-                )
-            })
-            .into_element()
-    };
-    let axis = |label: String| {
-        text(label)
-            .tabular_nums()
-            .text_size(px(11.))
-            .text_color(rgb(faint()))
-    };
-    let chart_well = metric_well(
-        view().gap(px(6.)).child(chart_body).child(
+    let axis = |label: String| text(label).text_size(px(TEXT_CAPTION)).text_color(muted());
+    let plot = view()
+        .flex_1()
+        .min_w(px(180.))
+        .gap_2()
+        .child(chart)
+        .child(dynamic(move || {
+            let d = &t().dashboard;
+            let secs = window.get();
             view()
                 .flex_row()
                 .justify_between()
-                .child(axis(d.ago(CHART_SECONDS)))
-                .child(axis(d.ago(CHART_SECONDS / 2)))
-                .child(axis(d.now.into())),
-        ),
-    );
-    let live_kpi = |label: &'static str, value: Option<u64>, dot_color: u32| {
+                .child(axis(d.ago(secs)))
+                .child(axis(d.ago(secs / 2)))
+                .child(axis(d.now.into()))
+        }));
+    let live_metric =
+        |arrow: &'static str, label: &'static str, down: bool, color: AdaptiveColor| {
+            view()
+                .gap(px(2.))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(symbol(arrow, 12., color))
+                        .child(
+                            text(label)
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_CAPTION))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let value = i.live_rate.get().map(|r| if down { r.down } else { r.up });
+                    let (num, unit) = value
+                        .map(|v| split_metric(rate(v)))
+                        .unwrap_or_else(|| ("—".into(), String::new()));
+                    view()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(4.))
+                        .child(
+                            text(num)
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_PAGE))
+                                .font_weight(crate::ui::components::weight_bold())
+                                .text_color(if value.is_some() { ink() } else { muted() }),
+                        )
+                        .when(!unit.is_empty(), |v| {
+                            v.child(
+                                text(unit)
+                                    .number_of_lines(1)
+                                    .pb(px(2.))
+                                    .text_size(px(TEXT_CAPTION))
+                                    .text_color(muted()),
+                            )
+                        })
+                }))
+        };
+    let rates = view()
+        .w(px(138.))
+        .flex_shrink(0.)
+        .gap_3()
+        .child(live_metric(ARROW_DOWN, d.live_down, true, accent()))
+        .child(live_metric(ARROW_UP, d.live_up, false, mint()));
+    let period_metric = |arrow: &'static str, color: AdaptiveColor, value: Option<u64>| {
+        let missing = value.is_none();
         view()
-            .flex_1()
-            .min_w(px(110.))
-            .gap(px(2.))
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(symbol(arrow, 12., color))
             .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(status_dot(dot_color, 7.))
-                    .child(
-                        text(label)
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(muted())),
-                    ),
-            )
-            .child(
-                text(value.map_or("—".into(), rate))
-                    .tabular_nums()
+                text(value.map_or_else(|| "—".into(), bytes))
                     .number_of_lines(1)
-                    .text_size(px(19.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(if value.is_some() { ink() } else { faint() })),
+                    .text_size(px(TEXT_SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    // A total the service has not computed is unknown, not zero.
+                    .when(missing, |t| t.text_color(muted())),
             )
     };
-    let kpis = view()
-        .flex_row()
-        .items_center()
-        .gap_4()
-        .child(live_kpi(d.live_down, s.rate.map(|r| r.down), accent()))
-        .child(view().w(px(1.)).h(px(32.)).bg(hairline()))
-        .child(live_kpi(d.live_up, s.rate.map(|r| r.up), upload_tint()));
-
-    let total_cell = |label: &'static str, pair: (u64, u64)| {
+    let period_inline = move |label: &'static str, totals: Option<(u64, u64)>| {
         view()
-            .flex_1()
-            .min_w(px(140.))
-            .gap(px(2.))
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
             .child(
                 text(label)
                     .number_of_lines(1)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(muted())),
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(muted()),
             )
-            .child(totals_compact(pair))
+            .child(period_metric(ARROW_DOWN, accent(), totals.map(|t| t.0)))
+            .child(period_metric(ARROW_UP, mint(), totals.map(|t| t.1)))
     };
-    let summary_bar = metric_well(
+    let strip = dynamic(move || {
+        let d = &t().dashboard;
+        let totals = totals.get();
+        // `None` until the service has computed a summary.
+        let known = totals.computed.then_some((totals.today, totals.month));
         view()
+            .test_id("home-traffic-summary")
             .flex_row()
             .flex_wrap()
             .items_center()
+            .justify_between()
             .gap_3()
-            .child(total_cell(d.today, s.traffic.today))
-            .child(view().w(px(1.)).h(px(26.)).bg(hairline()))
-            .child(total_cell(d.month, s.traffic.month)),
-    );
-
-    let history_btn = ghost_button(d.history_entry, true, move || {
-        i.test_view.set(3);
-        navigate(page, Page::Test);
-    })
-    .flex_row()
-    .items_center()
-    .gap(px(2.))
-    .px_2()
-    .h(px(26.))
-    .child(chevron(false));
-
+            .child(period_inline(d.today, known.map(|t| t.0)))
+            .child(period_inline(d.month, known.map(|t| t.1)))
+    });
+    let window_tabs = dynamic(move || {
+        let d = &t().dashboard;
+        let secs = window.get();
+        home_segmented(
+            "home-traffic-window",
+            SegmentSize::Default,
+            [(60usize, d.window_1m), (300usize, d.window_5m)]
+                .into_iter()
+                .map(|(w, label)| SegmentSpec::new(label, secs == w, true, move || window.set(w)))
+                .collect(),
+        )
+    });
     let header = view()
         .flex_row()
-        .items_center()
         .flex_wrap()
-        .gap_2()
+        .items_center()
+        .gap_3()
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(title(d.traffic))
-                .when(!s.samples.is_empty(), |v| {
-                    v.child(
-                        text(d.samples(s.samples.len()))
-                            .tabular_nums()
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(faint())),
-                    )
-                }),
+            title_link(d.traffic, move || i.traffic_history.set(true))
+                .test_id("home-traffic-title"),
         )
         .child(view().flex_1())
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(legend(accent(), d.download))
-                .child(legend(upload_tint(), d.upload))
-                .child(history_btn),
-        );
-
+        .child(window_tabs);
     view()
         .gap_3()
         .child(header)
-        .child(kpis)
-        .child(chart_well)
-        .child(summary_bar)
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_4()
+                .child(rates)
+                .child(plot),
+        )
+        .child(divider())
+        .child(strip)
 }
 
-const CHART_HEIGHT: f32 = 96.;
-/// The chart keeps 61 one-second samples.
-const CHART_SECONDS: usize = 60;
+const CHART_HEIGHT: f32 = 112.;
+
+/// Today's and this month's totals, and whether the service has computed them.
+#[derive(Clone, Copy, PartialEq)]
+struct Totals {
+    today: (u64, u64),
+    month: (u64, u64),
+    computed: bool,
+}
+
+impl Totals {
+    fn of(summary: &clashlite::traffic::Summary) -> Self {
+        Self {
+            today: summary.today,
+            month: summary.month,
+            computed: summary.is_computed(),
+        }
+    }
+}
 /// Content width at which the summary grid gets two columns.
 // Keep the 2-column switch below the 860px auto-collapse width band
-// (~630px expanded <-> ~753px collapsed) so the bottom cards don't jump
-// between 1 column and 2-column rows mid-collapse.
+// (~630px expanded <-> ~753px collapsed) so the four bottom cards don't jump
+// between 1 column and 2x2 mid-collapse.
 pub(super) const TWO_COLUMNS: usize = 520;
 
 pub(super) fn is_two_columns(width: usize) -> bool {
     width >= TWO_COLUMNS
 }
 
-/// Compact downloaded and uploaded bytes over one period for the recessed telemetry strip.
-fn totals_compact((down, up): (u64, u64)) -> AnyElement {
-    let amount = |arrow: &'static str, value: u64, color: u32| {
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(2.))
-            .child(symbol(arrow, 12., color))
-            .child(
-                text(bytes(value))
-                    .tabular_nums()
-                    .number_of_lines(1)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ink())),
-            )
-    };
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(amount(ARROW_DOWN, down, accent()))
-        .child(amount(ARROW_UP, up, upload_tint()))
-        .into_element()
-}
-
 /// The last 30 days of traffic recorded on this device.
-pub(super) fn history(s: &Status) -> impl IntoElement + use<> {
+fn history(s: &session::HomeTraffic, toggle_history: AnyElement) -> impl IntoElement + use<> {
     let d = &t().dashboard;
     let days = &s.traffic.days;
     let total = days
         .iter()
         .fold((0u64, 0u64), |a, (_, down, up)| (a.0 + down, a.1 + up));
-    let peak = days
-        .iter()
-        .map(|(_, down, up)| (*down).max(*up))
-        .max()
-        .unwrap_or(0);
     let label = |day: i64| {
-        let (_, m, d) = crate::logs::civil(day);
+        let (_, m, d) = clashlite::logs::civil(day);
         format!("{m}/{d}")
     };
-    let plot = history_plot(days, edge(), accent(), upload_tint());
-    card(
-        view()
-            .gap_3()
-            .child(section_header(
-                d.history_title,
-                Some(d.history_total(bytes(total.0), bytes(total.1))),
-                None,
-            ))
-            .child(metric_well(
-                view()
-                    .gap_2()
-                    .child(
-                        view()
-                            .relative()
-                            .h(px(96.))
-                            .items_center()
-                            .justify_center()
-                            .when(total != (0, 0), |v| {
-                                v.child(
-                                    svg(nsh_core::element::ImageSrc::svg_markup(&plot))
-                                        .w_full()
-                                        .h(px(96.)),
-                                )
-                                .child(
-                                    view()
-                                        .absolute()
-                                        .top(px(0.))
-                                        .right(px(0.))
-                                        .pointer_events(PointerEvents::None)
-                                        .child(
-                                            text(bytes(peak))
-                                                .tabular_nums()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(faint())),
-                                        ),
-                                )
-                            })
-                            .when(total == (0, 0), |v| v.child(subtle(d.history_empty))),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .justify_between()
-                            .child(
-                                text(days.first().map_or(String::new(), |d| label(d.0)))
-                                    .tabular_nums()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(faint())),
-                            )
-                            .child(
-                                text(d.history_hint)
-                                    .text_size(px(11.))
-                                    .text_color(rgb(faint())),
-                            )
-                            .child(
-                                text(days.last().map_or(String::new(), |d| label(d.0)))
-                                    .tabular_nums()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(faint())),
-                            ),
-                    ),
-            )),
-    )
-}
-
-fn card_icon(id: Page) -> impl IntoElement {
-    let color = accent();
+    let plot =
+        (total != (0, 0)).then(|| history_drawing(days, edge_hex(), accent_hex(), mint_hex()));
     view()
-        .flex_shrink_0()
-        .w(px(26.))
-        .h(px(26.))
-        .rounded(px(8.))
-        .border_curve(BorderCurve::Continuous)
-        .bg(tone_rgba(alpha(color, 0x1a), alpha(color, 0x12)))
-        .border_1()
-        .border_color(tone_rgba(alpha(color, 0x28), alpha(color, 0x1e)))
-        .items_center()
-        .justify_center()
-        .text_color(rgb(color))
-        .child(glyph(id))
+        .gap_3()
+        .child(section_header(
+            d.history_title,
+            Some(d.history_total(bytes(total.0), bytes(total.1))),
+            Some(toggle_history),
+        ))
+        .child(
+            view()
+                .h(px(96.))
+                .items_center()
+                .justify_center()
+                .when_some(plot, |v, drawing| {
+                    v.child(canvas(drawing).w_full().h(px(96.)))
+                })
+                .when(total == (0, 0), |v| v.child(subtle(d.history_empty))),
+        )
+        .child(
+            view()
+                .flex_row()
+                .justify_between()
+                .child(subtle(days.first().map_or(String::new(), |d| label(d.0))))
+                .child(subtle(d.history_hint))
+                .child(subtle(days.last().map_or(String::new(), |d| label(d.0)))),
+        )
 }
 
-fn heading(page: Signal<Page>, id: Page, label: &'static str) -> impl IntoElement {
-    button()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .cursor_pointer()
-        .on_press(move || navigate(page, id))
-        .hover(|v| v.opacity(PRESSED_OPACITY))
-        .child(card_icon(id))
-        .child(title(label))
-        .child(view().flex_1())
-        .child(chevron(false))
-}
-
-fn static_heading(id: Page, label: &'static str) -> impl IntoElement {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(card_icon(id))
-        .child(title(label))
-}
-
-fn quota_bar(ratio: f32, fill: u32, has_used: bool) -> View {
-    view()
-        .h(px(6.))
-        .w_full()
-        .rounded(px(PILL_RADIUS))
-        .bg(tone_rgba(alpha(0xffffff, 0x0b), alpha(0x0f172a, 0x0c)))
-        .overflow_hidden()
-        .when(has_used, |v| {
-            v.child(
-                view()
-                    .h(px(6.))
-                    .min_w(px(4.))
-                    .w(relative(ratio))
-                    .rounded(px(PILL_RADIUS))
-                    .bg(rgb(fill)),
-            )
-        })
-}
-
-fn expiry_badge(expire: u64, now: u64) -> (String, u32) {
-    let f = &t().files;
-    let (y, m, d) = crate::logs::civil((expire / 86400) as i64);
-    let date = format!("{y}-{m:02}-{d:02}");
-    if expire <= now {
-        (f.expired(date), danger_color())
-    } else {
-        (f.expires(date), muted())
+/// 36-segment radial ring drawn directly as canvas ops for subscription quota progress.
+pub(in crate::ui) fn usage_ring_drawing(
+    percent: u8,
+    active_rgb: u32,
+    track_rgb: u32,
+) -> nsh_core::canvas::Drawing {
+    use nsh_core::canvas::{CanvasOp, LineCap, Num, Paint, PathOp};
+    use std::sync::Arc;
+    let total_ticks = 36usize;
+    let lit = ((f32::from(percent) / 100. * total_ticks as f32).round() as usize).min(total_ticks);
+    let mut drawing = view_box_drawing(88., 88., false);
+    drawing.ops.push(CanvasOp::LineWidth(Num::Const(2.4)));
+    drawing.ops.push(CanvasOp::LineCap(LineCap::Round));
+    let (cx, cy, r_in, r_out) = (44.0_f32, 44.0_f32, 31.0_f32, 40.0_f32);
+    let mut active_ops = Vec::with_capacity(lit * 2);
+    let mut track_ops = Vec::with_capacity((total_ticks - lit) * 2);
+    for idx in 0..total_ticks {
+        let angle =
+            (idx as f32 / total_ticks as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let (sin, cos) = angle.sin_cos();
+        let x1 = cx + r_in * cos;
+        let y1 = cy + r_in * sin;
+        let x2 = cx + r_out * cos;
+        let y2 = cy + r_out * sin;
+        let target = if idx < lit {
+            &mut active_ops
+        } else {
+            &mut track_ops
+        };
+        target.push(PathOp::MoveTo(Num::Const(x1), Num::Const(y1)));
+        target.push(PathOp::LineTo(Num::Const(x2), Num::Const(y2)));
     }
+    if !active_ops.is_empty() {
+        drawing
+            .ops
+            .push(CanvasOp::StrokeStyle(Paint::Color(color_rgba(
+                active_rgb, 0.92,
+            ))));
+        drawing
+            .ops
+            .push(CanvasOp::Stroke(Some(Arc::from(active_ops))));
+    }
+    if !track_ops.is_empty() {
+        drawing
+            .ops
+            .push(CanvasOp::StrokeStyle(Paint::Color(color_rgba(
+                track_rgb, 0.72,
+            ))));
+        drawing
+            .ops
+            .push(CanvasOp::Stroke(Some(Arc::from(track_ops))));
+    }
+    drawing
 }
 
 fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
     let current = s.library.cards.iter().find(|c| c.active);
-    let ready = !s.library.busy && s.phase != Phase::Starting;
     let d = &t().dashboard;
     let name = if s.yaml.is_empty() {
         d.not_imported.to_string()
     } else {
         s.yaml.clone()
     };
-
-    let mut header =
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                view()
-                    .flex_1()
-                    .child(heading(page, Page::Files, d.subscription)),
-            );
-    if let Some(c) = current {
-        let id = c.id;
-        header = header.child(task_action(
-            t().common.update,
-            ready,
-            s.library.busy,
-            false,
-            move || session::send(Message::Subscription(Operation::Update(id))),
-        ));
-    }
-
-    let source_badge = current.map(|c| {
-        if c.remote {
-            semantic_badge(d.remote, accent()).self_center()
-        } else {
-            semantic_badge(d.local, muted()).self_center()
-        }
-    });
-
-    let profile_control: AnyElement = if s.library.cards.len() > 1 {
-        let active_id = current.map(|c| c.id.to_string()).unwrap_or_default();
-        let active_label = name.clone();
-        let items: Vec<_> = s
-            .library
-            .cards
-            .iter()
-            .map(|c| nsh_base::SelectItem::new(c.id.to_string(), c.name.clone()))
-            .collect();
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                dropdown(move || active_label.clone())
-                    .flex_1()
-                    .accessibility_label(d.switch_profile)
-                    .items(items)
-                    .value(Some(SharedString::from(active_id)))
-                    .disabled(!ready)
-                    .on_change(|v: &Option<SharedString>| {
-                        if let Some(id) = v.as_deref().and_then(|raw| raw.parse::<u64>().ok()) {
-                            session::send(Message::Subscription(Operation::Select(id)));
-                        }
-                    }),
-            )
-            .when_some(source_badge, |v, badge| v.child(badge))
-            .into_element()
-    } else {
-        let hover = hover_fill();
+    let header = view().flex_row().items_center().gap_2().child(
         button()
-            .cursor_pointer()
+            .flex_1()
+            .min_w(px(0.))
             .flex_row()
             .items_center()
             .gap_2()
-            .h(px(36.))
-            .px_3()
-            .rounded(px(CONTROL_RADIUS))
-            .border_curve(BorderCurve::Continuous)
-            .bg(rgb(surface_alt()))
-            .border_1()
-            .border_color(hairline())
-            .transition()
-            .duration(MOTION_FAST)
-            .hover(move |v| v.bg(rgb(hover)).border_color(control_edge()))
-            .active(|v| v.opacity(PRESSED_OPACITY))
+            .cursor_pointer()
+            .hover(|v| v.opacity(PRESSED_OPACITY))
             .on_press(move || navigate(page, Page::Files))
+            .child(view().text_color(accent()).child(glyph(Page::Files)))
             .child(
                 text(name)
                     .flex_1()
+                    .min_w(px(0.))
                     .number_of_lines(1)
-                    .text_size(px(TEXT_BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ink())),
+                    .text_size(px(TEXT_TITLE))
+                    .font_weight(crate::ui::components::weight_bold()),
+            ),
+    );
+    let mut body = view().gap_2().child(header);
+    if let Some(c) = current {
+        let source = if c.remote { d.remote } else { d.local };
+        let nodes = s
+            .library
+            .node_summary(c)
+            .map_or(String::new(), |text| format!("  ·  {text}"));
+        let refresh_btn = c.remote.then(|| {
+            let id = c.id;
+            let refreshing = s.library.refreshing == Some(id);
+            let ready = !s.library.busy && s.phase != Phase::Starting;
+            let tip = t().home.refresh_profile;
+            icon_button(
+                REFRESH,
+                28.,
+                14.,
+                ready,
+                false,
+                refreshing,
+                tip,
+                move || session::send(Message::Subscription(Operation::Update(id))),
             )
-            .when_some(source_badge, |v, badge| v.child(badge))
-            .into_element()
-    };
-
-    let detail_panel = if let Some(c) = current {
-        let now = crate::subscriptions::now();
-        let nodes = card_nodes_summary(c, s.phase == Phase::Running);
-        let source_text = if c.remote { d.remote } else { d.local };
-        let mut inner = view().gap_2();
-
-        if let Some(u) = c.usage {
-            let expired = u.expire.is_some_and(|exp| exp <= now);
-            if u.total > 0 {
-                let ratio = (u.used() as f32 / u.total as f32).clamp(0., 1.);
-                let fill = if expired || ratio >= 0.95 {
-                    danger_color()
-                } else if ratio >= 0.80 {
-                    warn_color()
-                } else {
-                    accent()
-                };
-                inner = inner
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_baseline()
-                                    .gap(px(4.))
-                                    .child(
-                                        text(bytes(u.used()))
-                                            .tabular_nums()
-                                            .text_size(px(15.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(ink())),
-                                    )
-                                    .child(
-                                        text(format!("/ {}", bytes(u.total)))
-                                            .tabular_nums()
-                                            .text_size(px(TEXT_CAPTION))
-                                            .text_color(rgb(muted())),
-                                    ),
-                            )
-                            .child(
-                                semantic_badge(format!("{:.1}%", ratio * 100.), fill).self_center(),
-                            ),
-                    )
-                    .child(quota_bar(ratio, fill, u.used() > 0))
-                    .child(divider());
-            } else if u.used() > 0 {
-                let line = usage_line(&u, now);
-                if !line.is_empty() {
-                    inner = inner
-                        .child(
-                            text(line)
-                                .tabular_nums()
-                                .text_size(px(TEXT_SMALL))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ink())),
-                        )
-                        .child(divider());
-                }
-            }
-        }
-
-        inner = inner.child(
+            .test_id("home-subscription-refresh")
+            .tooltip(icon_tooltip(tip))
+        });
+        body = body.child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap_2()
+                .gap(px(4.))
+                .child(subtle(format!("{source}{nodes}  ·  {}", age(c.updated))))
+                .when_some(refresh_btn, |v, btn| v.child(btn)),
+        );
+        if let Some(u) = c.usage.filter(|u| u.total > 0) {
+            let used = u.upload.saturating_add(u.download);
+            let remaining = u.total.saturating_sub(used);
+            let pct = ((used as f64 / u.total as f64) * 100.)
+                .round()
+                .clamp(0., 100.) as u8;
+            let (rem_num, rem_unit) = split_metric(bytes(remaining));
+            let ring_drawing = usage_ring_drawing(pct, accent_hex(), edge_hex());
+            let ring = view()
+                .w(px(88.))
+                .h(px(88.))
+                .flex_shrink(0.)
+                .items_center()
+                .justify_center()
                 .child(
-                    text(nodes.unwrap_or_else(|| source_text.to_owned()))
-                        .tabular_nums()
-                        .number_of_lines(1)
-                        .text_size(px(TEXT_CAPTION))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(ink())),
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .child(canvas(ring_drawing).w(px(88.)).h(px(88.))),
                 )
                 .child(
-                    text(age(c.updated))
-                        .tabular_nums()
-                        .number_of_lines(1)
+                    view()
+                        .items_center()
+                        .child(
+                            text(format!("{pct}%"))
+                                .text_size(px(TEXT_TITLE))
+                                .font_weight(crate::ui::components::weight_bold()),
+                        )
+                        .child(
+                            text(t().files.used_short)
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(muted()),
+                        ),
+                );
+            let expire_note = u.expire.filter(|&e| e > 0).map(|exp| {
+                let now = clashlite::subscriptions::now();
+                if exp <= now {
+                    d.expired_short.into()
+                } else {
+                    let days = (exp - now).div_ceil(86_400);
+                    d.expires_in_days(days)
+                }
+            });
+            let stats = view()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(4.))
+                .child(
+                    text(t().files.remaining_traffic)
                         .text_size(px(TEXT_CAPTION))
-                        .text_color(rgb(muted())),
-                ),
-        );
-
-        if let Some(expire) = c.usage.and_then(|u| u.expire) {
-            let (exp_label, exp_color) = expiry_badge(expire, now);
-            inner = inner.child(
+                        .text_color(muted()),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(4.))
+                        .child(
+                            text(rem_num)
+                                .number_of_lines(1)
+                                .text_size(px(TEXT_PAGE))
+                                .font_weight(crate::ui::components::weight_bold()),
+                        )
+                        .child(
+                            text(format!("{rem_unit} / {}", bytes(u.total)))
+                                .number_of_lines(1)
+                                .pb(px(2.))
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(muted()),
+                        ),
+                )
+                .when_some(expire_note, |v, note| {
+                    v.child(text(note).text_size(px(TEXT_CAPTION)).text_color(muted()))
+                });
+            body = body.child(
                 view()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        text(if c.remote { d.remote } else { d.local })
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(faint())),
-                    )
-                    .child(if exp_color == danger_color() {
-                        semantic_badge(exp_label, danger_color())
-                            .self_center()
-                            .into_element()
-                    } else {
-                        text(exp_label)
-                            .tabular_nums()
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(exp_color))
-                            .into_element()
-                    }),
+                    .gap_4()
+                    .pt_2()
+                    .child(ring)
+                    .child(stats),
             );
+        } else if let Some(line) = c
+            .usage
+            .map(|u| usage_line(&u, clashlite::subscriptions::now()))
+            .filter(|line| !line.is_empty())
+        {
+            body = body.child(subtle(line));
         }
-        metric_well(inner)
     } else {
-        metric_well(subtle(d.manage_hint))
-    };
-
-    let body = view()
-        .gap_3()
-        .child(header)
-        .child(profile_control)
-        .child(detail_panel);
-    card(body).flex_1().min_w(px(0.)).into_element()
+        body = body.child(subtle(d.manage_hint));
+    }
+    card(body).test_id("home-subscription").into_element()
 }
 
-/// Follows the selection from the active top-level group down to the server that carries traffic.
+/// Follows the selection from the first visible group down to the server that carries traffic.
 pub(super) fn exit_node(
-    snapshot: &crate::proxy::Snapshot,
-    mode: crate::proxy::ProxyMode,
+    snapshot: &clashlite::proxy::Snapshot,
+    mode: clashlite::proxy::ProxyMode,
 ) -> Option<(Vec<String>, String)> {
-    let first = if mode == crate::proxy::ProxyMode::Global {
-        snapshot
-            .groups
-            .iter()
-            .find(|g| g.name == crate::proxy::GLOBAL)
-            .or_else(|| snapshot.groups.iter().find(|g| g.shown(mode)))?
-    } else {
-        snapshot.groups.iter().find(|g| g.shown(mode))?
-    };
+    let first = snapshot.groups.iter().find(|g| g.shown(mode))?;
     let mut path = vec![first.name.clone()];
     let mut now = first.now.clone();
     while let Some(next) = snapshot.groups.iter().find(|g| g.name == now) {
@@ -740,614 +648,604 @@ pub(super) fn exit_node(
     (!now.is_empty()).then_some((path, now))
 }
 
-fn exit(page: Signal<Page>, s: &Status) -> Option<AnyElement> {
-    let running = s.phase == Phase::Running;
-    if !running || s.mode == crate::proxy::ProxyMode::Direct {
-        return None;
-    }
-    let snapshot = session::groups()?;
-    let (path, name) = exit_node(&snapshot, s.mode)?;
+fn exit(running: bool, mode: clashlite::proxy::ProxyMode) -> Option<AnyElement> {
+    let snapshot = session::groups().filter(|_| running)?;
+    let (path, name) = exit_node(&snapshot, mode)?;
     let node = snapshot.nodes.get(&name);
     let flag = regions::node_flag(&name, node.map(|n| n.kind.as_str()));
-    let delay = node.and_then(|n| n.delay);
-    let busy = s.delay_node.as_deref() == Some(name.as_str());
-    let can_test = !s.testing();
-    let probe_name = name.clone();
-    let hover = hover_fill();
-    let delay_color = match delay {
-        Some(ms) if ms > 0 => exit_delay_color(ms),
-        Some(_) => tone(0xd98080, 0xb84c54),
-        None => accent(),
-    };
-    let delay_text = match delay {
-        Some(ms) if ms > 0 => format!("{ms} ms"),
-        Some(_) => t().probes.timeout.into(),
-        None => t().dashboard.test_exit.into(),
-    };
+    let delay = node.and_then(|n| n.delay).filter(|&ms| ms > 0);
     Some(
-        metric_well(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    button()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .px_2()
-                        .py_1()
-                        .mx(px(-8.))
-                        .my(px(-4.))
-                        .rounded(px(CONTROL_RADIUS))
-                        .cursor_pointer()
-                        .gap(px(2.))
-                        .transition()
-                        .duration(MOTION_FAST)
-                        .hover(move |v| v.bg(rgb(hover)))
-                        .on_press(move || navigate(page, Page::Proxy))
-                        .child(
+        view()
+            .gap(px(2.))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        view().w(px(12.)).items_center().justify_center().child(
                             view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .when_some(flag, |v, f| v.child(emoji(f, TEXT_TITLE)))
-                                .child(
-                                    text(regions::without_flag(&name).to_owned())
-                                        .flex_1()
-                                        .number_of_lines(1)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(TEXT_BODY))
-                                        .text_color(rgb(ink())),
-                                ),
-                        )
-                        .child(
-                            text(t().dashboard.exit_via(path.join(" → ")))
-                                .number_of_lines(1)
-                                .text_size(px(TEXT_CAPTION))
-                                .text_color(rgb(muted())),
+                                .w(px(7.))
+                                .h(px(7.))
+                                .rounded(px(PILL_RADIUS))
+                                .border_1()
+                                .border_color(muted()),
                         ),
-                )
-                .child(
-                    button()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .disabled(!can_test)
-                        .when(can_test, |b| {
-                            b.cursor_pointer()
-                                .hover(|v| v.opacity(PRESSED_OPACITY))
-                                .active(|v| v.opacity(DISABLED_OPACITY))
-                        })
-                        .on_press(move || {
-                            session::send(Message::Proxy(crate::proxy::Request::NodeDelay(
-                                probe_name.clone(),
-                            )))
-                        })
-                        .when(busy, |b| {
-                            b.child(
-                                svg(nsh_core::element::ImageSrc::svg_markup(LOADER_ICON))
-                                    .w(px(13.))
-                                    .h(px(13.))
-                                    .text_color(rgb(accent()))
-                                    .animate_spin(),
-                            )
-                        })
-                        .child(semantic_badge(delay_text, delay_color).self_center()),
-                ),
-        )
-        .into_element(),
+                    )
+                    .child(
+                        text(path.join(" → "))
+                            .number_of_lines(1)
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(muted()),
+                    ),
+            )
+            .child(
+                view()
+                    .w(px(12.))
+                    .h(px(12.))
+                    .items_center()
+                    .child(view().w(px(1.)).h_full().bg(edge())),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        view()
+                            .w(px(12.))
+                            .h(px(12.))
+                            .rounded(px(PILL_RADIUS))
+                            .bg(with_alpha(accent(), 42))
+                            .items_center()
+                            .justify_center()
+                            .child(status_dot(accent(), 6.)),
+                    )
+                    .when_some(flag, |v, f| v.child(emoji(f, TEXT_TITLE)))
+                    .child(
+                        text(regions::without_flag(&name).to_owned())
+                            .flex_1()
+                            .number_of_lines(1)
+                            .font_weight(crate::ui::components::weight_bold())
+                            .text_size(px(TEXT_TITLE)),
+                    )
+                    .when_some(delay, |v, ms| {
+                        v.child(
+                            text(format!("{ms} ms"))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(pages::latency(ms)),
+                        )
+                    }),
+            )
+            .into_element(),
     )
 }
 
-fn groups(page: Signal<Page>, s: &Status) -> AnyElement {
-    let running = s.phase == Phase::Running;
-    let mode = s.mode;
+fn groups(page: Signal<Page>, running: bool, mode: clashlite::proxy::ProxyMode) -> AnyElement {
     let d = &t().dashboard;
-    let mut body = view()
-        .gap_3()
-        .child(heading(page, Page::Proxy, d.groups))
-        .when_some(exit(page, s), |v, e| v.child(e));
-
-    if mode == crate::proxy::ProxyMode::Direct && running {
-        body = body.child(metric_well(subtle(t().groups.direct_mode_hint)));
-        return card(body).flex_1().min_w(px(0.)).into_element();
+    let header = view().flex_row().items_center().gap_2().child(
+        title_link(d.groups, move || navigate(page, Page::Proxy)).test_id("home-groups-title"),
+    );
+    let exit_view = exit(running, mode);
+    let snapshot = running.then(session::groups).flatten();
+    let mut body = view().gap_3().child(header);
+    if let Some(e) = exit_view {
+        body = body.child(e);
     }
-
-    let snapshot = if running { session::groups() } else { None };
-    let preview = if running {
+    let groups = if running {
         session::group_preview()
     } else {
-        Vec::new()
+        vec![]
     };
-    let mut visible: Vec<_> = snapshot
-        .iter()
-        .flat_map(|snap| snap.groups.iter())
-        .filter(|g| g.shown(mode))
-        .collect();
-    if mode == crate::proxy::ProxyMode::Global {
-        visible.sort_by_key(|g| g.name != crate::proxy::GLOBAL);
-    }
-    visible.truncate(3);
-
-    if visible.is_empty() && preview.is_empty() {
-        body = body.child(metric_well(subtle(if running {
-            d.no_groups
-        } else {
-            d.groups_idle
-        })));
-        return card(body).flex_1().min_w(px(0.)).into_element();
-    }
-
-    let mut rows = view().gap_1();
-    let hover = hover_fill();
-    for g in visible {
-        let group_name = g.name.clone();
-        let current = if g.now.is_empty() {
-            d.auto.to_owned()
-        } else {
-            g.now.clone()
-        };
-        if g.selectable() && !g.members.is_empty() {
-            let selected_val = g.now.clone();
-            let label_val = current.clone();
-            let items: Vec<_> = g
-                .members
-                .iter()
-                .map(|m| nsh_base::SelectItem::new(m.clone(), m.clone()))
-                .collect();
-            let searchable = g.members.len() > 8;
-            let picker = dropdown(move || label_val.clone())
-                .items(items)
-                .searchable(searchable)
-                .search_placeholder(t().groups.search)
-                .value((!selected_val.is_empty()).then(|| SharedString::from(selected_val)))
-                .on_change(move |v: &Option<SharedString>| {
-                    if let Some(node) = v {
-                        session::send(Message::Proxy(crate::proxy::Request::Select(
-                            group_name.clone(),
-                            node.to_string(),
-                        )));
-                    }
-                })
-                .w(px(168.));
-            rows = rows.child(
+    if groups.is_empty() {
+        body = body.child(subtle(if running { d.no_groups } else { d.groups_idle }));
+    } else {
+        for (name, node) in groups {
+            let flag = snapshot.as_ref().and_then(|snap| {
+                let kind = snap.nodes.get(&node).map(|n| n.kind.as_str());
+                regions::node_flag(&node, kind)
+            });
+            let display = if node.is_empty() {
+                d.auto.to_owned()
+            } else {
+                regions::without_flag(&node).to_owned()
+            };
+            body = body.child(divider()).child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .h(px(36.))
-                    .px_2()
-                    .mx(px(-8.))
-                    .rounded(px(CONTROL_RADIUS))
-                    .transition()
-                    .duration(MOTION_FAST)
-                    .hover(move |v| v.bg(rgb(hover)))
                     .child(
-                        view().flex_1().min_w(px(0.)).child(
-                            text(g.name.clone())
-                                .number_of_lines(1)
-                                .text_size(px(TEXT_SMALL))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ink())),
-                        ),
+                        text(name)
+                            .flex_1()
+                            .number_of_lines(1)
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(muted()),
                     )
-                    .child(picker),
-            );
-        } else {
-            rows = rows.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .h(px(36.))
-                    .px_2()
-                    .mx(px(-8.))
-                    .rounded(px(CONTROL_RADIUS))
                     .child(
-                        view().flex_1().min_w(px(0.)).child(
-                            text(g.name.clone())
-                                .number_of_lines(1)
-                                .text_size(px(TEXT_SMALL))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ink())),
-                        ),
-                    )
-                    .child(semantic_badge(current, accent()).self_center()),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(flag, |v, f| v.child(emoji(f, TEXT_SMALL)))
+                            .child(
+                                text(display)
+                                    .number_of_lines(1)
+                                    .font_weight(crate::ui::components::weight_semibold())
+                                    .text_color(ink())
+                                    .text_size(px(TEXT_SMALL)),
+                            ),
+                    ),
             );
         }
     }
-    body = body.child(rows);
-    card(body).flex_1().min_w(px(0.)).into_element()
+    card(body).test_id("home-groups").into_element()
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct IpLookup {
-    result: Signal<Option<Result<crate::ipinfo::IpInfo, String>>>,
+    result: Signal<Option<Result<clashlite::ipinfo::IpInfo, String>>>,
     busy: Signal<bool>,
-    key: Signal<String>,
-    queried: Signal<bool>,
+    masked: Signal<bool>,
+    key: Signal<Option<String>>,
+    generation: Signal<u64>,
+    pub(super) fetch: fn(Route) -> Result<clashlite::ipinfo::IpInfo, String>,
 }
 impl IpLookup {
     pub(super) fn new() -> Self {
         Self {
             result: signal(None),
             busy: signal(false),
-            key: signal(String::new()),
-            queried: signal(false),
+            masked: signal(true),
+            key: signal(None),
+            generation: signal(0),
+            fetch: clashlite::ipinfo::lookup,
         }
     }
 
     fn refresh(self, owner: Owner, route: Route) {
+        self.refresh_inner(owner, route, true);
+    }
+
+    fn refresh_inner(self, owner: Owner, route: Route, allow_retry: bool) {
         if self.busy.get_untracked() {
             return;
         }
-        self.queried.set(true);
         self.busy.set(true);
-        let key = self.key.get_untracked();
+        let generation = self.generation.get_untracked();
+        let fetch = self.fetch;
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
-            let _ = tx.send_blocking(crate::ipinfo::lookup(route));
+            let _ = tx.send_blocking(fetch(route));
         });
         run_task(owner, async move {
             let result = rx
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err(t().probes.test_interrupted.into()));
-            if key == self.key.get_untracked() {
-                self.result.set(Some(result));
+            if generation != self.generation.get_untracked() {
+                return;
             }
+            let failed = result.is_err();
+            self.result.set(Some(result));
             self.busy.set(false);
+            // Retry once after a short settle delay if the first probe fails
+            // right after toggling TUN / system proxy or switching nodes.
+            if failed && allow_retry {
+                let (dtx, drx) = async_channel::bounded(1);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    let _ = dtx.send_blocking(());
+                });
+                if drx.recv().await.is_ok() && generation == self.generation.get_untracked() {
+                    self.refresh_inner(owner, route, false);
+                }
+            }
         });
     }
 }
 
-fn ip(i: Inputs, s: &Status) -> AnyElement {
-    let it = &t().exit_ip;
-    let lookup = i.ip;
-    let route = Route::current(s);
-    let key = format!(
-        "{:?}|{}|{}|{:?}|{:?}",
-        route,
-        s.started_at,
-        s.yaml,
-        s.mode,
-        session::groups()
-            .and_then(|g| exit_node(&g, s.mode))
-            .map(|(_, node)| node)
-    );
-    if key != lookup.key.get_untracked() {
-        lookup.key.set(key);
-        if lookup.queried.get_untracked() {
-            if let Some(r) = route {
-                lookup.busy.set(false);
-                lookup.refresh(i.owner, r);
-            } else {
-                lookup.result.set(None);
-            }
-        } else {
-            lookup.result.set(None);
+fn mask_ip(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(addr) => {
+            let [a, b, ..] = addr.octets();
+            format!("{a}.{b}.•••.•••")
+        }
+        std::net::IpAddr::V6(addr) => {
+            let [a, b, c, d, e, f, ..] = addr.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}:{e:x}:{f:x}:••••:••••")
         }
     }
+}
+
+fn sync_ip(i: Inputs, s: &Status) -> Option<Route> {
+    let lookup = i.ip;
+    let route = Route::current(s);
+    let key = route.map(|route| match route {
+        Route::Local => format!("local|{:?}|{:?}", s.phase, s.network),
+        Route::Proxy(port) => format!(
+            "{port}|{:?}|{}|{}|{:?}|{:?}",
+            s.network,
+            s.started_at,
+            s.yaml,
+            s.mode,
+            session::groups()
+                .and_then(|g| exit_node(&g, s.mode))
+                .map(|(_, node)| node)
+        ),
+    });
+    if key != lookup.key.get_untracked() {
+        // A direct → proxy → direct switch can leave two requests for the same route.
+        lookup
+            .generation
+            .set(lookup.generation.get_untracked().wrapping_add(1));
+        lookup.key.set(key);
+        lookup.result.set(None);
+        lookup.busy.set(false);
+        if let Some(route) = route {
+            lookup.refresh(i.owner, route);
+        }
+    }
+    route
+}
+
+/// Share the IP card's request and generation guard for live proxy exit lookups,
+/// then fall back to the selected node's region code so the map stays lit even
+/// when takeover is off or IP lookup has not succeeded yet. Direct mode always
+/// shows the plain world map.
+pub(super) fn exit_map(i: Inputs, s: &Status) -> AnyElement {
+    if s.mode == clashlite::proxy::ProxyMode::Direct {
+        return region_map::world_view();
+    }
+    if matches!(sync_ip(i, s), Some(Route::Proxy(_)))
+        && let Some(Ok(info)) = i.ip.result.get()
+        && let Some(map) = region_map::region_map_view(&info.country)
+    {
+        return map;
+    }
+    if let Some(snap) = session::groups()
+        && let Some((_, name)) = exit_node(&snap, s.mode)
+        && let Some(code) =
+            regions::node_region(&name, snap.nodes.get(&name).map(|n| n.kind.as_str()))
+        && let Some(map) = region_map::region_map_view(&code)
+    {
+        return map;
+    }
+    region_map::world_view()
+}
+
+pub(super) fn ip(i: Inputs, s: &Status) -> AnyElement {
+    let it = &t().exit_ip;
+    let lookup = i.ip;
+    let route = sync_ip(i, s);
     let result = lookup.result.get();
+    let busy = lookup.busy.get();
+    let refresh_btn = |route: Route| {
+        let tip = it.refresh_tooltip;
+        icon_button(REFRESH, 28., 14., !busy, false, busy, tip, move || {
+            lookup.refresh(i.owner, route)
+        })
+        .test_id("home-ip-refresh")
+        .tooltip(icon_tooltip(tip))
+    };
+    let has_ip = matches!(result, Some(Ok(_)));
     let header = view()
         .flex_row()
         .items_center()
         .gap_2()
-        .child(static_heading(Page::Links, t().dashboard.ip))
-        .when(route == Some(Route::Local), |v| {
-            v.child(semantic_badge(it.local, muted()).self_center())
-        })
+        .child(title(t().dashboard.ip))
+        .when(route == Some(Route::Local), |v| v.child(subtle(it.local)))
         .child(view().flex_1())
-        .when_some(route, |v, route| {
-            v.child(task_action(
-                if result.is_some() {
-                    it.refresh
-                } else {
-                    it.query
-                },
-                true,
-                lookup.busy.get(),
-                false,
-                move || lookup.refresh(i.owner, route),
-            ))
+        .when(!has_ip, |v| {
+            v.when_some(route, |v, r| v.child(refresh_btn(r)))
         });
-    let panel = match (route, result) {
-        (None, _) => metric_well(subtle(it.unavailable)),
-        (Some(Route::Local), None) => metric_well(subtle(it.local_hint)),
-        (Some(_), None) => metric_well(subtle(it.hint)),
-        (_, Some(Err(e))) => metric_well(
-            text(e)
-                .text_size(px(TEXT_SMALL))
-                .text_color(rgb(tone(0xd98080, 0xb84c54))),
-        ),
+    let map_backdrop = match &result {
+        Some(Ok(info)) => region_map::region_map_backdrop(&info.country, 152., 84.),
+        _ => None,
+    };
+    let mut body = view().gap_2().child(header);
+    body = match (route, result) {
+        (None, _) => body.child(subtle(it.unavailable)),
+        (Some(Route::Local), None) => body.child(subtle(it.local_hint)),
+        (Some(_), None) => body.child(subtle(it.hint)),
+        (_, Some(Err(e))) => body.child(text(e).text_color(danger_color())),
         (_, Some(Ok(info))) => {
-            let (kind, tint) = if info.hosting == Some(true) {
-                (it.hosting, accent())
+            let kind = if info.hosting == Some(true) {
+                Some(it.hosting)
             } else if info.mobile {
-                (it.mobile, accent())
+                Some(it.mobile)
             } else {
-                (it.unclassified, muted())
+                None
             };
-            let location = info.location(crate::i18n::current_tag() == "zh-CN");
-            metric_well(
-                view()
-                    .flex_row()
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        view()
-                            .gap_1()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .when_some(regions::country_flag(&info.country), |v, flag| {
-                                        v.child(emoji(flag, 18.))
-                                    })
-                                    .child(
-                                        text(info.ip.to_string())
-                                            .tabular_nums()
-                                            .text_size(px(TEXT_TITLE))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(ink())),
-                                    ),
+            let location = info.location(clashlite::i18n::current_tag() == "zh-CN");
+            let meta = match kind {
+                Some(k) if !location.is_empty() => format!("{location} · {k}"),
+                Some(k) => k.to_owned(),
+                None => location,
+            };
+            let masked = lookup.masked.get();
+            let ip_text = if masked {
+                mask_ip(info.ip)
+            } else {
+                info.ip.to_string()
+            };
+            let ip_row = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .child(
+                    text(ip_text)
+                        .min_w(px(0.))
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_TITLE))
+                        .font_weight(crate::ui::components::weight_bold()),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            icon_button(
+                                if masked { EYE_OFF } else { EYE },
+                                28.,
+                                14.,
+                                true,
+                                false,
+                                false,
+                                String::new(),
+                                move || lookup.masked.set(!masked),
                             )
-                            .child(subtle(location)),
-                    )
+                            .test_id("home-ip-mask-toggle"),
+                        )
+                        .when_some(route, |v, r| v.child(refresh_btn(r))),
+                );
+            body.child(
+                view()
+                    .gap(px(6.))
+                    .child(ip_row)
                     .child(
                         view()
-                            .items_end()
-                            .gap_1()
-                            .child(semantic_badge(kind, tint).self_end())
-                            .child(ip_risk(info.risk)),
-                    ),
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(regions::country_flag(&info.country), |v, flag| {
+                                v.child(emoji(flag, TEXT_BODY))
+                            })
+                            .child(
+                                text(meta)
+                                    .number_of_lines(1)
+                                    .text_size(px(TEXT_SMALL))
+                                    .text_color(muted()),
+                            ),
+                    )
+                    .child(ip_risk(info.risk)),
             )
         }
     };
-    card(view().gap_3().child(header).child(panel))
-        .flex_1()
-        .min_w(px(0.))
-        .into_element()
+    card(
+        view()
+            .overflow_hidden()
+            .when_some(map_backdrop, |v, map| {
+                v.child(
+                    view()
+                        .absolute()
+                        .right(px(-16.))
+                        .bottom(px(-16.))
+                        .child(map),
+                )
+            })
+            .child(body),
+    )
+    .test_id("home-ip")
+    .into_element()
 }
 
 fn ip_risk(score: Option<u8>) -> impl IntoElement {
     let it = &t().exit_ip;
-    let (label, color) = match score {
+    let (val, color) = match score {
         Some(n) => {
             let color = match n {
                 0..=24 => mint(),
                 25..=49 => warn_color(),
                 50..=74 => tone(0xffa16e, 0xb85012),
-                _ => tone(0xd98080, 0xb84c54),
+                _ => danger_color(),
             };
-            (format!("{} {n}/100", it.risk), color)
+            (format!("{n} / 100"), color)
         }
-        None => (format!("{} {}", it.risk, it.unknown), muted()),
+        None => (it.unknown.to_owned(), muted()),
     };
-    semantic_badge(label, color).self_end()
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            text(it.risk)
+                .text_size(px(TEXT_CAPTION))
+                .text_color(muted()),
+        )
+        .child(
+            text(val)
+                .text_size(px(TEXT_CAPTION))
+                .font_weight(crate::ui::components::weight_semibold())
+                .text_color(color),
+        )
 }
 
 fn sites(page: Signal<Page>, i: Inputs, ready: bool) -> AnyElement {
-    let any_busy = (0..pages::SITES.len()).any(|idx| i.checks.summary(idx).0 == t().probes.testing);
+    let mut row = view().flex_row().gap_2();
+    for index in [3, 2, 0] {
+        let (name, host) = pages::SITES[index];
+        let (label, color) = i.checks.summary(index);
+        row = row.child(
+            button()
+                .flex_1()
+                .min_w(px(0.))
+                .py_3()
+                .px_2()
+                .gap(px(6.))
+                .items_center()
+                .justify_center()
+                .rounded(px(SUBCARD_RADIUS))
+                .disabled(!ready)
+                .when(ready, interactive)
+                .when(!ready, |b| b.opacity(DISABLED_OPACITY))
+                .on_press(move || i.checks.run(index))
+                .child(icons::mark(i, "", "", host, 26.))
+                .child(
+                    text(name)
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_SMALL))
+                        .font_weight(crate::ui::components::weight_semibold()),
+                )
+                .child(
+                    text(if ready && label == t().probes.untested {
+                        t().dashboard.tap_test.into()
+                    } else {
+                        label
+                    })
+                    .number_of_lines(1)
+                    .text_size(px(TEXT_CAPTION))
+                    .text_color(color),
+                ),
+        );
+    }
+    let hover = hover_fill();
+    let test_all_btn = button()
+        .test_id("home-sites-test-all")
+        .accessibility_label(t().dashboard.test_all)
+        .disabled(!ready)
+        .h(px(28.))
+        .px(px(8.))
+        .rounded(px(CONTROL_RADIUS))
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .text_color(muted())
+        .text_size(px(TEXT_SMALL))
+        .when(ready, move |b| {
+            b.cursor_pointer()
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(hover).text_color(ink()))
+                .active(|s| s.opacity(PRESSED_OPACITY))
+        })
+        .when(!ready, |b| b.opacity(DISABLED_OPACITY))
+        .on_press(move || {
+            for index in [3, 2, 0] {
+                i.checks.run(index);
+            }
+        })
+        .child(symbol(MEDIA_PLAY, 14., muted()))
+        .child(text(t().dashboard.test_all).font_weight(FontWeight::MEDIUM));
     let header = view()
         .flex_row()
         .items_center()
+        .justify_between()
         .gap_2()
         .child(
-            view()
-                .flex_1()
-                .child(heading(page, Page::Test, t().dashboard.sites)),
-        )
-        .child(task_action(
-            t().probes.test_all,
-            ready && !any_busy,
-            any_busy,
-            false,
-            move || i.checks.run_all(),
-        ));
-    let mut rows = view().gap_1();
-    let hover = hover_fill();
-    // Google, ChatGPT, and GitHub represent everyday proxy reachability targets.
-    for index in [2, 6, 3] {
-        let (name, host) = pages::SITES[index];
-        let (label, color) = i.checks.summary(index);
-        let is_untested = label == t().probes.untested;
-        let is_testing = label == t().probes.testing;
-        let status_view: AnyElement = if is_untested {
-            text(if ready {
-                t().dashboard.tap_test.into()
-            } else {
-                label
-            })
-            .text_size(px(TEXT_CAPTION))
-            .text_color(rgb(faint()))
-            .into_element()
-        } else if is_testing {
-            text(label)
-                .text_size(px(TEXT_CAPTION))
-                .text_color(rgb(accent()))
-                .into_element()
-        } else {
-            let badge_color = if color == danger_color() {
-                tone(0xd98080, 0xb84c54)
-            } else {
-                color
-            };
-            semantic_badge(label, badge_color)
-                .self_center()
-                .into_element()
-        };
-        rows = rows.child(
             button()
-                .flex_row()
-                .gap_2()
-                .items_center()
-                .h(px(34.))
-                .px_2()
-                .mx(px(-8.))
-                .rounded(px(CONTROL_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .disabled(!ready)
-                .transition()
-                .duration(MOTION_FAST)
-                .when(ready, move |b| {
-                    b.cursor_pointer()
-                        .hover(move |v| v.bg(rgb(hover)))
-                        .active(|v| v.opacity(PRESSED_OPACITY))
+                .cursor_pointer()
+                .hover(|v| v.opacity(PRESSED_OPACITY))
+                .on_press(move || {
+                    i.test_view.set(0);
+                    navigate(page, Page::Test);
                 })
-                .on_press(move || i.checks.run(index))
-                .child(icons::mark(i, "", "", host, 18.))
-                .child(
-                    text(name)
-                        .text_size(px(TEXT_SMALL))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(ink())),
-                )
-                .child(view().flex_1())
-                .child(status_view),
-        );
-    }
-    card(view().gap_3().child(header).child(rows))
-        .flex_1()
-        .min_w(px(0.))
-        .into_element()
+                .child(title(t().dashboard.sites)),
+        )
+        .child(test_all_btn);
+    let body = view().gap_2().child(header).child(row);
+    card(body).test_id("home-sites").into_element()
 }
 
 pub(super) fn layout(
     page: Signal<Page>,
     i: Inputs,
     s: &Status,
-    hero_tint: Option<u32>,
+    prefs: Dashboard,
     status: AnyElement,
 ) -> AnyElement {
-    let prefs = s.prefs.dashboard;
-    let mut items = Vec::new();
-    if prefs.groups {
-        items.push(groups(page, s));
-    }
-    if prefs.subscription {
-        items.push(subscription(page, s));
-    }
-    if prefs.ip {
-        items.push(ip(i, s));
-    }
-    if prefs.sites {
-        items.push(sites(
-            page,
-            i,
-            s.phase == Phase::Running && s.http_port.is_some(),
-        ));
-    }
-    if prefs.protection {
-        let on = |v| if v { t().common.on } else { t().common.off };
-        let d = &t().dashboard;
-        let sys = &t().settings.system;
-        let (dns_label, dns_value, dns_color) = if s.dns.custom {
-            (t().settings.dns.title, d.custom_dns_active, accent())
-        } else {
-            (
-                sys.secure_dns,
-                on(s.prefs.secure_dns),
-                if s.prefs.secure_dns { mint() } else { muted() },
-            )
-        };
-        let protection_row = |label: &'static str, value: AnyElement| {
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .min_h(px(26.))
-                .child(
-                    text(label)
-                        .text_size(px(TEXT_SMALL))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(ink())),
-                )
-                .child(value)
-        };
-        items.push(
-            card(
-                view()
-                    .gap_3()
-                    .child(heading(page, Page::Settings, d.protection))
-                    .child(metric_well(
-                        view()
-                            .gap_2()
-                            .child(protection_row(
-                                dns_label,
-                                semantic_badge(dns_value, dns_color)
-                                    .self_center()
-                                    .into_element(),
-                            ))
-                            .child(divider())
-                            .child(protection_row(
-                                sys.fail_closed,
-                                semantic_badge(
-                                    on(s.prefs.fail_closed),
-                                    if s.prefs.fail_closed { mint() } else { muted() },
-                                )
-                                .self_center()
-                                .into_element(),
-                            ))
-                            .child(divider())
-                            .child(protection_row(
-                                d.port,
-                                text(s.http_port.map_or("—".into(), |n| n.to_string()))
-                                    .tabular_nums()
-                                    .text_size(px(TEXT_SMALL))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(muted()))
-                                    .into_element(),
-                            )),
-                    )),
-            )
-            .flex_1()
-            .min_w(px(0.))
-            .test_id("home-protection")
-            .into_element(),
-        );
-    }
-
-    let service = hero_card(hero_tint, status).test_id("home-service");
+    let running = s.phase == Phase::Running;
+    let empty_jump = s.yaml.is_empty() && s.phase == Phase::Idle && !s.library.busy;
     let mut grid = view().gap_4();
+    if empty_jump {
+        grid = grid.child(status);
+    } else {
+        grid = grid.child(card(status).test_id("home-service"));
+    }
     if prefs.traffic {
         let chart = card(dynamic(move || {
-            let _ = i.home_tick.get();
-            traffic(page, i, &session::home_traffic())
+            let expanded = i.traffic_history.get();
+            if expanded {
+                let days_sig = signal(session::home_traffic().traffic);
+                effect(move || {
+                    let _ = i.home_tick.get();
+                    let next = session::home_traffic().traffic;
+                    if next.days != days_sig.get_untracked().days {
+                        days_sig.set(next);
+                    }
+                });
+                dynamic(move || {
+                    let _ = dark();
+                    let traffic = days_sig.get();
+                    let s = session::HomeTraffic {
+                        rate: None,
+                        samples: Default::default(),
+                        traffic,
+                    };
+                    let back_toggle = link_action(t().studio.back, true, false, move || {
+                        i.traffic_history.set(false)
+                    })
+                    .into_element();
+                    history(&s, back_toggle)
+                })
+                .into_element()
+            } else {
+                traffic(i).into_element()
+            }
         }))
         .test_id("home-traffic");
-        grid = if i.home_top_split.get() {
-            grid.child(
-                view()
-                    .flex_row()
-                    .gap_4()
-                    .child(service.flex_1().min_w(px(0.)))
-                    .child(chart.flex_1().min_w(px(0.))),
-            )
-        } else {
-            grid.child(service).child(chart)
-        };
-    } else {
-        grid = grid.child(service);
+        grid = grid.child(chart);
     }
-
-    if i.home_two_col.get() && items.len() > 1 {
-        // Paired 2-column horizontal rows keep adjacent cards aligned with equal heights.
-        let mut iter = items.into_iter();
-        while let Some(left) = iter.next() {
-            if let Some(right) = iter.next() {
-                grid = grid.child(view().flex_row().gap_4().child(left).child(right));
-            } else {
-                grid = grid.child(left);
-            }
+    let mut left: Vec<AnyElement> = Vec::new();
+    let mut right: Vec<AnyElement> = Vec::new();
+    if prefs.ip {
+        left.push(ip(i, s));
+    }
+    if prefs.subscription {
+        left.push(subscription(page, s));
+    }
+    if prefs.groups {
+        right.push(groups(page, running, s.mode));
+    }
+    if prefs.sites {
+        right.push(sites(page, i, i.checks.can_run()));
+    }
+    let has_left = !left.is_empty();
+    let has_right = !right.is_empty();
+    if i.home_two_col.get() && has_left && has_right {
+        let mut lcol = view().flex_1().min_w(px(0.)).gap_4();
+        for card in left {
+            lcol = lcol.child(card);
         }
+        let mut rcol = view().flex_1().min_w(px(0.)).gap_4();
+        for card in right {
+            rcol = rcol.child(card);
+        }
+        grid = grid.child(
+            view()
+                .w_full()
+                .flex_row()
+                .gap_4()
+                .items_start()
+                .child(lcol)
+                .child(rcol),
+        );
     } else {
-        for item in items {
-            grid = grid.child(item);
+        for card in left.into_iter().chain(right) {
+            grid = grid.child(card);
         }
     }
     grid.into_element()
@@ -1356,7 +1254,18 @@ pub(super) fn layout(
 #[cfg(test)]
 mod tests {
     use super::exit_node;
-    use crate::proxy::{GLOBAL, Group, ProxyMode, Snapshot};
+
+    #[test]
+    fn mask_ip_hides_last_two_segments() {
+        for ip in ["192.0.2.1", "192.0.123.255", "::ffff:192.0.2.1"] {
+            assert_eq!(super::mask_ip(ip.parse().unwrap()), "192.0.•••.•••");
+        }
+        assert_eq!(
+            super::mask_ip("2001:db8::abcd:ef01".parse().unwrap()),
+            "2001:db8:0:0:0:0:••••:••••"
+        );
+    }
+    use clashlite::proxy::{Group, ProxyMode, Snapshot};
 
     fn group(name: &str, now: &str) -> Group {
         Group {
@@ -1376,12 +1285,6 @@ mod tests {
         let (path, node) = exit_node(&s, ProxyMode::Rule).unwrap();
         assert_eq!(path, ["Proxy", "Auto"]);
         assert_eq!(node, "HK 01");
-
-        // In Global mode, GLOBAL takes priority over the first rule group.
-        s.groups.push(group(GLOBAL, "JP 02"));
-        let (global_path, global_node) = exit_node(&s, ProxyMode::Global).unwrap();
-        assert_eq!(global_path, [GLOBAL]);
-        assert_eq!(global_node, "JP 02");
 
         s.groups = vec![group("A", "B"), group("B", "A")];
         let (path, _) = exit_node(&s, ProxyMode::Rule).unwrap();

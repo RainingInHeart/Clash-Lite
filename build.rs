@@ -1,119 +1,37 @@
+#[path = "build/flags.rs"]
+mod flags;
 #[path = "build/i18n.rs"]
 mod i18n;
+#[path = "build/macos.rs"]
+mod macos;
 
 fn main() {
-    i18n::generate(
-        std::path::Path::new("locales"),
-        &std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("strings.rs"),
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    i18n::generate(std::path::Path::new("locales"), &out_dir.join("strings.rs"));
+    flags::generate(std::path::Path::new("assets/flags"), &out_dir);
+    println!("cargo:rerun-if-env-changed=CLASHLITE_OFFICIAL_RELEASE");
+    let is_release = std::env::var("CLASHLITE_OFFICIAL_RELEASE").ok().as_deref() == Some("1");
+    let build_time = local_build_time();
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let display_version = if is_release {
+        pkg_version
+    } else {
+        format!("{build_time} dev")
+    };
+    println!(
+        "cargo:rustc-env=CLASHLITE_IS_RELEASE={}",
+        if is_release { "1" } else { "0" }
     );
+    println!("cargo:rustc-env=CLASHLITE_BUILD_TIME={build_time}");
+    println!("cargo:rustc-env=CLASHLITE_DISPLAY_VERSION={display_version}");
+
     println!("cargo:rerun-if-changed=scripts/concord.lock");
     let target = std::env::var("TARGET").unwrap();
     if target.ends_with("apple-darwin") {
-        let arch = if target.starts_with("aarch64") {
-            "arm64"
-        } else {
-            "x86_64"
-        };
-        let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        let obj = out_dir.join("macos-proxy.o");
-        let ui_obj = out_dir.join("macos-ui.o");
-        let helper = out_dir.join("macos-proxy-helper");
-        println!("cargo:rerun-if-changed=src/network/macos.m");
-        println!("cargo:rerun-if-changed=src/network/macos_proxy_helper.m");
-        println!("cargo:rerun-if-changed=src/network/macos_proxy_rules.h");
-        println!("cargo:rerun-if-changed=src/ui/macos.m");
-        assert!(
-            std::process::Command::new("xcrun")
-                .args([
-                    "clang",
-                    "-arch",
-                    arch,
-                    "-fobjc-arc",
-                    "-mmacosx-version-min=13.0",
-                    "-Wall",
-                    "-Wextra",
-                    "-c",
-                    "src/network/macos.m",
-                    "-o"
-                ])
-                .arg(&obj)
-                .status()
-                .expect("macOS clang")
-                .success()
+        macos::build(
+            &target,
+            &std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()),
         );
-        assert!(
-            std::process::Command::new("xcrun")
-                .args([
-                    "clang",
-                    "-arch",
-                    arch,
-                    "-fobjc-arc",
-                    "-mmacosx-version-min=13.0",
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "src/network/macos_proxy_helper.m",
-                    "-framework",
-                    "Foundation",
-                    "-framework",
-                    "Security",
-                    "-framework",
-                    "SystemConfiguration",
-                    "-o",
-                ])
-                .arg(&helper)
-                .status()
-                .expect("macOS proxy helper clang")
-                .success()
-        );
-        let digest = std::process::Command::new("/usr/bin/shasum")
-            .args(["-a", "256"])
-            .arg(&helper)
-            .output()
-            .expect("shasum helper");
-        assert!(digest.status.success());
-        let sha = String::from_utf8(digest.stdout)
-            .expect("utf8 shasum")
-            .split_whitespace()
-            .next()
-            .expect("helper sha256")
-            .to_owned();
-        assert_eq!(sha.len(), 64);
-        println!("cargo:rustc-env=MACOS_PROXY_HELPER_SHA256={sha}");
-        println!(
-            "cargo:rustc-env=MACOS_PROXY_HELPER_BIN={}",
-            helper.display()
-        );
-        println!("cargo:rustc-link-arg={}", obj.display());
-        assert!(
-            std::process::Command::new("xcrun")
-                .args([
-                    "clang",
-                    "-arch",
-                    arch,
-                    "-fobjc-arc",
-                    "-mmacosx-version-min=13.0",
-                    "-Wall",
-                    "-Wextra",
-                    "-c",
-                    "src/ui/macos.m",
-                    "-o"
-                ])
-                .arg(&ui_obj)
-                .status()
-                .expect("macOS ui clang")
-                .success()
-        );
-        println!("cargo:rustc-link-arg={}", ui_obj.display());
-        for framework in [
-            "AppKit",
-            "CoreGraphics",
-            "Foundation",
-            "Security",
-            "SystemConfiguration",
-        ] {
-            println!("cargo:rustc-link-lib=framework={framework}");
-        }
     }
     let mut entries = include_str!("scripts/concord.lock").lines();
     let version = entries.next().unwrap();
@@ -172,4 +90,53 @@ fn main() {
         res.set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed);
         res.compile().unwrap();
     }
+}
+
+/// Formats the current build time in the build host's local timezone (`YYYY-MM-DD HH:MM`),
+/// falling back to UTC (`YYYY-MM-DD HH:MM UTC`) if the platform clock tool is unavailable.
+fn local_build_time() -> String {
+    let out = if cfg!(windows) {
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-Date -Format 'yyyy-MM-dd HH:mm'",
+            ])
+            .output()
+            .ok()
+    } else {
+        std::process::Command::new("date")
+            .arg("+%Y-%m-%d %H:%M")
+            .output()
+            .ok()
+    };
+    if let Some(output) = out
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        tod / 3_600,
+        (tod % 3_600) / 60
+    )
 }

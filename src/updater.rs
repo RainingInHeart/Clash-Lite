@@ -27,7 +27,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(3 * 3600);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 const BETA_API: &str = "https://api.github.com/repos/RainingInHeart/Clash-Lite/releases?per_page=8";
 const LATEST_PAGE: &str = "https://github.com/RainingInHeart/Clash-Lite/releases/latest";
-// Disabled for the custom fork so checks go directly to GitHub Releases.
+// This fork publishes no website manifest: left empty, every check asks GitHub directly.
 const MANIFEST: &str = "";
 const IO: &str = "io";
 const NETWORK: &str = "network";
@@ -92,8 +92,6 @@ pub struct Package {
     sha256: String,
     #[serde(default)]
     format: Format,
-    #[serde(default)]
-    asset: String,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,61 +141,9 @@ struct Asset {
     digest: Option<String>,
 }
 
-fn encode_url_segment(value: &str) -> String {
-    value.replace('+', "%2B")
-}
-
-fn decode_url_segment(value: &str) -> String {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8_lossy()
-        .into_owned()
-}
-
-fn ui_revision(build: &semver::BuildMetadata) -> Option<u64> {
-    let raw = build.as_str();
-    let rest = raw
-        .strip_prefix("ui.")
-        .or_else(|| raw.split('.').skip_while(|s| *s != "ui").nth(1))?;
-    rest.split('.').next()?.parse().ok()
-}
-
-fn compare_build(a: &semver::BuildMetadata, b: &semver::BuildMetadata) -> std::cmp::Ordering {
-    if a == b {
-        return std::cmp::Ordering::Equal;
-    }
-    match (a.is_empty(), b.is_empty()) {
-        (true, false) => return std::cmp::Ordering::Less,
-        (false, true) => return std::cmp::Ordering::Greater,
-        _ => {}
-    }
-    if let (Some(ra), Some(rb)) = (ui_revision(a), ui_revision(b))
-        && ra != rb
-    {
-        return ra.cmp(&rb);
-    }
-    for (ta, tb) in a.as_str().split('.').zip(b.as_str().split('.')) {
-        let ord = match (ta.parse::<u64>(), tb.parse::<u64>()) {
-            (Ok(na), Ok(nb)) => na.cmp(&nb),
-            _ => ta.cmp(tb),
-        };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    a.as_str()
-        .split('.')
-        .count()
-        .cmp(&b.as_str().split('.').count())
-}
-
-/// Compares SemVer precedence first, then orders `+ui.<N>` build revisions numerically
-/// so `0.5.0+ui.2 > 0.5.0+ui.1 > 0.5.0` while any `0.5.1` bump supersedes `0.5.0+ui.*`.
-fn compare_versions(a: &Version, b: &Version) -> std::cmp::Ordering {
-    a.cmp_precedence(b)
-        .then_with(|| compare_build(&a.build, &b.build))
-}
-
-fn filename_for(version: &str, installer: bool) -> Result<String> {
+fn filename(version: &str, installer: bool) -> Result<String> {
+    // GitHub stores assets with `+` rewritten to `.`, so 0.6.1+ui.1 ships as 0.6.1.ui.1.
+    let version = version.replace('+', ".");
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -227,23 +173,6 @@ fn filename_for(version: &str, installer: bool) -> Result<String> {
         "ClashLite-{version}-{}-{arch}.zip",
         std::env::consts::OS
     ))
-}
-
-/// GitHub Release asset filenames sanitize `+` to `.` server-side.
-fn filename(version: &str, installer: bool) -> Result<String> {
-    filename_for(&version.replace('+', "."), installer)
-}
-
-fn candidate_filenames(version: &str, installer: bool) -> Result<Vec<String>> {
-    let primary = filename(version, installer)?;
-    let mut out = vec![primary];
-    if version.contains('+') {
-        let raw = filename_for(version, installer)?;
-        if !out.contains(&raw) {
-            out.push(raw);
-        }
-    }
-    Ok(out)
 }
 
 // Older releases separated the bold heading from the description with spaces.
@@ -302,6 +231,46 @@ fn changelog(body: &str) -> String {
     }
 }
 
+fn is_preview_version(version: &Version) -> bool {
+    !version.pre.is_empty() && version.pre.as_str() != "fix"
+}
+
+fn release_rank(version: &Version) -> Option<(u8, u64)> {
+    match version.pre.as_str() {
+        "" => Some((3, 0)),
+        "fix" => Some((4, 0)),
+        pre => {
+            let mut parts = pre.split('.');
+            let channel = parts.next().unwrap_or_default();
+            let number = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let rank = match channel {
+                "alpha" => 0,
+                "beta" => 1,
+                "rc" => 2,
+                _ => return None,
+            };
+            Some((rank, number))
+        }
+    }
+}
+
+/// The N of `X.Y.Z+ui.N`: this fork's interface revision of one upstream release.
+fn ui_revision(version: &Version) -> Option<u64> {
+    version.build.as_str().strip_prefix("ui.")?.parse().ok()
+}
+
+/// A `-fix` build follows the stable release with the same core version, which
+/// semver precedence alone would order before it. Interface revisions of one
+/// release differ only in build metadata, which precedence ignores.
+fn cmp_version(a: &Version, b: &Version) -> std::cmp::Ordering {
+    let release = if let (Some((ra, na)), Some((rb, nb))) = (release_rank(a), release_rank(b)) {
+        (a.major, a.minor, a.patch, ra, na).cmp(&(b.major, b.minor, b.patch, rb, nb))
+    } else {
+        a.cmp_precedence(b)
+    };
+    release.then_with(|| ui_revision(a).cmp(&ui_revision(b)))
+}
+
 fn select(body: &[u8], current: &str) -> Result<State> {
     let release: Release = serde_json::from_slice(body).map_err(|_| t().updater.invalid_release)?;
     let tag = release.tag_name.clone();
@@ -309,28 +278,22 @@ fn select(body: &[u8], current: &str) -> Result<State> {
         Version::parse(s.strip_prefix('v').unwrap_or(s)).map_err(|_| t().updater.invalid_version)
     };
     let version = parse(&tag)?;
-    if release.draft || release.prerelease || !version.pre.is_empty() {
+    if release.draft || release.prerelease || is_preview_version(&version) {
         return Ok(State::Empty);
     }
-    if !compare_versions(&version, &parse(current)?).is_gt() {
+    if cmp_version(&version, &parse(current)?) != std::cmp::Ordering::Greater {
         return Ok(State::Current);
     }
     package_from(release, version.to_string())
 }
 
 fn package_from(release: Release, version: String) -> Result<State> {
-    let native = candidate_filenames(&version, true).ok().and_then(|names| {
-        names
-            .into_iter()
-            .find(|n| release.assets.iter().any(|a| &a.name == n))
-    });
-    let zip = candidate_filenames(&version, false).ok().and_then(|names| {
-        names
-            .into_iter()
-            .find(|n| release.assets.iter().any(|a| &a.name == n))
-            .or_else(|| filename(&version, false).ok())
-    });
-    let name = native.or(zip).ok_or(t().updater.arch)?;
+    let native = filename(&version, true).ok();
+    let zip = filename(&version, false).ok();
+    let installer = native
+        .as_ref()
+        .is_some_and(|name| release.assets.iter().any(|a| &a.name == name));
+    let name = if installer { native } else { zip }.ok_or(t().updater.arch)?;
     let Some(asset) = release.assets.into_iter().find(|a| a.name == name) else {
         return Ok(State::Missing(version));
     };
@@ -354,7 +317,6 @@ fn package_from(release: Release, version: String) -> Result<State> {
         size: asset.size,
         sha256: sha256.to_ascii_lowercase(),
         format,
-        asset: asset.name,
     }))
 }
 
@@ -388,26 +350,20 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
         let Ok(version) = Version::parse(entry.version.trim_start_matches('v')) else {
             continue;
         };
-        if !beta && !version.pre.is_empty() {
+        if !beta && is_preview_version(&version) {
             continue;
         }
         let normalized = version.to_string();
-        let encoded_tag = encode_url_segment(&format!("v{normalized}"));
-        let matches_url = |installer| {
-            candidate_filenames(&normalized, installer)
-                .ok()
-                .is_some_and(|names| {
-                    names.into_iter().any(|name| {
-                        let encoded_name = encode_url_segment(&name);
-                        let base = repository.trim_end_matches('/');
-                        entry.url
-                            == format!("{base}/releases/download/{encoded_tag}/{encoded_name}")
-                            || entry.url == format!("{base}/releases/download/v{normalized}/{name}")
-                    })
-                })
+        let url = |installer| {
+            filename(&normalized, installer).ok().map(|name| {
+                format!(
+                    "{}/releases/download/v{normalized}/{name}",
+                    repository.trim_end_matches('/')
+                )
+            })
         };
-        let native = matches_url(true);
-        if !native && !matches_url(false) {
+        let native = url(true).is_some_and(|u| u == entry.url);
+        if !native && url(false).is_none_or(|u| u != entry.url) {
             continue;
         }
         if entry.sha256.len() != 64
@@ -417,12 +373,13 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
             continue;
         }
         known = true;
-        if compare_versions(&version, &current).is_le() {
+        if cmp_version(&version, &current) != std::cmp::Ordering::Greater {
             continue;
         }
         let better = best.as_ref().is_none_or(|(v, n, _)| {
-            let ord = compare_versions(&version, v);
-            ord.is_gt() || (ord.is_eq() && native && !n)
+            let order = cmp_version(&version, v);
+            order == std::cmp::Ordering::Greater
+                || (order == std::cmp::Ordering::Equal && native && !*n)
         });
         if better {
             best = Some((version, native, entry));
@@ -431,8 +388,8 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
     let Some((version, _, entry)) = best else {
         return known.then_some(State::Current);
     };
-    let name = decode_url_segment(entry.url.rsplit('/').next().unwrap_or_default());
-    let format = Format::of(&name);
+    let name = entry.url.rsplit('/').next().unwrap_or_default();
+    let format = Format::of(name);
     Some(State::Available(Package {
         tag: format!("v{version}"),
         version: version.to_string(),
@@ -441,7 +398,6 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
         size: entry.size,
         sha256: entry.sha256.to_ascii_lowercase(),
         format,
-        asset: name,
     }))
 }
 
@@ -450,16 +406,6 @@ fn list_candidate<'a>(
     current: &Version,
     beta: bool,
 ) -> Option<(&'a Release, Version)> {
-    let is_compatible = |r: &Release, v: &Version| {
-        !cfg!(target_os = "macos")
-            || [true, false].into_iter().any(|native| {
-                candidate_filenames(&v.to_string(), native).is_ok_and(|names| {
-                    names
-                        .iter()
-                        .any(|name| r.assets.iter().any(|a| &a.name == name))
-                })
-            })
-    };
     releases
         .iter()
         .filter_map(|r| {
@@ -475,16 +421,25 @@ fn list_candidate<'a>(
                 &r.tag_name
             };
             let v = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
-            if !compare_versions(&v, current).is_gt() || (!beta && !v.pre.is_empty()) {
+            if cmp_version(&v, current) != std::cmp::Ordering::Greater
+                || (!beta && is_preview_version(&v))
+            {
                 return None;
             }
             Some((r, v))
         })
-        .max_by(|(r1, v1), (r2, v2)| {
+        .max_by(|(ra, va), (rb, vb)| {
             // Desktop-only releases can precede an experimental Mac build in the same feed.
-            (is_compatible(r1, v1), r1.prerelease)
-                .cmp(&(is_compatible(r2, v2), r2.prerelease))
-                .then_with(|| compare_versions(v1, v2))
+            let compatible = |r: &Release, v: &Version| {
+                !cfg!(target_os = "macos")
+                    || [true, false].into_iter().any(|native| {
+                        filename(&v.to_string(), native)
+                            .is_ok_and(|name| r.assets.iter().any(|a| a.name == name))
+                    })
+            };
+            (compatible(ra, va), ra.prerelease)
+                .cmp(&(compatible(rb, vb), rb.prerelease))
+                .then_with(|| cmp_version(va, vb))
         })
 }
 
@@ -523,6 +478,7 @@ impl Meter {
 struct Worker {
     port: Option<u16>,
     beta: bool,
+    mirror: crate::preferences::UpdateMirror,
     manifest: String,
     repository: String,
     events: mpsc::Sender<State>,
@@ -749,17 +705,22 @@ impl Worker {
             .ok_or(NETWORK)
     }
 
+    /// The `+` of an interface revision has to be escaped in the path.
+    fn release_url(&self, tag: &str, file: &str) -> String {
+        format!(
+            "{}/releases/download/{}/{file}",
+            self.repository.trim_end_matches('/'),
+            tag.replace('+', "%2B")
+        )
+    }
+
     /// GitHub's API sometimes omits digests or answers 403. SHA256SUMS.txt is the same list the release publishes.
     fn checksums(
         &self,
         dir: &Path,
         tag: &str,
     ) -> Option<std::collections::BTreeMap<String, String>> {
-        let url = format!(
-            "{}/releases/download/{}/SHA256SUMS.txt",
-            self.repository.trim_end_matches('/'),
-            encode_url_segment(tag)
-        );
+        let url = self.release_url(tag, "SHA256SUMS.txt");
         let tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
         if self.fetch(&url, tmp.path(), None, 0, false).ok()? != 200 {
             return None;
@@ -842,7 +803,7 @@ impl Worker {
         let Some(tag) = page
             .split("/tag/")
             .nth(1)
-            .map(|s| decode_url_segment(s.trim_end_matches('/')))
+            .map(|s| s.trim_end_matches('/').replace("%2B", "+"))
         else {
             return Ok(None);
         };
@@ -850,23 +811,15 @@ impl Worker {
             return Ok(None);
         };
         let version = tag.trim_start_matches('v');
-        let name = candidate_filenames(version, true)
+        let name = filename(version, true)
             .ok()
-            .and_then(|names| names.into_iter().find(|n| sums.contains_key(n)))
-            .or_else(|| {
-                candidate_filenames(version, false)
-                    .ok()
-                    .and_then(|names| names.into_iter().find(|n| sums.contains_key(n)))
-            });
+            .filter(|name| sums.contains_key(name))
+            .or_else(|| filename(version, false).ok())
+            .filter(|name| sums.contains_key(name));
         let Some(name) = name else {
             return Ok(None);
         };
-        let url = format!(
-            "{}/releases/download/{}/{}",
-            self.repository.trim_end_matches('/'),
-            encode_url_segment(&tag),
-            encode_url_segment(&name)
-        );
+        let url = self.release_url(&tag, &name);
         let Ok(size) = self.content_length(&url) else {
             return Ok(None);
         };
@@ -968,12 +921,11 @@ impl Worker {
     }
 
     fn download(&self, dir: &Path, p: &Package) -> Result<State> {
-        let url = format!(
-            "{}/releases/download/{}/{}",
-            self.repository.trim_end_matches('/'),
-            encode_url_segment(&p.tag),
-            encode_url_segment(&p.asset_name()?)
-        );
+        let direct = self.release_url(&p.tag, &filename(&p.version, p.installer)?);
+        // Only the large binary package goes through the acceleration mirror;
+        // manifests and digests stay on official endpoints so SHA-256 verification
+        // remains tamper-evident.
+        let url = self.mirror.rewrite(&direct);
         self.download_from(dir, p, &url)
     }
 
@@ -1062,23 +1014,14 @@ impl Package {
     pub fn appimage(&self) -> bool {
         self.format == Format::AppImage
     }
-    fn asset_name(&self) -> Result<String> {
-        if self.asset.is_empty() {
-            filename(&self.version, self.installer)
-        } else {
-            Ok(self.asset.clone())
-        }
-    }
     fn partial(&self, dir: &Path) -> PathBuf {
         dir.join(format!(
             "v{}-{}-{}.part",
-            self.version.replace('+', "."),
-            self.size,
-            self.sha256
+            self.version, self.size, self.sha256
         ))
     }
     fn path(&self, dir: &Path) -> Result<PathBuf> {
-        Ok(dir.join(self.asset_name()?.replace('+', ".")))
+        Ok(dir.join(filename(&self.version, self.installer)?))
     }
 }
 
@@ -1234,6 +1177,8 @@ pub struct Manager {
     pub confirm: bool,
     pub port: Option<u16>,
     pub beta: bool,
+    pub mirror: crate::preferences::UpdateMirror,
+    release: bool,
     pending_check: bool,
     dir: PathBuf,
     next: Option<Instant>,
@@ -1241,20 +1186,30 @@ pub struct Manager {
 }
 impl Manager {
     pub fn new(dir: &Path, enabled: bool) -> Self {
+        Self::with_release(dir, enabled, crate::IS_RELEASE)
+    }
+
+    fn with_release(dir: &Path, enabled: bool, release: bool) -> Self {
+        let active = release && enabled;
         Self {
-            state: State::Idle,
+            state: if release { State::Idle } else { State::Current },
             prompt: false,
             confirm: false,
             port: None,
             beta: false,
+            mirror: crate::preferences::UpdateMirror::default(),
+            release,
             pending_check: false,
             dir: dir.join("updates"),
-            next: enabled.then(|| Instant::now() + Duration::from_secs(15)),
+            next: active.then(|| Instant::now() + Duration::from_secs(15)),
             job: None,
         }
     }
 
     pub fn wait(&self) -> Option<Duration> {
+        if !self.release {
+            return None;
+        }
         if self.job.is_some() {
             Some(Duration::from_millis(150))
         } else {
@@ -1264,6 +1219,11 @@ impl Manager {
     }
 
     pub fn tick(&mut self, enabled: bool) -> bool {
+        if !self.release {
+            self.next = None;
+            self.pending_check = false;
+            return false;
+        }
         if !enabled {
             self.next = None;
         } else if self.next.is_none() {
@@ -1331,7 +1291,7 @@ impl Manager {
 
     /// Switching channels drops the in-flight check or download and looks up the new channel.
     pub fn set_beta(&mut self, beta: bool) -> bool {
-        if self.beta == beta {
+        if !self.release || self.beta == beta {
             return false;
         }
         self.beta = beta;
@@ -1347,6 +1307,9 @@ impl Manager {
     // Only a package selected by the backend can be installed. Never accept an IPC path.
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn install(&mut self) -> bool {
+        if !self.release {
+            return false;
+        }
         let State::Ready(pkg) = &self.state else {
             return false;
         };
@@ -1365,6 +1328,13 @@ impl Manager {
     }
 
     pub fn command(&mut self, action: Action) {
+        if !self.release {
+            self.prompt = false;
+            self.confirm = false;
+            self.pending_check = false;
+            self.next = None;
+            return;
+        }
         if matches!(action, Action::Dismiss | Action::Details) {
             self.confirm = false;
             self.prompt = matches!(action, Action::Details)
@@ -1421,6 +1391,7 @@ impl Manager {
         let worker = Worker {
             port: self.port,
             beta,
+            mirror: self.mirror,
             manifest: MANIFEST.into(),
             repository: env!("CARGO_PKG_REPOSITORY").into(),
             events,

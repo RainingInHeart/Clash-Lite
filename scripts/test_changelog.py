@@ -12,6 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import changelog
 import publish
 from release import git, next_version, plan, prepare
+import verify_release
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 MAIN = "refs/heads/main"
 FEATURE = "refs/heads/feature"
@@ -36,8 +39,23 @@ def repository():
             git("config", "core.hooksPath", "unused-hooks")
             git("remote", "add", "origin", "../remote.git")
             LOG.write_text(BASE + "- **A**：one\n", encoding="utf-8")
-            for filename in ("Cargo.toml", "Cargo.lock"):
-                Path(filename).write_text('name = "clashlite"\nversion = "1.0.0"\n')
+            Path("Cargo.toml").write_text(
+                '[package]\nname = "clashlite"\nversion.workspace = true\n\n'
+                '[workspace]\nmembers = [\n    ".",\n    "crates/sample",\n]\n\n'
+                '[workspace.package]\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            Path("crates/sample").mkdir(parents=True)
+            Path("crates/sample/Cargo.toml").write_text(
+                '[package]\nname = "clashlite-sample"\nversion.workspace = true\n',
+                encoding="utf-8",
+            )
+            Path("Cargo.lock").write_text(
+                '[[package]]\nname = "clashlite"\nversion = "1.0.0"\n\n'
+                '[[package]]\nname = "clashlite-sample"\nversion = "1.0.0"\n\n'
+                '[[package]]\nname = "other-dep"\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
             git("add", ".")
             git("commit", "-qm", "Start")
             git("tag", "v1.0.0")
@@ -51,17 +69,38 @@ class ReleaseTests(unittest.TestCase):
         for old, bump, channel, expected in [
             ("1.2.3", "major", "alpha", "2.0.0-alpha.1"),
             ("1.2.3", "minor", "beta", "1.3.0-beta.1"),
+            ("1.2.3", "minor", "rc", "1.3.0-rc.1"),
             ("1.2.3", "patch", "stable", "1.2.4"),
             ("1.2.3-alpha.9", "continue", "alpha", "1.2.3-alpha.10"),
             ("1.2.3-alpha.10", "continue", "beta", "1.2.3-beta.1"),
             ("1.2.3-beta.9", "continue", "beta", "1.2.3-beta.10"),
+            ("1.2.3-beta.10", "continue", "rc", "1.2.3-rc.1"),
+            ("1.2.3-rc.9", "continue", "rc", "1.2.3-rc.10"),
+            ("1.2.3-rc.10", "continue", "stable", "1.2.3"),
             ("1.2.3-beta.10", "continue", "stable", "1.2.3"),
+            ("0.6.0", "patch", "stable", "0.6.1"),
         ]:
             self.assertEqual(next_version(old, bump, channel), expected)
+        self.assertEqual(next_version("0.6.0", "patch", "stable", "fix"), "0.6.1-fix")
+        self.assertEqual(next_version("0.6.1-rc.5", "continue", "stable", "fix"), "0.6.1-fix")
+        self.assertEqual(next_version("0.6.1", "continue", "stable", "fix"), "0.6.1-fix")
+        self.assertFalse(changelog.is_preview("0.6.1-fix"))
+        self.assertTrue(changelog.is_preview("0.6.1-rc.5"))
+        self.assertLess(changelog.version_key("0.6.1-rc.9"), changelog.version_key("0.6.1-fix"))
+        self.assertLess(changelog.version_key("0.6.1"), changelog.version_key("0.6.1-fix"))
         with self.assertRaises(ValueError):
-            next_version("1.2.3-beta.1", "continue", "alpha")
+            next_version("0.6.0", "patch", "rc", "fix")
+        for old, channel in [
+            ("1.2.3-beta.1", "alpha"),
+            ("1.2.3-rc.1", "beta"),
+            ("1.2.3-rc.1", "alpha"),
+        ]:
+            with self.assertRaises(ValueError):
+                next_version(old, "continue", channel)
         with self.assertRaises(ValueError):
             next_version("1.2.3", "continue", "stable")
+        with self.assertRaises(ValueError):
+            next_version("0.6.1-fix", "continue", "stable", "fix")
 
     def test_incremental_previews_and_stable_reset(self):
         with repository():
@@ -81,10 +120,109 @@ class ReleaseTests(unittest.TestCase):
 
     def test_bad_records(self):
         with repository():
-            for invalid in ["no title", "- **A**：a\n- **A**：b", "## Unreleased", "## v2.0.0 - bad"]:
+            long_title = "标" * (changelog.MAX_TITLE_LEN + 1)
+            long_desc = "长" * changelog.MAX_LINE_LEN
+            for invalid in [
+                "no title",
+                "- **A**：a\n- **A**：b",
+                "## Unreleased",
+                "## v2.0.0 - bad",
+                f"- **{long_title}**：desc",
+                f"- **A**：{long_desc}",
+            ]:
                 LOG.write_text(BASE + invalid, encoding="utf-8")
                 with self.assertRaises(ValueError):
                     changelog.read_log()
+
+    def test_unreleased_quality_and_commit_audit(self):
+        with repository():
+            long_summary = "甲" * (changelog.WARN_DESC_LEN + 1)
+            LOG.write_text(
+                BASE
+                + f"- **过长总结**：{long_summary}\n"
+                + "- **多句合并**：改动一；改动二；改动三。\n"
+                + "- **单点修改**：修复某个具体问题。\n",
+                encoding="utf-8",
+            )
+            log = changelog.read_log()
+            warnings = changelog.unreleased_warnings(log)
+            self.assertEqual(len(warnings), 2)
+            self.assertIn("过长总结", warnings[0])
+            self.assertIn("多句合并", warnings[1])
+
+            Path("src").mkdir()
+            Path("src/app.rs").write_text("fn a() {}\n", encoding="utf-8")
+            git("add", "src/app.rs")
+            git("commit", "-qm", "fix(ui): 修复窗口闪烁")
+
+            Path("src/perf.rs").write_text("fn b() {}\n", encoding="utf-8")
+            git("add", "src/perf.rs")
+            git("commit", "-qm", "perf(macos): 缓存托盘图标")
+
+            Path("src/tests.rs").write_text("#[test] fn t() {}\n", encoding="utf-8")
+            git("add", "src/tests.rs")
+            git("commit", "-qm", "test(ui): 补充回归测试")
+
+            Path(".github/workflows").mkdir(parents=True)
+            Path(".github/workflows/ci.yml").write_text("name: ci\n", encoding="utf-8")
+            git("add", ".github/workflows/ci.yml")
+            git("commit", "-qm", "ci: 调整工作流")
+
+            candidates = changelog.candidate_commits("v1.0.0")
+            self.assertEqual(
+                [c["subject"] for c in candidates],
+                ["perf(macos): 缓存托盘图标", "fix(ui): 修复窗口闪烁"],
+            )
+            LOG.write_text(BASE + "- **窗口闪烁修复**：修复窗口闪烁。\n", encoding="utf-8")
+            git("add", "ChangeLog.md")
+            git("commit", "-qm", "docs: 补录部分日志")
+            audit = changelog.audit_warnings(changelog.read_log(), "v1.0.0")
+            self.assertTrue(any("2 runtime commit(s)" in w and "1 Unreleased" in w for w in audit))
+
+            LOG.write_text(
+                BASE + "- **窗口闪烁修复**：修复窗口闪烁。\n- **托盘图标缓存**：缓存托盘图标。\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(changelog.audit_warnings(changelog.read_log(), "v1.0.0"), [])
+
+    def test_prepare_updates_workspace_and_lock_members(self):
+        with repository():
+            prepare("1.0.1")
+            self.assertEqual(verify_release.check_workspace_versions(Path.cwd()), "1.0.1")
+            lock_text = Path("Cargo.lock").read_text(encoding="utf-8")
+            self.assertIn('name = "clashlite"\nversion = "1.0.1"', lock_text)
+            self.assertIn('name = "clashlite-sample"\nversion = "1.0.1"', lock_text)
+            self.assertIn('name = "other-dep"\nversion = "1.0.0"', lock_text)
+
+    def test_check_workspace_versions_catches_drift(self):
+        self.assertEqual(
+            verify_release.check_workspace_versions(REPO_ROOT),
+            verify_release.cargo_version(REPO_ROOT),
+        )
+        with repository():
+            Path("Cargo.toml").write_text(
+                '[package]\nname = "clashlite"\nversion = "1.0.0"\n\n'
+                '[workspace]\nmembers = [".", "crates/sample"]\n\n'
+                '[workspace.package]\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "version.workspace = true"):
+                verify_release.check_workspace_versions(Path.cwd())
+        with repository():
+            Path("crates/sample/Cargo.toml").write_text(
+                '[package]\nname = "clashlite-sample"\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "crates/sample/Cargo.toml"):
+                verify_release.check_workspace_versions(Path.cwd())
+        with repository():
+            Path("Cargo.lock").write_text(
+                '[[package]]\nname = "clashlite"\nversion = "1.0.0"\n\n'
+                '[[package]]\nname = "clashlite-sample"\nversion = "0.9.9"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "clashlite-sample: 0.9.9 != 1.0.0"):
+                verify_release.check_workspace_versions(Path.cwd())
 
     def test_global_tags_local_history(self):
         with repository():
@@ -97,6 +235,14 @@ class ReleaseTests(unittest.TestCase):
             data, notes = plan(MAIN, "all", "publish", "continue", "stable")
             self.assertNotIn("Experimental", notes)
             self.assertEqual(data["tag"], "v1.1.0")
+            self.assertEqual(plan(FEATURE, "all", "publish", "continue", "alpha")[0]["tag"],
+                             "v1.1.0-alpha.11")
+            # Main can still cut 1.0.x stable patches while 1.1.0-alpha.x previews exist.
+            patch_plan, _ = plan(MAIN, "all", "publish", "patch", "stable")
+            self.assertEqual(patch_plan["tag"], "v1.0.1")
+            self.assertEqual(patch_plan["previous"], "1.0.0")
+            git("tag", "v1.0.1")
+            self.assertEqual(plan(MAIN, "all", "publish", "patch", "stable")[0]["tag"], "v1.0.2")
             self.assertEqual(plan(FEATURE, "all", "publish", "continue", "alpha")[0]["tag"],
                              "v1.1.0-alpha.11")
             self.assertEqual(len(plan(FEATURE, "macos", "build", "patch", "stable")[0]["matrix"]["include"]), 2)
@@ -159,6 +305,57 @@ class ReleaseTests(unittest.TestCase):
             gh.side_effect = ['[{"tagName":"v1.1.0-alpha.1","isDraft":false}]']
             with self.assertRaises(ValueError):
                 publish.publish(FEATURE, released, tag, "publish", tag)
+
+    @patch("publish.gh")
+    def test_stable_patch_publishes_and_resumes_alongside_newer_preview(self, gh):
+        with repository():
+            git("switch", "-qc", "feature")
+            git("commit", "-q", "--allow-empty", "-m", "Preview work")
+            git("tag", "v1.1.0-alpha.2")
+            git("push", "-q", "origin", "feature", "refs/tags/v1.1.0-alpha.2")
+            git("switch", "-q", "main")
+            git("push", "-q", "origin", "main")
+            original = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", original)
+            prepare("1.0.1")
+            changelog.archive("v1.0.1", DAY)
+            # First attempt uploads fail after pushing tag; must pass version guard despite v1.1.0-alpha.2.
+            gh.side_effect = [
+                '[{"tagName":"v1.1.0-alpha.2","isDraft":false}]',
+                "",
+                subprocess.CalledProcessError(1, "gh"),
+            ]
+            with self.assertRaises(subprocess.CalledProcessError):
+                publish.publish(MAIN, original, "v1.0.1", "publish", "")
+            released = git("rev-parse", "HEAD")
+            self.assertEqual(git("ls-remote", "origin", "refs/tags/v1.0.1").split()[0], released)
+            # Resume must also succeed on main while v1.1.0-alpha.2 exists.
+            git("switch", "-q", "main")
+            git("pull", "-q", "--ff-only", "origin", "main")
+            data, _ = plan(MAIN, "all", "publish", "patch", "stable", "v1.0.1")
+            self.assertEqual(data["tag"], "v1.0.1")
+            git("checkout", "-q", "--detach", data["source"])
+            gh.side_effect = [
+                '[{"tagName":"v1.1.0-alpha.2","isDraft":false},{"tagName":"v1.0.1","isDraft":true}]',
+                "",
+                "",
+            ]
+            publish.publish(MAIN, released, "v1.0.1", "publish", "v1.0.1")
+            self.assertIn("--latest=true", gh.call_args.args)
+            self.assertIn("--prerelease=false", gh.call_args.args)
+
+    @patch("publish.gh")
+    def test_stable_fix_suffix_publishes_as_latest(self, gh):
+        with repository():
+            git("push", "-q", "origin", "main")
+            original = git("rev-parse", "HEAD")
+            git("checkout", "-q", "--detach", original)
+            prepare("1.0.1-fix")
+            changelog.archive("v1.0.1-fix", DAY)
+            gh.side_effect = ['[]', "", "", ""]
+            publish.publish(MAIN, original, "v1.0.1-fix", "publish", "")
+            self.assertIn("--latest=true", gh.call_args.args)
+            self.assertIn("--prerelease=false", gh.call_args.args)
 
 
 if __name__ == "__main__":

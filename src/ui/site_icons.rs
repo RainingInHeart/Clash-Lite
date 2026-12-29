@@ -45,7 +45,7 @@ const MARKS: [(&str, &[u8], Option<u32>); 9] = [
     (
         "chatgpt.com",
         include_bytes!("../../assets/marks/chatgpt.svg"),
-        Some(0x10a37f),
+        Some(0x101114),
     ),
     (
         "gemini.google.com",
@@ -56,6 +56,50 @@ const MARKS: [(&str, &[u8], Option<u32>); 9] = [
 
 thread_local! {
     static CACHE: [std::cell::OnceCell<Option<ImageSrc>>; MARKS.len()] = Default::default();
+    static DARK_CACHE: [std::cell::OnceCell<Option<ImageSrc>>; MARKS.len()] = Default::default();
+}
+
+#[cfg(windows)]
+pub(super) fn webview_mark(host: &str) -> Option<ImageSrc> {
+    lookup(webview_target(host)?)
+}
+
+#[cfg(any(windows, test))]
+fn webview_target(host: &str) -> Option<&'static str> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let belongs =
+        |base: &str| host == base || host.strip_suffix(base).is_some_and(|s| s.ends_with('.'));
+    if [
+        "office.com",
+        "office365.com",
+        "microsoft.com",
+        "skype.com",
+        "live.com",
+        "microsoftonline.com",
+    ]
+    .into_iter()
+    .any(belongs)
+    {
+        return Some("www.microsoft.com");
+    }
+    MARKS
+        .iter()
+        .map(|(name, ..)| *name)
+        .find(|name| belongs(name.trim_start_matches("www.")))
+}
+
+#[test]
+fn webview_domains_respect_site_boundaries() {
+    assert_eq!(
+        webview_target("config.edge.skype.com"),
+        Some("www.microsoft.com")
+    );
+    assert_eq!(
+        webview_target("substrate.office.com"),
+        Some("www.microsoft.com")
+    );
+    assert_eq!(webview_target("not-office.com"), None);
+    assert_eq!(webview_target("office.com.example.org"), None);
 }
 
 pub(super) fn lookup(host: &str) -> Option<ImageSrc> {
@@ -67,14 +111,29 @@ pub(super) fn lookup(host: &str) -> Option<ImageSrc> {
     })
 }
 
-pub(super) fn probe_mark(target: crate::proxy::ProbeTarget) -> Option<ImageSrc> {
-    use crate::proxy::ProbeTarget::*;
-    lookup(match target {
+/// Offline vendor mark adapted for dark surfaces: monochrome black marks render
+/// crisp light ink in dark mode while multi-color and colored brand marks keep
+/// their original brand palette.
+pub(super) fn lookup_adaptive(host: &str, dark: bool) -> Option<ImageSrc> {
+    if !dark {
+        return lookup(host);
+    }
+    let id = MARKS.iter().position(|(target, ..)| *target == host)?;
+    let tint = match MARKS[id].2 {
+        Some(0x19191c | 0x18181b | 0x101114) => Some(0xf1f3f6),
+        other => other,
+    };
+    DARK_CACHE.with(|cache| cache[id].get_or_init(|| raster(MARKS[id].1, tint)).clone())
+}
+
+pub(super) fn probe_host(target: clashlite::proxy::ProbeTarget) -> &'static str {
+    use clashlite::proxy::ProbeTarget::*;
+    match target {
         Google => "www.google.com",
         Cloudflare => "cloudflare.com",
         Apple => "www.apple.com",
         Microsoft => "www.microsoft.com",
-    })
+    }
 }
 
 fn raster(data: &[u8], tint: Option<u32>) -> Option<ImageSrc> {
@@ -120,6 +179,21 @@ mod tests {
     }
 
     #[test]
+    fn probe_targets_map_to_their_vendor_marks() {
+        use clashlite::proxy::ProbeTarget;
+        for (target, expected) in [
+            (ProbeTarget::Google, "www.google.com"),
+            (ProbeTarget::Cloudflare, "cloudflare.com"),
+            (ProbeTarget::Apple, "www.apple.com"),
+            (ProbeTarget::Microsoft, "www.microsoft.com"),
+        ] {
+            let host = probe_host(target);
+            assert_eq!(host, expected);
+            assert!(lookup(host).is_some(), "{}: {host}", target.label());
+        }
+    }
+
+    #[test]
     fn other_hosts_get_no_brand() {
         for host in [
             "api.github.com",
@@ -130,5 +204,45 @@ mod tests {
         ] {
             assert!(lookup(host).is_none(), "{host}");
         }
+    }
+
+    #[test]
+    fn chatgpt_and_gemini_marks_use_updated_brand_palettes() {
+        let chatgpt = raster_pixels(
+            include_bytes!("../../assets/marks/chatgpt.svg"),
+            Some(0x101114),
+        )
+        .expect("chatgpt mark renders");
+        let opaque_chatgpt: Vec<_> = chatgpt.pixels().filter(|p| p[3] > 200).collect();
+        assert!(opaque_chatgpt.len() > 200);
+        assert!(
+            opaque_chatgpt
+                .iter()
+                .all(|p| p[0] == 0x10 && p[1] == 0x11 && p[2] == 0x14),
+            "ChatGPT mark should render monochrome black"
+        );
+
+        let gemini = raster_pixels(include_bytes!("../../assets/marks/gemini.svg"), None)
+            .expect("gemini mark renders");
+        let top = gemini.get_pixel(24, 6);
+        let left = gemini.get_pixel(6, 24);
+        let bottom = gemini.get_pixel(24, 42);
+        let right = gemini.get_pixel(42, 24);
+        assert!(
+            top[3] > 200 && top[0] > 200 && top[0] > top[2],
+            "top red: {top:?}"
+        );
+        assert!(
+            left[3] > 200 && left[0] > 200 && left[1] > 150,
+            "left yellow: {left:?}"
+        );
+        assert!(
+            bottom[3] > 200 && bottom[1] > 140 && bottom[1] > bottom[0],
+            "bottom green: {bottom:?}"
+        );
+        assert!(
+            right[3] > 200 && right[2] > 200 && right[2] > right[0],
+            "right blue: {right:?}"
+        );
     }
 }

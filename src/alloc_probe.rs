@@ -61,6 +61,16 @@ fn measure(mut f: impl FnMut()) -> Cost {
     }
 }
 
+/// Counter snapshot without resetting: deltas stay meaningful next to
+/// parallel tests (exact per-call baselines still need `--test-threads=1`).
+pub(crate) fn alloc_snapshot() -> (u64, u64, u64) {
+    (
+        ALLOCS.load(Ordering::Relaxed),
+        REALLOCS.load(Ordering::Relaxed),
+        BYTES.load(Ordering::Relaxed),
+    )
+}
+
 fn report(name: &str, calls: u64, c: Cost) {
     println!(
         "{name}: calls={calls} allocs={} reallocs={} bytes={} ns_per_call={}",
@@ -157,11 +167,11 @@ fn seed() {
     let targets: Vec<(String, bool)> = (0..512)
         .map(|i| (format!("synthetic-target-{i}"), i % 2 == 0))
         .collect();
-    let events: VecDeque<(u64, &'static str, String)> = (0..300)
+    let events: VecDeque<(u64, String, String)> = (0..300)
         .map(|i| {
             (
                 1_700_000_000 + i,
-                ["INFO", "WARN", "ERROR", "DEBUG"][i as usize % 4],
+                ["INFO", "WARN", "ERROR", "DEBUG"][i as usize % 4].to_owned(),
                 big(&format!("synthetic-event-{i} "), 256),
             )
         })
@@ -199,7 +209,7 @@ fn seed() {
     s.status = std::sync::Arc::new(status);
     s.groups = Some(std::sync::Arc::new(snapshot));
     s.providers = Some(std::sync::Arc::new(providers));
-    s.rules = std::sync::Arc::new(rules);
+    s.rules = std::sync::Arc::new(super::RuleList::new(rules));
     s.route_targets = std::sync::Arc::new(targets);
     s.events = std::sync::Arc::new(events);
     s.core_logs = std::sync::Arc::new(core_logs);
@@ -238,7 +248,7 @@ fn legacy_rules() -> Vec<Rule> {
         .lock()
         .expect("synthetic state")
         .rules
-        .as_ref()
+        .items
         .clone()
 }
 
@@ -261,7 +271,7 @@ fn legacy_core_logs() -> Vec<Entry> {
         .collect()
 }
 
-fn legacy_events() -> Vec<(u64, &'static str, String)> {
+fn legacy_events() -> Vec<(u64, String, String)> {
     super::state()
         .lock()
         .expect("synthetic state")
@@ -281,7 +291,7 @@ fn legacy_flows() -> Vec<std::sync::Arc<Flow>> {
 }
 
 fn legacy_visible(
-    entries: impl IntoIterator<Item = (u64, &'static str, String)>,
+    entries: impl IntoIterator<Item = (u64, String, String)>,
     level: Option<&str>,
     query: &str,
     limit: usize,
@@ -301,7 +311,7 @@ fn legacy_visible(
 fn legacy_core_screen(level: Option<&str>, query: &str, limit: usize) -> (usize, usize) {
     let entries: Vec<_> = legacy_core_logs()
         .into_iter()
-        .map(|entry| (entry.time, entry.level.badge(), entry.text))
+        .map(|entry| (entry.time, entry.level.badge().to_owned(), entry.text))
         .collect();
     legacy_visible(entries, level, query, limit)
 }
@@ -312,7 +322,7 @@ fn legacy_events_screen(level: Option<&str>, query: &str, limit: usize) -> (usiz
 
 fn shared_core_screen(level: Option<&str>, query: &str, limit: usize) -> (usize, usize) {
     let logs = super::core_logs();
-    let (total, rows) = crate::ui::visible_log_rows(
+    let (total, rows) = crate::logs::visible_rows(
         logs.iter()
             .map(|entry| (entry.time, entry.level.badge(), entry.text.as_str())),
         level,
@@ -324,10 +334,10 @@ fn shared_core_screen(level: Option<&str>, query: &str, limit: usize) -> (usize,
 
 fn shared_events_screen(level: Option<&str>, query: &str, limit: usize) -> (usize, usize) {
     let events = super::events();
-    let (total, rows) = crate::ui::visible_log_rows(
+    let (total, rows) = crate::logs::visible_rows(
         events
             .iter()
-            .map(|(time, level, msg)| (*time, *level, msg.as_str())),
+            .map(|(time, level, msg)| (*time, level.as_str(), msg.as_str())),
         level,
         query,
         limit,
@@ -373,7 +383,7 @@ fn synthetic_alloc_probe() {
         "rules",
         200,
         || legacy_rules().len(),
-        || super::rules().len(),
+        || super::rules().items.len(),
     );
     compare(
         "route_targets",
@@ -421,4 +431,73 @@ fn synthetic_alloc_probe() {
             || total(shared_events_screen(None, query, 200)),
         );
     }
+}
+
+/// P2 guardrail: `home_traffic()` snapshot read. The traffic summary and
+/// the 301-entry sample deque are both shared through `Arc`, so a snapshot
+/// read must not allocate. Seeding mutates process-wide session state,
+/// so like `synthetic_alloc_probe` this is env-gated and must run
+/// single-threaded:
+/// `CLASH_LITE_ALLOC_PROBE=1 cargo test --locked --lib session::alloc_probe::home_traffic_alloc_baseline -- --exact --test-threads=1 --nocapture`
+#[test]
+fn home_traffic_alloc_baseline() {
+    if std::env::var_os("CLASH_LITE_ALLOC_PROBE").is_none() {
+        return;
+    }
+    let samples: VecDeque<(u64, u64)> = (0..301).map(|i| (i * 1024, i * 512)).collect();
+    let shared_samples = std::sync::Arc::new(samples.clone());
+    let summary = std::sync::Arc::new(crate::traffic::Summary {
+        today: (1_000_000, 2_000_000),
+        month: (3_000_000, 4_000_000),
+        days: (0..30i64)
+            .map(|day| (20_000 + day, (day as u64) * 1000, (day as u64) * 500))
+            .collect(),
+    });
+    {
+        let mut state = super::state().lock().expect("session state");
+        state.status = std::sync::Arc::new(Status {
+            phase: Phase::Running,
+            rate: Some(crate::core::Rate { down: 111, up: 222 }),
+            samples: std::sync::Arc::clone(&shared_samples),
+            traffic: std::sync::Arc::clone(&summary),
+            ..Default::default()
+        });
+    }
+
+    let snap = super::home_traffic();
+    assert_eq!(snap.rate.map(|rate| (rate.down, rate.up)), Some((111, 222)));
+    assert_eq!(&*snap.samples, &samples);
+    assert!(std::sync::Arc::ptr_eq(&snap.samples, &shared_samples));
+    assert!(std::sync::Arc::ptr_eq(&snap.traffic, &summary));
+    assert_eq!(snap.traffic.today, (1_000_000, 2_000_000));
+
+    const CALLS: u64 = 200;
+    let (allocs0, reallocs0, bytes0) = alloc_snapshot();
+    let start = Instant::now();
+    let mut sink = 0u64;
+    for _ in 0..CALLS {
+        let snap = super::home_traffic();
+        sink = sink.wrapping_add(snap.samples.len() as u64 + snap.traffic.today.0);
+        assert!(std::sync::Arc::ptr_eq(&snap.samples, &shared_samples));
+        assert!(std::sync::Arc::ptr_eq(&snap.traffic, &summary));
+    }
+    let elapsed_ms = start.elapsed().as_millis();
+    let (allocs1, reallocs1, bytes1) = alloc_snapshot();
+    let (allocs, reallocs, bytes) = (allocs1 - allocs0, reallocs1 - reallocs0, bytes1 - bytes0);
+    eprintln!(
+        "home_traffic_alloc_baseline: calls={CALLS} allocs_per_call={:.2} \
+         reallocs_per_call={:.2} bytes_per_call={:.1} ms={elapsed_ms} sink={sink}",
+        allocs as f64 / CALLS as f64,
+        reallocs as f64 / CALLS as f64,
+        bytes as f64 / CALLS as f64,
+    );
+    // P2: samples are shared via Arc, so home_traffic() must not allocate.
+    assert_eq!(
+        allocs, 0,
+        "expected zero allocs, got {allocs} for {CALLS} calls"
+    );
+    assert_eq!(
+        bytes, 0,
+        "expected zero bytes, got {bytes} for {CALLS} calls"
+    );
 }

@@ -4,8 +4,37 @@ pub struct Library {
     pub cards: Vec<Card>,
     pub busy: bool,
     #[serde(default)]
+    pub refreshing: Option<u64>,
+    #[serde(default)]
     pub automatic: bool,
     pub result: Option<Result<String, String>>,
+    /// The batch refresh running now or just finished.
+    #[serde(default)]
+    pub updates: Option<crate::subscriptions::Batch>,
+    /// The user asked to stop the batch; the download in flight still finishes.
+    #[serde(default)]
+    pub cancelling: bool,
+    /// Name of the card removed last while the service can still put it back.
+    #[serde(default)]
+    pub removed: Option<String>,
+    /// Remote node sources by card id. Their nodes only appear once Concord loads them.
+    #[serde(default)]
+    pub sources: std::collections::BTreeMap<u64, usize>,
+}
+impl Library {
+    /// What a card holds: its own nodes, and the remote node sources it refers to.
+    /// "0 nodes" is only true of a card without either.
+    pub fn node_summary(&self, card: &Card) -> Option<String> {
+        let sources = self.sources.get(&card.id).copied().unwrap_or_default();
+        let parts = [
+            card.nodes
+                .filter(|&n| n > 0 || sources == 0)
+                .map(|n| t().files.nodes(n)),
+            (sources > 0).then(|| t().files.sources(sources)),
+        ];
+        let text = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        (!text.is_empty()).then_some(text)
+    }
 }
 /// Serialized in lowercase, as the earlier string values were.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,12 +52,14 @@ pub struct Status {
     #[serde(default)]
     pub started_at: u64,
     #[serde(default)]
+    pub proxy_started_at: u64,
+    #[serde(default)]
     pub bandwidth: Box<crate::bandwidth::Report>,
-    #[serde(skip)]
+    #[serde(default)]
     pub bandwidth_auto: bool,
-    #[serde(skip)]
+    #[serde(default)]
     pub delay_group: Option<String>,
-    #[serde(skip)]
+    #[serde(default)]
     pub delay_node: Option<String>,
     #[serde(default)]
     pub update: Box<crate::updater::State>,
@@ -38,9 +69,9 @@ pub struct Status {
     pub update_confirm: bool,
     #[serde(default)]
     pub network: Mode,
-    #[serde(skip)]
+    #[serde(default)]
     pub tun_authorizing: bool,
-    #[serde(skip)]
+    #[serde(default)]
     pub proxy_authorizing: bool,
     #[serde(default)]
     pub system_proxy: Option<crate::network::SystemProxy>,
@@ -62,21 +93,29 @@ pub struct Status {
     pub yaml: String,
     pub phase: Phase,
     pub error: Option<String>,
+    #[serde(default)]
+    pub restart_exhausted: bool,
     pub version: String,
+    #[serde(default)]
     pub mode: crate::proxy::ProxyMode,
+    #[serde(default)]
+    pub favorites: std::collections::BTreeSet<String>,
     pub endpoint: String,
     #[serde(default)]
     pub http_port: Option<u16>,
     pub rate: Option<Rate>,
     #[serde(skip)]
-    pub samples: std::collections::VecDeque<(u64, u64)>,
+    pub samples: std::sync::Arc<std::collections::VecDeque<(u64, u64)>>,
     /// Bytes down and up since this core started, summed from its once-a-second rates.
     #[serde(skip)]
     pub totals: (u64, u64),
     #[serde(skip)]
     pub traffic: std::sync::Arc<crate::traffic::Summary>,
-    #[serde(skip)]
+    #[serde(default)]
     pub geo: GeoState,
+    /// The last quick repair, kept only while it has something to show.
+    #[serde(default)]
+    pub repair: Option<RepairReport>,
 }
 impl Status {
     /// Equality of everything except the four live traffic fields. The session
@@ -84,6 +123,7 @@ impl Status {
     /// without cloning the previous status or its sample buffers.
     pub(crate) fn same_without_live_samples(&self, other: &Self) -> bool {
         self.started_at == other.started_at
+            && self.proxy_started_at == other.proxy_started_at
             && self.bandwidth == other.bandwidth
             && self.bandwidth_auto == other.bandwidth_auto
             && self.delay_group == other.delay_group
@@ -107,11 +147,14 @@ impl Status {
             && self.yaml == other.yaml
             && self.phase == other.phase
             && self.error == other.error
+            && self.restart_exhausted == other.restart_exhausted
             && self.version == other.version
             && self.mode == other.mode
+            && self.favorites == other.favorites
             && self.endpoint == other.endpoint
             && self.http_port == other.http_port
             && self.geo == other.geo
+            && self.repair == other.repair
     }
 
     pub fn testing(&self) -> bool {
@@ -142,6 +185,11 @@ impl Status {
             bypass: files.bypass.clone(),
             available: files.exe.is_file(),
             version: env!("CONCORD_VERSION").into(),
+            favorites: files
+                .profiles
+                .choices()
+                .map(|c| c.favorites.clone())
+                .unwrap_or_default(),
             error: (!files.exe.is_file()).then(|| t().service.core_missing.into()),
             yaml: cards
                 .iter()
@@ -149,6 +197,11 @@ impl Status {
                 .map_or_else(|| name(&files.yaml), |p| p.name.clone()),
             library: Box::new(Library {
                 cards,
+                removed: files
+                    .profiles
+                    .removed_card()
+                    .map(|kept| kept.name().to_owned()),
+                sources: files.profiles.sources(),
                 ..Default::default()
             }),
             phase: Phase::Idle,
@@ -165,9 +218,10 @@ pub enum Action {
     Stop,
     Restart,
 }
+
 #[derive(Serialize, Deserialize)]
 pub enum Message {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     #[serde(skip)]
     CrashTestCore,
     Bandwidth(Option<(String, bool)>),
@@ -176,12 +230,33 @@ pub enum Message {
     ReadRules,
     #[serde(skip)]
     ReadLink(u64, async_channel::Sender<Option<String>>),
+    #[serde(skip)]
+    ReadHistory(
+        u64,
+        async_channel::Sender<Vec<crate::subscriptions::Version>>,
+    ),
+    #[serde(skip)]
+    ReadVersion {
+        id: u64,
+        version: String,
+        tx: async_channel::Sender<Result<String, String>>,
+    },
+    /// Ends the undo window of the last removal from its strip.
+    DismissRemoval,
+    #[serde(skip)]
+    RenderConfig(async_channel::Sender<Result<String, String>>),
+    QuickRepair,
     Connections(u64),
     CloseConnections(Option<String>),
     Subscription(Operation),
+    /// Stops the running batch refresh after the download in flight.
+    CancelUpdates,
+    Feature(crate::features::common::FeatureCommand),
 
     #[serde(skip)]
-    Prepared(Result<Catalog, &'static str>),
+    Prepared(crate::subscriptions::Prepared),
+    #[serde(skip)]
+    EnhanceDrafts(Vec<crate::features::Draft>),
     Proxy(crate::proxy::Request),
     Run(Action),
     Pick(PathBuf),
@@ -195,6 +270,8 @@ pub enum Message {
         links: bool,
     },
     Restore(PathBuf),
+    #[serde(skip)]
+    RestoreBundle(Box<crate::backup::Bundle>),
     Geo(GeoRequest),
     Quit,
 }
@@ -207,11 +284,46 @@ pub enum GeoRequest {
     },
     Reset,
 }
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GeoState {
     pub meta: crate::geo::Meta,
     pub busy: bool,
-    pub result: Option<Result<&'static str, &'static str>>,
+    pub result: Option<Result<String, String>>,
+}
+
+/// UI-independent control handle over the Rust service thread, shared by desktop UI,
+/// headless tests, and future Web dashboard backends.
+#[derive(Clone)]
+pub struct ServiceClient {
+    tx: mpsc::Sender<Message>,
+}
+
+#[allow(dead_code)]
+impl ServiceClient {
+    pub fn new(tx: mpsc::Sender<Message>) -> Self {
+        Self { tx }
+    }
+    pub fn send(&self, msg: Message) -> bool {
+        self.tx.send(msg).is_ok()
+    }
+    pub fn run(&self, action: Action) -> bool {
+        self.send(Message::Run(action))
+    }
+    pub fn set_pref(&self, change: Change) -> bool {
+        self.send(Message::Set(change))
+    }
+    pub fn set_network(&self, mode: Mode) -> bool {
+        self.send(Message::Network(mode))
+    }
+    pub fn proxy(&self, req: crate::proxy::Request) -> bool {
+        self.send(Message::Proxy(req))
+    }
+    pub fn quick_repair(&self) -> bool {
+        self.send(Message::QuickRepair)
+    }
+    pub fn quit(&self) -> bool {
+        self.send(Message::Quit)
+    }
 }
 
 #[cfg(test)]
@@ -223,7 +335,7 @@ mod tests {
         let base = Status::default();
         let mut live = base.clone();
         live.rate = Some(crate::core::Rate { down: 10, up: 20 });
-        live.samples.push_back((10, 20));
+        std::sync::Arc::make_mut(&mut live.samples).push_back((10, 20));
         live.totals = (30, 40);
         live.traffic = std::sync::Arc::new(Default::default());
 
@@ -246,6 +358,7 @@ mod tests {
         }
 
         changed!(started_at = 1);
+        changed!(proxy_started_at = 1);
         changed!(bandwidth_auto = true);
         changed!(delay_group = Some("synthetic-group".into()));
         changed!(delay_node = Some("synthetic-node".into()));
@@ -275,6 +388,7 @@ mod tests {
         changed!(yaml = "synthetic profile".into());
         changed!(phase = Phase::Idle);
         changed!(error = Some("synthetic error".into()));
+        changed!(restart_exhausted = true);
         changed!(version = "synthetic".into());
         changed!(mode = crate::proxy::ProxyMode::Direct);
         changed!(endpoint = "synthetic".into());
@@ -285,5 +399,14 @@ mod tests {
         let mut geo = base.clone();
         geo.geo.busy = true;
         assert!(!base.same_without_live_samples(&geo));
+        let mut removed = base.clone();
+        removed.library.removed = Some("removed last".into());
+        assert!(!base.same_without_live_samples(&removed));
+        changed!(
+            repair = Some(RepairReport {
+                blocked: Some(RepairBlock::NoConfig),
+                steps: Vec::new(),
+            })
+        );
     }
 }

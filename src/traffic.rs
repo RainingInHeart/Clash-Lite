@@ -1,16 +1,26 @@
 //! Daily download and upload totals, kept on this device only for the last 90 days.
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 const KEEP_DAYS: i64 = 90;
 const SHOWN_DAYS: i64 = 30;
 
 /// What the interface shows. Days count from 1970-01-01 in local time.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub today: (u64, u64),
     pub month: (u64, u64),
     /// The last 30 days, oldest first, including days without traffic.
     pub days: Vec<(i64, u64, u64)>,
+}
+
+impl Summary {
+    /// Whether a [`History`] computed this summary. A computed one lists every
+    /// day it shows; the default lists none, and its zero totals are unknown
+    /// rather than empty.
+    pub fn is_computed(&self) -> bool {
+        !self.days.is_empty()
+    }
 }
 
 pub struct History {
@@ -153,5 +163,10 @@ mod tests {
         assert_eq!(again.summary(19782), s);
         again.add(19782 + 90, 1, 1);
         assert_eq!(again.days.len(), 1);
+        // An empty history still yields known zero totals; the default does not.
+        assert!(s.is_computed());
+        let empty = tempfile::tempdir().unwrap();
+        assert!(History::load(empty.path()).summary(19782).is_computed());
+        assert!(!Summary::default().is_computed());
     }
 }

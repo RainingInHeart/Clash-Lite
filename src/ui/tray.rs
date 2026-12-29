@@ -1,4 +1,20 @@
 use super::*;
+
+fn folder_label() -> String {
+    let label = t().tray.open_folder;
+    if cfg!(windows) {
+        // Win32 sizes the popup to its longest row. Reserve the running mode
+        // submenu's width on a static submenu with the same arrow gutter.
+        let reserve = if clashlite::i18n::current_tag() == "zh-CN" {
+            4
+        } else {
+            7
+        };
+        return format!("{label}{}", "\u{3000}".repeat(reserve));
+    }
+    label.into()
+}
+
 pub(super) fn menu(
     open: Signal<bool>,
     page: Signal<Page>,
@@ -6,7 +22,6 @@ pub(super) fn menu(
     inputs: Inputs,
 ) -> nsh_core::element::desktop::Tray {
     let status = session::status();
-    let label = commands::tray_label(&status);
     let running = status.phase == Phase::Running;
     let show = move |id: Page| {
         page.set(id);
@@ -26,23 +41,7 @@ pub(super) fn menu(
             session::send(msg);
         }
     };
-    let item = tray().icon(icons::tray_image(&status));
-    let start = MenuItem::new(if needs_profile {
-        t().common.import_subscription
-    } else {
-        t().common.start
-    })
-    .disabled(!needs_profile && !can_start(&status))
-    .on_select(move || {
-        if needs_profile {
-            show(Page::Files)
-        } else {
-            session::send(Message::Run(Action::Start))
-        }
-    });
-    let stop = MenuItem::new(t().common.stop)
-        .disabled(!running)
-        .on_select(|| session::send(Message::Run(Action::Stop)));
+    let item = tray().icon(icons::TrayIcon::for_status(&status).image());
     let routing = MenuItem::submenu(
         if running && cfg!(target_os = "macos") {
             t().tray.routing(status.mode.label())
@@ -51,11 +50,13 @@ pub(super) fn menu(
         } else {
             t().mode.title.into()
         },
-        crate::proxy::ProxyMode::ALL.map(|mode| {
+        clashlite::proxy::ProxyMode::ALL.map(|mode| {
             MenuItem::new(mode.label())
                 .checked(running && status.mode == mode)
                 .disabled(!running)
-                .on_select(move || session::send(Message::Proxy(crate::proxy::Request::Mode(mode))))
+                .on_select(move || {
+                    session::send(Message::Proxy(clashlite::proxy::Request::Mode(mode)))
+                })
         }),
     );
     let [system, tun] = [
@@ -90,27 +91,18 @@ pub(super) fn menu(
             }
         });
     let folders = MenuItem::submenu(
-        t().tray.open_folder,
+        folder_label(),
         [
             MenuItem::new(t().tray.data_folder).on_select(|| reveal("data")),
             MenuItem::new(t().tray.profiles_folder).on_select(|| reveal("profiles")),
             MenuItem::new(t().tray.app_folder).on_select(|| reveal("bin")),
         ],
     );
-    let extra = [
-        MenuItem::new(t().pages.links).on_select(move || show(Page::Links)),
-        MenuItem::new(t().pages.logs).on_select(move || show(Page::Logs)),
-        MenuItem::new(t().pages.settings).on_select(move || show(Page::Settings)),
-    ];
     let profiles = profile_menu(&status, move || show(Page::Files));
     let nodes = node_menu(&status, move || show(Page::Proxy));
     if !cfg!(target_os = "macos") {
         return item.on_click(move |_| show_panel()).menu([
             MenuItem::new(t().tray.dashboard).on_select(move || show(Page::Home)),
-            MenuItem::separator(),
-            MenuItem::new(label).disabled(true),
-            start,
-            stop,
             MenuItem::separator(),
             routing,
             profiles,
@@ -121,7 +113,6 @@ pub(super) fn menu(
             MenuItem::separator(),
             lite,
             folders,
-            MenuItem::submenu(t().tray.more, extra),
             MenuItem::separator(),
             MenuItem::new(t().tray.quit).on_select(|| session::send(Message::Quit)),
         ]);
@@ -131,8 +122,6 @@ pub(super) fn menu(
     let speed = session::TRAY_SPEED.load(std::sync::atomic::Ordering::Relaxed);
     let mut items = vec![
         MenuItem::new(tr.open_app).on_select(show_panel),
-        MenuItem::new(label).disabled(true),
-        if running { stop } else { start },
         MenuItem::separator(),
         system,
         tun,
@@ -153,9 +142,19 @@ pub(super) fn menu(
         }),
     ];
     #[cfg(target_os = "macos")]
-    sync_speed(&status);
+    {
+        if !speed {
+            let (down, up) = if running {
+                status.rate.map_or((0, 0), |r| (r.down, r.up))
+            } else {
+                (0, 0)
+            };
+            items.push(MenuItem::new(compact_speed(up, '↑')).disabled(true));
+            items.push(MenuItem::new(compact_speed(down, '↓')).disabled(true));
+        }
+        sync_speed(&status, true);
+    }
     items.extend([
-        MenuItem::submenu(tr.more, [profiles, lite, folders].into_iter().chain(extra)),
         MenuItem::separator(),
         MenuItem::new(tr.quit_app).on_select(|| session::send(Message::Quit)),
     ]);
@@ -163,23 +162,36 @@ pub(super) fn menu(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn sync_speed(status: &crate::service::Status) {
-    let on = status.phase == Phase::Running;
-    let pixels = icons::mac_tray_pixels(on);
-    let (w, h) = (pixels.width(), pixels.height());
+pub(super) fn sync_speed(status: &clashlite::service::Status, force: bool) {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(icons::TrayIcon, bool, String, String)>> = const { std::cell::RefCell::new(None) };
+    }
+    let icon = icons::TrayIcon::for_status(status);
     let enabled = session::TRAY_SPEED.load(std::sync::atomic::Ordering::Relaxed);
-    if !enabled {
-        macos_icon::set_tray_speed(pixels.as_raw(), w, h, None);
+    let (up_line, down_line) = if enabled {
+        let (down, up) = if status.phase == Phase::Running {
+            status.rate.map_or((0, 0), |r| (r.down, r.up))
+        } else {
+            (0, 0)
+        };
+        (compact_speed(up, '↑'), compact_speed(down, '↓'))
+    } else {
+        (String::new(), String::new())
+    };
+    let unchanged = LAST.with_borrow_mut(|last| {
+        let same = !force
+            && last.as_ref().is_some_and(|(previous, p_en, p_up, p_down)| {
+                *previous == icon && *p_en == enabled && *p_up == up_line && *p_down == down_line
+            });
+        if !same {
+            *last = Some((icon, enabled, up_line.clone(), down_line.clone()));
+        }
+        same
+    });
+    if unchanged {
         return;
     }
-    let (down, up) = if on {
-        status.rate.map_or((0, 0), |r| (r.down, r.up))
-    } else {
-        (0, 0)
-    };
-    let up_line = compact_speed(up, '↑');
-    let down_line = compact_speed(down, '↓');
-    macos_icon::set_tray_speed(pixels.as_raw(), w, h, Some((&up_line, &down_line)));
+    macos_icon::set_tray_speed(icon, enabled.then_some((&up_line, &down_line)));
 }
 
 #[cfg(target_os = "macos")]
@@ -208,7 +220,7 @@ fn compact_speed(bytes_per_sec: u64, arrow: char) -> String {
     }
 }
 
-fn profile_menu(status: &crate::service::Status, manage: impl Fn() + 'static) -> MenuItem {
+fn profile_menu(status: &clashlite::service::Status, manage: impl Fn() + 'static) -> MenuItem {
     let mut items = vec![MenuItem::new(t().tray.manage_subscriptions).on_select(manage)];
     for card in status.library.cards.iter().take(40) {
         let id = format!("sub:{}", card.id);
@@ -226,14 +238,14 @@ fn profile_menu(status: &crate::service::Status, manage: impl Fn() + 'static) ->
     MenuItem::submenu(t().pages.files, items)
 }
 
-fn node_menu(status: &crate::service::Status, manage: impl Fn() + 'static) -> MenuItem {
+fn node_menu(status: &clashlite::service::Status, manage: impl Fn() + 'static) -> MenuItem {
     let mut label = t().pages.proxy.to_owned();
     let mut items = vec![MenuItem::new(t().tray.manage_proxies).on_select(manage)];
     if status.phase == Phase::Running
         && let Some(snapshot) = session::groups()
     {
         if cfg!(target_os = "macos")
-            && status.mode != crate::proxy::ProxyMode::Direct
+            && status.mode != clashlite::proxy::ProxyMode::Direct
             && let Some((_, name)) = dashboard::exit_node(&snapshot, status.mode)
         {
             let mut short: String = name.chars().take(28).collect();
@@ -271,8 +283,8 @@ fn node_menu(status: &crate::service::Status, manage: impl Fn() + 'static) -> Me
 #[cfg(target_os = "macos")]
 #[test]
 fn tray_toggles_preserve_the_other_takeover() {
-    use crate::network::Mode::*;
-    let mut status = crate::service::Status {
+    use clashlite::network::Mode::*;
+    let mut status = clashlite::service::Status {
         phase: Phase::Running,
         ..Default::default()
     };

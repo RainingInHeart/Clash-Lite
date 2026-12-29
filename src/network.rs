@@ -49,6 +49,84 @@ pub struct SystemProxy {
     pub incomplete: bool,
 }
 
+impl SystemProxy {
+    /// No active system proxy observed.
+    pub fn none() -> Self {
+        let proxy = Self::default();
+        debug_assert!(proxy.is_consistent());
+        proxy
+    }
+
+    /// Active manual proxy on our own listener endpoints. Our takeover is
+    /// never automatic (PAC/auto-discovery is another owner's setting).
+    pub fn ours(endpoints: Vec<String>, incomplete: bool) -> Self {
+        let proxy = Self {
+            active: true,
+            managed_by_us: true,
+            owner: ProxyOwner::Ours,
+            endpoints,
+            automatic: false,
+            incomplete,
+        };
+        debug_assert!(proxy.is_consistent());
+        proxy
+    }
+
+    /// Active proxy owned by another application or setting.
+    pub fn external(endpoints: Vec<String>, automatic: bool, incomplete: bool) -> Self {
+        let proxy = Self {
+            active: true,
+            managed_by_us: false,
+            owner: ProxyOwner::External,
+            endpoints,
+            automatic,
+            incomplete,
+        };
+        debug_assert!(proxy.is_consistent());
+        proxy
+    }
+
+    /// Proxy observed (or not) but ownership could not be verified.
+    pub fn unknown(
+        active: bool,
+        endpoints: Vec<String>,
+        automatic: bool,
+        incomplete: bool,
+    ) -> Self {
+        let proxy = Self {
+            active,
+            managed_by_us: false,
+            owner: ProxyOwner::Unknown,
+            endpoints,
+            automatic,
+            incomplete,
+        };
+        debug_assert!(proxy.is_consistent());
+        proxy
+    }
+
+    /// Whether `active`, `managed_by_us` and `owner` (plus the fields that
+    /// imply activity) can describe one real state. Hand-built or old
+    /// deserialized values may violate this; the constructors above cannot
+    /// produce such combinations from consistent inputs.
+    pub fn is_consistent(&self) -> bool {
+        if self.managed_by_us != (self.owner == ProxyOwner::Ours) {
+            return false;
+        }
+        // Automatic mode, an incomplete enabled entry, or a listed endpoint
+        // only exist while a proxy is active.
+        if !self.active && (self.automatic || self.incomplete || !self.endpoints.is_empty()) {
+            return false;
+        }
+        match self.owner {
+            ProxyOwner::None => !self.active,
+            ProxyOwner::Ours => self.active && !self.automatic,
+            ProxyOwner::External => self.active,
+            ProxyOwner::Unknown => true,
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 pub enum Mode {
     #[default]
@@ -58,6 +136,9 @@ pub enum Mode {
     Both,
 }
 impl Mode {
+    pub fn active(self) -> bool {
+        self.system() || self.tun()
+    }
     pub fn system(self) -> bool {
         matches!(self, Self::System | Self::Both)
     }
@@ -96,12 +177,43 @@ struct Settings {
     services: Option<macos::Services>,
 }
 impl Settings {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn diagnostic_status(&self, mode: Mode, port: Option<u16>) -> SystemProxy {
+        let manual = self.flags & 2 != 0;
+        // Auto-detect alone (flag 8) does not establish an active PAC or manual proxy.
+        let automatic = self.flags & 4 != 0;
+        let ours =
+            manual && mode.system() && port.is_some_and(|p| self.server == Self::local(p).server);
+        if ours {
+            SystemProxy::ours(Vec::new(), false)
+        } else if manual || automatic {
+            SystemProxy::external(Vec::new(), automatic, false)
+        } else {
+            SystemProxy::none()
+        }
+    }
+
     fn owns_any(&self, backup: &Backup) -> bool {
         #[cfg(target_os = "macos")]
         if let (Some(before), Some(now)) = (&backup.before.services, &self.services) {
             return macos::restore(before, now, backup.port).0 != *now;
         }
         self.matches_with(backup.port, &backup.extra)
+    }
+
+    #[cfg(windows)]
+    fn local_endpoint(&self) -> Option<u16> {
+        let server = String::from_utf16(&self.server).ok()?;
+        let port = server.strip_prefix("127.0.0.1:")?.parse().ok()?;
+        (port != 0 && *self == Self::local(port)).then_some(port)
+    }
+
+    #[cfg(windows)]
+    fn without_stale_proxy(mut self) -> Self {
+        self.flags = 1;
+        self.server.clear();
+        self.bypass.clear();
+        self
     }
 
     #[cfg(test)]
@@ -150,7 +262,7 @@ impl Settings {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Backup {
     before: Settings,
     port: u16,
@@ -160,6 +272,36 @@ struct Backup {
     /// The desktop's own exception list before we appended to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exceptions: Option<Exceptions>,
+    /// Windows `HKCU\Environment` proxy snapshot taken before we synced it.
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    env_proxy: Option<windows::EnvProxy>,
+}
+
+/// Pure recovery decision for one settings tuple: the only question restore
+/// asks before writing. Kept free of I/O so the whole discrete state space
+/// can be enumerated offline (see `recovery_tests`) and later modelled
+/// in Kani. Precedence matters when `before` itself equals our tuple:
+/// a matching current value is treated as ours and rewritten.
+/// - `RestoreBackup`: current still matches what we wrote; writing `before` is safe.
+/// - `AlreadyRestored`: current already equals `before`; nothing to write.
+/// - `ExternalChanged`: current is neither; another owner has it and
+///   `before` must never be written over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryDecision {
+    RestoreBackup,
+    AlreadyRestored,
+    ExternalChanged,
+}
+
+fn recovery_decision(current: &Settings, backup: &Backup) -> RecoveryDecision {
+    if current.matches_with(backup.port, &backup.extra) {
+        RecoveryDecision::RestoreBackup
+    } else if current == &backup.before {
+        RecoveryDecision::AlreadyRestored
+    } else {
+        RecoveryDecision::ExternalChanged
+    }
 }
 
 /// A Linux desktop's own list of hosts that skip the proxy. It is not part of
@@ -231,8 +373,23 @@ pub fn parse_bypass(text: &str) -> Result<Vec<String>> {
     Ok(list)
 }
 trait Backend {
+    // In-memory backends model legacy nested backups. Only WinINet is
+    // shared and requires an interprocess lock and a free proxy slot.
+    #[cfg(windows)]
+    fn proxy_lock(&self) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
     fn read(&self) -> Result<Settings>;
     fn replace(&self, old: &Settings, value: &Settings) -> Result<()>;
+    #[cfg(windows)]
+    fn read_env_proxy(&self) -> Result<Option<windows::EnvProxy>> {
+        Ok(None)
+    }
+    #[cfg(windows)]
+    fn write_env_proxy(&self, _value: &windows::EnvProxy) -> Result<()> {
+        Ok(())
+    }
     fn tun(&self, enable: bool) -> Result<()>;
     fn elevated(&self) -> bool;
     /// The desktop's own exception list, where it keeps one apart from the proxy.
@@ -243,7 +400,61 @@ trait Backend {
         Err(crate::i18n::t().network.unsupported)
     }
 }
+// Read on the diagnostic worker only. Linux desktop queries can launch subprocesses.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn diagnostic_proxy(mode: Mode, port: Option<u16>) -> Option<SystemProxy> {
+    None.read()
+        .ok()
+        .map(|settings| settings.diagnostic_status(mode, port))
+}
+
+/// Inspects user-level proxy environment variables (`HKCU\Environment` on Windows)
+/// without exposing their raw values or credentials.
+pub fn diagnostic_env_proxy(
+    port: Option<u16>,
+    listening: impl Fn(u16) -> bool,
+) -> crate::diagnose::EnvProxyState {
+    #[cfg(windows)]
+    {
+        let Ok(env) = windows::read_env_proxy() else {
+            return crate::diagnose::EnvProxyState::None;
+        };
+        let mut saw_ours = false;
+        let mut saw_other_listening = false;
+        for value in [env.http_proxy.as_deref(), env.https_proxy.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(env_port) = windows::env_proxy_local_port(value) {
+                if port == Some(env_port) {
+                    saw_ours = true;
+                } else if listening(env_port) {
+                    saw_other_listening = true;
+                } else {
+                    return crate::diagnose::EnvProxyState::OtherDead;
+                }
+            }
+        }
+        if saw_other_listening {
+            crate::diagnose::EnvProxyState::OtherListening
+        } else if saw_ours {
+            crate::diagnose::EnvProxyState::Ours
+        } else {
+            crate::diagnose::EnvProxyState::None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (port, listening);
+        crate::diagnose::EnvProxyState::None
+    }
+}
+
 impl Backend for Option<&Core> {
+    #[cfg(windows)]
+    fn proxy_lock(&self) -> Result<Option<std::fs::File>> {
+        windows::proxy_lock(&dirs::data_local_dir().ok_or_else(io)?).map(Some)
+    }
     fn read(&self) -> Result<Settings> {
         #[cfg(windows)]
         return windows::read();
@@ -279,6 +490,14 @@ impl Backend for Option<&Core> {
             let _ = value;
             Err(crate::i18n::t().network.unsupported)
         }
+    }
+    #[cfg(windows)]
+    fn read_env_proxy(&self) -> Result<Option<windows::EnvProxy>> {
+        windows::read_env_proxy().map(Some)
+    }
+    #[cfg(windows)]
+    fn write_env_proxy(&self, value: &windows::EnvProxy) -> Result<()> {
+        windows::write_env_proxy(value)
     }
     fn tun(&self, enable: bool) -> Result<()> {
         let core = self.ok_or(crate::i18n::t().network.not_running)?;
@@ -404,7 +623,7 @@ impl<'a> Session<'a> {
             return Ok(false);
         }
         let current = b.read()?;
-        if current.flags & 2 != 0 && current.server == Settings::local(port).server {
+        if current.matches_with(port, &self.bypass) {
             return Ok(false);
         }
         let backup: Backup = serde_json::from_slice(&std::fs::read(self.path()).map_err(|_| io())?)
@@ -475,7 +694,21 @@ impl<'a> Session<'a> {
                 .and_then(Core::verify_proxy_listener);
             macos::system(listener)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            let Ok(settings) = windows::read() else {
+                return Some(SystemProxy::unknown(false, vec![], false, true));
+            };
+            let mut proxy = settings.diagnostic_status(self.mode, core.and_then(|c| c.http_port));
+            if settings.flags & 2 != 0
+                && let Ok(addr) = String::from_utf16(&settings.server)
+                && addr.parse::<std::net::SocketAddr>().is_ok()
+            {
+                proxy.endpoints.push(addr);
+            }
+            Some(proxy)
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = core;
             None
@@ -483,6 +716,16 @@ impl<'a> Session<'a> {
     }
     // Only the single-instance host runs this, before starting any core.
     pub fn recover_startup(&mut self) -> Result<()> {
+        #[cfg(all(windows, not(test)))]
+        let _lock = None.proxy_lock()?;
+        self.recover_own_startup()?;
+        #[cfg(all(windows, not(test)))]
+        if let Some(root) = dirs::data_local_dir() {
+            self.recover_peer(&None, &root, windows::peer_absent)?;
+        }
+        Ok(())
+    }
+    fn recover_own_startup(&mut self) -> Result<()> {
         for _ in 0..2 {
             match self.recover_orphan(&None) {
                 Ok(()) => return Ok(()),
@@ -491,6 +734,29 @@ impl<'a> Session<'a> {
             }
         }
         self.recover_orphan(&None)
+    }
+    #[cfg(windows)]
+    fn recover_peer(
+        &self,
+        b: &impl Backend,
+        root: &Path,
+        absent: impl FnOnce(bool) -> bool,
+    ) -> Result<()> {
+        let dev = root.join(crate::DEV_DIR);
+        let installed = root.join("app.clashlite.desktop/core");
+        let peer = if self.dir == installed {
+            &dev
+        } else if self.dir == dev {
+            &installed
+        } else {
+            // Custom data directories (including isolated checks) never touch user profiles.
+            return Ok(());
+        };
+        let mut other = Session::new(peer);
+        if other.path().try_exists().map_err(|_| io())? && absent(peer == &dev) {
+            other.recover_orphan(b)?;
+        }
+        Ok(())
     }
     fn recover_orphan(&mut self, b: &impl Backend) -> Result<()> {
         use std::{fs, io::ErrorKind, net::Ipv4Addr};
@@ -540,18 +806,54 @@ impl<'a> Session<'a> {
             // Retire the stale snapshot so a later restart cannot revert a new owner.
             return fs::remove_file(path).map_err(|_| io());
         }
-        let result = self.restore_snapshot(b, backup);
+        let reserved = reservation.as_ref().map(|_| backup.port);
+        let result = self.restore_snapshot(b, backup, reserved);
         self.released = None;
         result
     }
     fn restore(&mut self, b: &impl Backend) -> Result<()> {
+        #[cfg(windows)]
+        let _lock = b.proxy_lock()?;
+        self.restore_locked(b)
+    }
+    fn restore_locked(&mut self, b: &impl Backend) -> Result<()> {
         let backup: Backup = serde_json::from_slice(&std::fs::read(self.path()).map_err(|_| io())?)
             .map_err(|_| io())?;
-        self.restore_snapshot(b, backup)
+        self.restore_snapshot(b, backup, None)
     }
-    fn restore_snapshot(&mut self, b: &impl Backend, backup: Backup) -> Result<()> {
+    fn restore_snapshot(
+        &mut self,
+        b: &impl Backend,
+        backup: Backup,
+        reserved: Option<u16>,
+    ) -> Result<()> {
         let path = self.path();
         let current = b.read()?;
+        #[cfg(not(windows))]
+        let _ = reserved;
+        #[cfg(windows)]
+        let (_held, backup) = {
+            let mut backup = backup;
+            let mut held = None;
+            if current.owns_any(&backup)
+                && let Some(port) = backup.before.local_endpoint()
+            {
+                // A caller-held reservation proves the port is still dead.
+                // Otherwise probe again, but only while we own the proxy.
+                let dead = reserved == Some(port)
+                    || match reserve_local_listener(port) {
+                        Ok(socket) => {
+                            held = Some(socket);
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                if dead {
+                    backup.before = backup.before.without_stale_proxy();
+                }
+            }
+            (held, backup)
+        };
         #[cfg(target_os = "macos")]
         let changed =
             if let (Some(before), Some(now)) = (&backup.before.services, &current.services) {
@@ -579,6 +881,34 @@ impl<'a> Session<'a> {
         {
             let _ = b.set_exceptions(before);
         }
+        #[cfg(windows)]
+        if let Some(before_env) = &backup.env_proxy
+            && b.read_env_proxy().ok().flatten().as_ref()
+                == Some(&windows::EnvProxy::local(backup.port))
+        {
+            let mut target = before_env.clone();
+            let mut _held_env = Vec::new();
+            let mut clear_if_dead = |slot: &mut Option<String>| {
+                if let Some(val) = slot.as_deref()
+                    && let Some(env_port) = windows::env_proxy_local_port(val)
+                {
+                    let dead = reserved == Some(env_port)
+                        || match reserve_local_listener(env_port) {
+                            Ok(socket) => {
+                                _held_env.push(socket);
+                                true
+                            }
+                            Err(_) => false,
+                        };
+                    if dead {
+                        *slot = None;
+                    }
+                }
+            };
+            clear_if_dead(&mut target.http_proxy);
+            clear_if_dead(&mut target.https_proxy);
+            let _ = b.write_env_proxy(&target);
+        }
         self.blocked = None;
         self.released = Some(backup.before);
         self.mode = self.mode.with_system(false);
@@ -595,18 +925,25 @@ impl<'a> Session<'a> {
         if backup.before.kde.is_some() != current.kde.is_some() {
             return Err(retry());
         }
-        let ours = current.matches_with(backup.port, &backup.extra);
-        let changed = !ours && current != &backup.before;
-        if ours {
+        let decision = recovery_decision(current, backup);
+        if decision == RecoveryDecision::RestoreBackup {
             b.replace(current, &backup.before).map_err(|_| retry())?;
             if b.read()? != backup.before {
                 return Err(retry());
             }
         }
-        Ok(changed)
+        Ok(decision == RecoveryDecision::ExternalChanged)
     }
     fn enable_proxy(&mut self, b: &impl Backend, port: u16) -> Result<()> {
+        #[cfg(windows)]
+        let lock = b.proxy_lock()?;
         let before = b.read()?;
+        // WinINet is shared. Even a manual activation must not replace a
+        // different application or a PAC between inspection and takeover.
+        #[cfg(windows)]
+        if lock.is_some() && before.flags & (2 | 4) != 0 {
+            return Err(crate::i18n::t().network.existing);
+        }
         #[cfg(target_os = "linux")]
         if (before.gnome.is_some() || before.kde.is_some()) && before.flags != 1 {
             return Err(crate::i18n::t().network.existing);
@@ -620,7 +957,7 @@ impl<'a> Session<'a> {
         #[cfg(target_os = "macos")]
         let ours = if let Some(rows) = &before.services {
             Settings {
-                services: Some(macos::enable(rows, port)?),
+                services: Some(macos::enable(rows, port, &self.bypass)?),
                 flags: 3,
                 ..before.clone()
             }
@@ -636,11 +973,15 @@ impl<'a> Session<'a> {
             b.exceptions()?
                 .filter(|list| list.with_extra(&self.bypass).is_some())
         };
+        #[cfg(windows)]
+        let env_proxy = b.read_env_proxy().ok().flatten();
         let backup = Backup {
             before,
             port,
             extra: self.bypass.clone(),
             exceptions,
+            #[cfg(windows)]
+            env_proxy,
         };
         let mut file = tempfile::NamedTempFile::new_in(self.dir).map_err(|_| io())?;
         serde_json::to_writer(&mut file, &backup).map_err(|_| io())?;
@@ -687,22 +1028,26 @@ impl<'a> Session<'a> {
                 drop(self.guard.take());
                 return Err(error);
             }
-            self.restore(b)?;
+            self.restore_locked(b)?;
             return Err(error);
         }
         if !b
             .read()
             .is_ok_and(|s| s == ours || s.matches_with(port, &self.bypass))
         {
-            self.restore(b)?;
+            self.restore_locked(b)?;
             return Err(crate::i18n::t().network.not_applied);
         }
         if let Some(before) = &backup.exceptions
             && let Some(list) = before.with_extra(&self.bypass)
             && b.set_exceptions(&list).is_err()
         {
-            self.restore(b)?;
+            self.restore_locked(b)?;
             return Err(crate::i18n::t().network.bypass_failed);
+        }
+        #[cfg(windows)]
+        if backup.env_proxy.is_some() {
+            let _ = b.write_env_proxy(&windows::EnvProxy::local(port));
         }
         Ok(())
     }
@@ -777,7 +1122,8 @@ impl<'a> Session<'a> {
     fn auto_proxy(&mut self, b: &impl Backend, port: Option<u16>) -> Result<()> {
         let before = b.read()?;
         // WinINet PROXY_TYPE_PROXY and PROXY_TYPE_AUTO_PROXY_URL.
-        if before.flags & (2 | 4) != 0 {
+        let claimed = before.flags & (2 | 4) != 0;
+        if claimed {
             return Err(crate::i18n::t().network.existing);
         }
         // Recheck ownership in enable_proxy before writing.
@@ -785,6 +1131,13 @@ impl<'a> Session<'a> {
         self.switch(b, Mode::System, port)
     }
     pub fn startup(&mut self, core: &Core, desired: Mode) -> Result<()> {
+        #[cfg(windows)]
+        if desired != Mode::Local
+            && !self.mode.system()
+            && windows::vpn_client_open(&crate::platform::processes())
+        {
+            return Err(crate::i18n::t().network.vpn_active);
+        }
         self.restore_mode(&Some(core), core.http_port, desired)
     }
     fn restore_mode(
@@ -875,9 +1228,7 @@ impl<'a> Session<'a> {
     // An external owner is a warning, not a reason to prevent shutdown.
     // A failed restore while we still own the proxy must keep the core alive.
     pub fn prepare_shutdown(&mut self, core: Option<&Core>) -> Result<Option<&'static str>> {
-        if !self.mode.system() {
-            return Ok(None);
-        }
+        // Release TUN while the controller is still reachable, including TUN-only sessions.
         match self.release(core) {
             Err(e) if self.mode.system() => Err(e),
             result => Ok(result.err()),
@@ -891,15 +1242,11 @@ impl<'a> Session<'a> {
         #[cfg(target_os = "macos")]
         {
             // A guard is optional on macOS when the proxy helper is not installed.
-            self.guard
-                .as_mut()
-                .is_some_and(|g| !matches!(g.0.try_wait(), Ok(None)))
+            self.guard.as_mut().is_some_and(|g| g.exited())
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.guard
-                .as_mut()
-                .is_none_or(|g| !matches!(g.0.try_wait(), Ok(None)))
+            self.guard.as_mut().is_none_or(|g| g.exited())
         }
     }
     /// A dead core has no TUN interface. Keep an owned system proxy configured
@@ -923,18 +1270,47 @@ impl<'a> Session<'a> {
 
 // The private pipe closes even on TerminateProcess. The helper has no window,
 // network listener or polling timer, and only exists during system proxy use.
-#[cfg(all(any(windows, target_os = "linux", target_os = "macos"), not(test)))]
-struct Guard(std::process::Child);
+#[cfg(any(windows, all(not(test), any(target_os = "linux", target_os = "macos"))))]
+struct Guard {
+    child: std::process::Child,
+    #[cfg(windows)]
+    closed: std::sync::mpsc::Receiver<()>,
+}
 
-#[cfg(all(any(windows, target_os = "linux", target_os = "macos"), not(test)))]
+// Task Manager can terminate all live descendants of the UI. A short-lived
+// launcher hands the two private pipes to the recovery process and exits
+// before takeover. The guard runs only until the host closes its pipe.
+#[cfg(windows)]
+pub fn launch_guard(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--proxy-guard").arg("--data-dir").arg(dir);
+    // The launcher exits immediately. The host monitors the guard's pipe.
+    let _ = cmd.creation_flags(0x08000000).spawn();
+}
+
+#[cfg(any(windows, all(not(test), any(target_os = "linux", target_os = "macos"))))]
 impl Guard {
     fn start(dir: &Path) -> std::io::Result<Self> {
         use std::{
             io::Read,
             process::{Command, Stdio},
         };
-        let mut cmd = Command::new(std::env::current_exe()?);
+        #[cfg(not(test))]
+        let exe = std::env::current_exe()?;
+        #[cfg(test)]
+        let exe = std::env::var_os("CLASHLITE_TEST_HOST").expect("Windows test executable");
+        let mut cmd = Command::new(exe);
+        #[cfg(test)]
+        cmd.env_remove("CLASH_LITE_DATA_DIR");
+        #[cfg(windows)]
+        cmd.arg("--launch-proxy-guard").arg("--data-dir").arg(dir);
+        #[cfg(unix)]
         cmd.arg("--proxy-guard");
+        #[cfg(unix)]
         if dir.ends_with(crate::DEV_DIR) {
             cmd.arg("--dev-host");
         }
@@ -942,32 +1318,61 @@ impl Guard {
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut guard = Self(
-            cmd.stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
-        let mut out = guard.0.stdout.take().unwrap();
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut out = child.stdout.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut ack = [0];
             if out.read_exact(&mut ack).is_ok() && ack == [1] {
                 let _ = tx.send(());
+                #[cfg(windows)]
+                {
+                    // Keep the channel connected until the guard exits.
+                    let _ = out.read_exact(&mut [0]);
+                    drop(tx);
+                }
             }
         });
         if rx.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
-            let _ = guard.0.kill();
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(std::io::Error::other("guard failed to start"));
         }
-        Ok(guard)
+        #[cfg(windows)]
+        {
+            // Child::wait normally closes stdin. Keep the guard's write end alive.
+            let input = child.stdin.take();
+            child.wait()?;
+            child.stdin = input;
+        }
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            closed: rx,
+        })
+    }
+    fn exited(&mut self) -> bool {
+        #[cfg(windows)]
+        return self
+            .closed
+            .try_recv()
+            .is_err_and(|e| e == std::sync::mpsc::TryRecvError::Disconnected);
+        #[cfg(unix)]
+        return !matches!(self.child.try_wait(), Ok(None));
     }
 }
-#[cfg(all(any(windows, target_os = "linux", target_os = "macos"), not(test)))]
+#[cfg(any(windows, all(not(test), any(target_os = "linux", target_os = "macos"))))]
 impl Drop for Guard {
     fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
+        drop(self.child.stdin.take());
+        #[cfg(windows)]
+        let _ = self.closed.recv_timeout(std::time::Duration::from_secs(4));
+        #[cfg(unix)]
+        let _ = self.child.wait();
     }
 }
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -991,48 +1396,72 @@ pub fn guard_main(dir: &Path) {
     if std::io::stdin().read_exact(&mut [0]).is_err()
         && std::fs::read(s.path()).as_ref().ok() == Some(&data)
     {
-        // Consult the last atomically saved preference, including changes after takeover.
-        if !std::fs::read(dir.join("files.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|v| v["prefs"]["fail_closed"] == true)
-        {
-            // Terminating the host and releasing its core's sockets are asynchronous.
-            // Do not restore over another application that has already taken the port.
-            let mut reservation = None;
-            for _ in 0..25 {
-                if std::fs::read(s.path()).as_ref().ok() != Some(&data) {
-                    return;
-                }
-                if let Ok(held) = reserve_local_listener(backup.port) {
-                    reservation = Some(held);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(80));
+        // Fail-closed only applies while the host can manage and restart the core.
+        #[cfg(target_os = "macos")]
+        if !macos::helper_installed() {
+            return;
+        }
+        s.recover_guard(&None, &data, backup);
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl Session<'_> {
+    fn recover_guard(&mut self, backend: &impl Backend, data: &[u8], backup: Backup) {
+        use std::time::Duration;
+        let path = self.path();
+        let same_session = || std::fs::read(&path).is_ok_and(|v| v == data);
+        // The job may still be shutting down. Never restore over a new listener.
+        let mut reservation = None;
+        for _ in 0..25 {
+            if !same_session() {
+                return;
             }
-            // Some macOS TIME_WAIT sets still reject bind(). They have no accepting
-            // socket, unlike a live process that legitimately owns the port now.
-            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], backup.port));
-            let only_time_wait = reservation.is_some()
-                || matches!(
-                    std::net::TcpStream::connect_timeout(
-                        &addr,
-                        std::time::Duration::from_millis(120),
-                    ),
+            if let Ok(held) = reserve_local_listener(backup.port) {
+                reservation = Some(held);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], backup.port));
+        for delay in [0, 150, 350] {
+            if delay != 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            // TIME_WAIT may prevent binding. Recheck for a replacement on every retry.
+            if reservation.is_none()
+                && !matches!(
+                    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)),
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
-                );
-            if !only_time_wait || std::fs::read(s.path()).as_ref().ok() != Some(&data) {
+                )
+            {
                 return;
             }
-            #[cfg(target_os = "macos")]
-            if !macos::helper_installed() {
+            // Wait for core shutdown outside the shared lock. Recheck the
+            // snapshot after acquiring it, including on every retry.
+            #[cfg(windows)]
+            let Ok(_lock) = backend.proxy_lock() else {
+                continue;
+            };
+            if !same_session() {
                 return;
             }
-            let _ = s.restore_snapshot(&None, backup);
-            drop(reservation);
+            match self.restore_snapshot(
+                backend,
+                backup.clone(),
+                reservation.as_ref().map(|_| backup.port),
+            ) {
+                Ok(()) => return,
+                Err(e) if e == externally_changed() => return,
+                Err(_) => continue,
+            }
         }
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,6 +1531,177 @@ mod tests {
             bypass: vec![],
         }
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn diagnostic_proxy_requires_a_matching_active_session() {
+        let state = Settings::local(12345);
+        for (mode, port, owner) in [
+            (Mode::System, Some(12345), ProxyOwner::Ours),
+            (Mode::System, Some(12346), ProxyOwner::External),
+            (Mode::System, None, ProxyOwner::External),
+            (Mode::Local, Some(12345), ProxyOwner::External),
+        ] {
+            let proxy = state.diagnostic_status(mode, port);
+            assert_eq!(proxy.owner, owner);
+            assert!(proxy.endpoints.is_empty());
+        }
+        let mut disabled = state;
+        disabled.flags = 1;
+        assert!(!disabled.diagnostic_status(Mode::System, Some(12345)).active);
+        disabled.flags = 9;
+        assert!(!disabled.diagnostic_status(Mode::Local, None).active);
+        disabled.flags = 5;
+        assert_eq!(
+            disabled.diagnostic_status(Mode::System, Some(12345)).owner,
+            ProxyOwner::External
+        );
+    }
+
+    #[test]
+    fn controlled_constructors_are_consistent_and_keep_new_json_format() {
+        let cases = [
+            (
+                SystemProxy::none(),
+                r#"{"active":false,"managed_by_us":false,"owner":"None","endpoints":[],"automatic":false,"incomplete":false}"#,
+            ),
+            (
+                SystemProxy::ours(vec!["127.0.0.1:7890".into()], false),
+                r#"{"active":true,"managed_by_us":true,"owner":"Ours","endpoints":["127.0.0.1:7890"],"automatic":false,"incomplete":false}"#,
+            ),
+            (
+                SystemProxy::ours(vec!["127.0.0.1:7890".into()], true),
+                r#"{"active":true,"managed_by_us":true,"owner":"Ours","endpoints":["127.0.0.1:7890"],"automatic":false,"incomplete":true}"#,
+            ),
+            (
+                SystemProxy::external(vec!["10.0.0.1:8080".into()], true, false),
+                r#"{"active":true,"managed_by_us":false,"owner":"External","endpoints":["10.0.0.1:8080"],"automatic":true,"incomplete":false}"#,
+            ),
+            (
+                SystemProxy::unknown(true, vec!["127.0.0.1:7890".into()], false, true),
+                r#"{"active":true,"managed_by_us":false,"owner":"Unknown","endpoints":["127.0.0.1:7890"],"automatic":false,"incomplete":true}"#,
+            ),
+            (
+                SystemProxy::unknown(false, Vec::new(), false, false),
+                r#"{"active":false,"managed_by_us":false,"owner":"Unknown","endpoints":[],"automatic":false,"incomplete":false}"#,
+            ),
+        ];
+        for (proxy, json) in cases {
+            assert!(proxy.is_consistent(), "{proxy:?}");
+            assert_eq!(serde_json::to_string(&proxy).unwrap(), json);
+            assert_eq!(serde_json::from_str::<SystemProxy>(json).unwrap(), proxy);
+        }
+        assert_eq!(SystemProxy::none(), SystemProxy::default());
+    }
+
+    #[test]
+    fn contradictory_hand_built_states_are_detected() {
+        let endpoint = || vec!["127.0.0.1:7890".to_string()];
+        let cases = [
+            // Ours but neither active nor managed.
+            SystemProxy {
+                owner: ProxyOwner::Ours,
+                ..Default::default()
+            },
+            // Ours claimed without `managed_by_us` (pre-constructor fixtures).
+            SystemProxy {
+                active: true,
+                owner: ProxyOwner::Ours,
+                endpoints: endpoint(),
+                ..Default::default()
+            },
+            // Managed without claiming Ours.
+            SystemProxy {
+                active: true,
+                managed_by_us: true,
+                owner: ProxyOwner::External,
+                ..Default::default()
+            },
+            // Active but owner says None.
+            SystemProxy {
+                active: true,
+                ..Default::default()
+            },
+            // Inactive external proxy.
+            SystemProxy {
+                owner: ProxyOwner::External,
+                ..Default::default()
+            },
+            // Automatic mode implies active.
+            SystemProxy {
+                owner: ProxyOwner::External,
+                automatic: true,
+                ..Default::default()
+            },
+            // Our takeover is manual, never automatic.
+            SystemProxy {
+                active: true,
+                managed_by_us: true,
+                owner: ProxyOwner::Ours,
+                automatic: true,
+                ..Default::default()
+            },
+            // Incomplete entry and listed endpoints imply active.
+            SystemProxy {
+                owner: ProxyOwner::Unknown,
+                incomplete: true,
+                ..Default::default()
+            },
+            SystemProxy {
+                endpoints: endpoint(),
+                ..Default::default()
+            },
+        ];
+        for proxy in cases {
+            assert!(!proxy.is_consistent(), "{proxy:?}");
+        }
+    }
+
+    #[test]
+    fn old_json_missing_owner_or_fields_still_deserializes() {
+        // Empty object: every field keeps its default.
+        assert_eq!(
+            serde_json::from_str::<SystemProxy>("{}").unwrap(),
+            SystemProxy::none()
+        );
+        // Pre-owner format: known fields survive; the missing owner defaults
+        // to None, which `is_consistent` flags instead of silently trusting.
+        let legacy = serde_json::from_str::<SystemProxy>(
+            r#"{"active":true,"managed_by_us":true,"endpoints":["127.0.0.1:7890"]}"#,
+        )
+        .unwrap();
+        assert!(legacy.active && legacy.managed_by_us);
+        assert_eq!(legacy.owner, ProxyOwner::None);
+        assert_eq!(legacy.endpoints, ["127.0.0.1:7890"]);
+        assert!(!legacy.automatic && !legacy.incomplete);
+        assert!(!legacy.is_consistent());
+        // Partial new format upgrades to exactly the new serialized form.
+        let partial = serde_json::from_str::<SystemProxy>(
+            r#"{"active":true,"owner":"Ours","managed_by_us":true,"endpoints":["127.0.0.1:7890"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            partial,
+            SystemProxy::ours(vec!["127.0.0.1:7890".into()], false)
+        );
+        assert!(partial.is_consistent());
+        assert_eq!(
+            serde_json::to_string(&partial).unwrap(),
+            r#"{"active":true,"managed_by_us":true,"owner":"Ours","endpoints":["127.0.0.1:7890"],"automatic":false,"incomplete":false}"#
+        );
+        let external = serde_json::from_str::<SystemProxy>(
+            r#"{"active":true,"owner":"External","automatic":true}"#,
+        )
+        .unwrap();
+        assert_eq!(external, SystemProxy::external(Vec::new(), true, false));
+        assert!(external.is_consistent());
+        let unknown = serde_json::from_str::<SystemProxy>(r#"{"owner":"Unknown"}"#).unwrap();
+        assert_eq!(
+            unknown,
+            SystemProxy::unknown(false, Vec::new(), false, false)
+        );
+        assert!(unknown.is_consistent());
+    }
+
     fn hosts(list: &[&str]) -> Vec<String> {
         list.iter().map(|h| h.to_string()).collect()
     }
@@ -1405,6 +2005,17 @@ mod tests {
         assert_eq!(std::fs::read(session.path()).unwrap(), b"{");
     }
     #[test]
+    fn tun_only_shutdown_attempts_release_before_core_teardown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(dir.path());
+        session.mode = Mode::Tun;
+        // Without a controller the attempt must return a warning, not silently skip TUN.
+        assert_eq!(
+            session.prepare_shutdown(None),
+            Ok(Some(crate::i18n::t().network.not_running))
+        );
+    }
+    #[test]
     fn saved_modes_restore_then_release() {
         for mode in [Mode::Local, Mode::System, Mode::Tun, Mode::Both] {
             if mode.tun() && !tun_supported() {
@@ -1449,6 +2060,139 @@ mod tests {
             );
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_editions_respect_live_peers_and_retire_orphans() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("app.clashlite.desktop/core");
+        let dev = root.path().join(crate::DEV_DIR);
+        for (here, peer) in [(&installed, &dev), (&dev, &installed)] {
+            std::fs::create_dir_all(peer).unwrap();
+            let s = Session::new(here);
+            let mut other = Session::new(peer);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let b = Fake(RefCell::new(direct()), Default::default(), false);
+            other.enable_proxy(&b, port).unwrap();
+            s.recover_peer(&b, root.path(), |_| false).unwrap();
+            assert!(other.path().exists());
+            assert_eq!(b.read().unwrap(), Settings::local(port));
+            drop(listener);
+            Session::new(root.path())
+                .recover_peer(&b, root.path(), |_| true)
+                .unwrap();
+            assert!(other.path().exists());
+            s.recover_peer(&b, root.path(), |_| true).unwrap();
+            assert_eq!(b.read().unwrap(), direct());
+            assert!(!other.path().exists());
+
+            other = Session::new(peer);
+            other.enable_proxy(&b, port).unwrap();
+            let external = Settings {
+                flags: 5,
+                ..direct()
+            };
+            b.write(&external).unwrap();
+            s.recover_peer(&b, root.path(), |_| true).unwrap();
+            assert_eq!(b.read().unwrap(), external);
+            assert!(!other.path().exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_releases_after_owner_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = windows::proxy_lock(root.path()).unwrap();
+        let contender = std::fs::File::open(root.path().join("app.clashlite.proxy.lock")).unwrap();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(owner);
+        contender.try_lock().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shared_slot_blocks_nested_manual_takeover() {
+        struct Shared<'a>(&'a Path, Fake);
+        impl Backend for Shared<'_> {
+            fn proxy_lock(&self) -> Result<Option<std::fs::File>> {
+                windows::proxy_lock(self.0).map(Some)
+            }
+            fn read(&self) -> Result<Settings> {
+                self.1.read()
+            }
+            fn replace(&self, old: &Settings, new: &Settings) -> Result<()> {
+                self.1.replace(old, new)
+            }
+            fn elevated(&self) -> bool {
+                false
+            }
+            fn tun(&self, _: bool) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let peer = tempfile::tempdir().unwrap();
+        let b = Shared(
+            root.path(),
+            Fake(RefCell::new(direct()), Default::default(), false),
+        );
+        let mut one = Session::new(root.path());
+        let mut two = Session::new(peer.path());
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = first.local_addr().unwrap().port();
+        let q = second.local_addr().unwrap().port();
+        one.switch(&b, Mode::System, Some(p)).unwrap();
+        assert!(two.switch(&b, Mode::System, Some(q)).is_err());
+        assert!(!two.path().exists());
+        assert_eq!(b.read().unwrap(), Settings::local(p));
+        one.switch(&b, Mode::Local, None).unwrap();
+        assert_eq!(b.read().unwrap(), direct());
+        let pac = Settings {
+            flags: 5,
+            ..direct()
+        };
+        b.1.write(&pac).unwrap();
+        assert!(two.switch(&b, Mode::System, Some(q)).is_err());
+        assert_eq!(b.read().unwrap(), pac);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stale_proxy_is_not_reinstalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::new(dir.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let old = Settings::local(listener.local_addr().unwrap().port());
+        let b = Fake(RefCell::new(old.clone()), Default::default(), false);
+        let port = if old == Settings::local(17890) {
+            17891
+        } else {
+            17890
+        };
+        assert!(s.auto_proxy(&b, Some(port)).is_err());
+        assert_eq!(b.read().unwrap(), old);
+        drop(listener);
+        // Without a snapshot, even a dead loopback proxy can belong to another client.
+        assert!(s.auto_proxy(&b, Some(port)).is_err());
+        assert_eq!(b.read().unwrap(), old);
+        let mut pac = old.clone();
+        pac.flags |= 4;
+        assert!(pac.local_endpoint().is_none());
+        let mut external = old.clone();
+        external.bypass.clear();
+        assert!(external.local_endpoint().is_none());
+        // Simulate a legacy snapshot created by a build allowing nested proxies.
+        s.enable_proxy(&b, port).unwrap();
+        s.switch(&b, Mode::Local, None).unwrap();
+        assert_eq!(b.read().unwrap().flags, 1);
+        assert!(!s.pending());
+    }
+
     #[test]
     fn automatic_proxy_preserves_existing_owners() {
         let dir = tempfile::tempdir().unwrap();
@@ -1572,6 +2316,53 @@ mod tests {
         );
         drop(held);
     }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn guard_retries_transient_errors_without_overwriting_a_new_session() {
+        struct Transient(Fake, std::cell::Cell<bool>);
+        impl Backend for Transient {
+            fn read(&self) -> Result<Settings> {
+                self.0.read()
+            }
+            fn replace(&self, old: &Settings, value: &Settings) -> Result<()> {
+                if self.1.replace(false) {
+                    return Err(io());
+                }
+                self.0.replace(old, value)
+            }
+            fn tun(&self, on: bool) -> Result<()> {
+                self.0.tun(on)
+            }
+            fn elevated(&self) -> bool {
+                true
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut guard = Session::new(dir.path());
+        let b = Transient(
+            Fake(RefCell::new(direct()), Default::default(), false),
+            false.into(),
+        );
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        Session::new(dir.path())
+            .switch(&b, Mode::System, Some(port))
+            .unwrap();
+        let data = std::fs::read(guard.path()).unwrap();
+        let backup = || serde_json::from_slice(&data).unwrap();
+        std::fs::write(guard.path(), b"new snapshot").unwrap();
+        guard.recover_guard(&b, &data, backup());
+        assert_eq!(b.read().unwrap(), Settings::local(port));
+        std::fs::write(guard.path(), &data).unwrap();
+        b.1.set(true);
+        guard.recover_guard(&b, &data, backup());
+        assert_eq!(b.read().unwrap(), direct());
+        assert!(!guard.pending());
+    }
+
     #[test]
     fn system_restore_and_external_owner() {
         let dir = tempfile::tempdir().unwrap();
@@ -1643,7 +2434,9 @@ mod tests {
     fn redundant_loopback_entry_does_not_strand_proxy() {
         for cold in [false, true] {
             let dir = tempfile::tempdir().unwrap();
-            let old = Settings::local(7890);
+            // Keep the previous proxy live for both normal and orphan recovery.
+            let previous = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let old = Settings::local(previous.local_addr().unwrap().port());
             let port = std::net::TcpListener::bind(("127.0.0.1", 0))
                 .unwrap()
                 .local_addr()
@@ -1772,6 +2565,27 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires the built Windows desktop executable"]
+    fn live_guard_launch_and_host_loss() {
+        // Use a legacy backup. The temporary endpoint is never set as the Windows proxy.
+        let dir = tempfile::tempdir().unwrap();
+        let path = Session::new(dir.path()).path();
+        let before = windows::read().unwrap();
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(!before.matches_local(port));
+        let data = serde_json::json!({"before": before, "port": port});
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let mut guard = Guard::start(dir.path()).unwrap();
+        assert!(!guard.exited());
+        drop(held);
+        drop(guard); // Pipe EOF, as on host loss.
+        assert!(!path.exists());
+        assert!(windows::read().unwrap() == before);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn external_proxy_changes_release_only_our_session() {
         for external in [
             Settings {
@@ -1779,6 +2593,11 @@ mod tests {
                 ..Settings::local(7890)
             },
             Settings::local(9000),
+            Settings::local_with(7890, &["other.example".into()]),
+            Settings {
+                flags: 7, // Another client enabled a PAC on the same endpoint.
+                ..Settings::local(7890)
+            },
             Settings {
                 flags: 5,
                 ..Settings::local(7890)
@@ -1809,7 +2628,11 @@ mod tests {
     fn independent_network_controls() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Session::new(dir.path());
-        let old = Settings::local(8888);
+        let old = Settings {
+            flags: 13,
+            server: vec![65],
+            bypass: vec![66],
+        };
         let b = Fake(RefCell::new(old.clone()), Default::default(), false);
         for mode in [
             Mode::System,

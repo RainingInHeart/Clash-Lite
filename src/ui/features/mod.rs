@@ -1,0 +1,112 @@
+use super::Page;
+use crate::ui::components::{TEXT_TITLE, action, divider, ink, modal_shell};
+use clashlite::i18n::t;
+use nsh_core::prelude::*;
+
+pub(super) mod enhance;
+mod migration;
+mod network;
+pub(super) mod nodes;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tab {
+    Nodes,
+    Enhance,
+    Network,
+    Migration,
+}
+
+pub(super) fn section(
+    parent: Page,
+    page: Signal<Page>,
+    selected: Signal<Option<Tab>>,
+    native: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    let _ = (parent, page);
+    let modal = dynamic(move || {
+        let Some(tab) = selected.get() else {
+            return view().into_element();
+        };
+        let close = move || selected.set(None);
+        if tab == Tab::Enhance {
+            // Enhance v4 renders its own fixed header, scrolling body, fixed footer,
+            // and layered Escape handling without a duplicate outer modal chrome.
+            return nsh_core::element::modal()
+                .animation(nsh_core::ModalAnimation::None)
+                .close_on_escape(false)
+                .on_cancel(move || {
+                    if !enhance::handle_escape(close) {
+                        close();
+                    }
+                })
+                .on_close(close)
+                .child(
+                    view()
+                        .flex_1()
+                        .p_4()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            view()
+                                .absolute()
+                                .inset_0()
+                                .bg(rgba(0x00000078))
+                                .test_id("modal-backdrop")
+                                .on_press(move || {
+                                    if !enhance::handle_escape(close) {
+                                        close();
+                                    }
+                                }),
+                        )
+                        .child(enhance::panel(close)),
+                )
+                .into_element();
+        }
+        let heading = match tab {
+            Tab::Nodes => t().studio.nodes,
+            Tab::Enhance => t().studio.enhance_global,
+            Tab::Network => t().studio.network,
+            Tab::Migration => t().studio.migration,
+        };
+        let body = match tab {
+            Tab::Nodes => nodes::panel(),
+            Tab::Enhance => view().into_element(),
+            Tab::Network => network::panel(),
+            Tab::Migration => migration::panel(),
+        };
+        modal_shell(
+            860.,
+            Some(0.88),
+            true,
+            close,
+            view()
+                .flex_1()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            text(heading)
+                                .text_size(px(TEXT_TITLE))
+                                .font_weight(crate::ui::components::weight_semibold())
+                                .text_color(ink()),
+                        )
+                        .child(action(t().studio.back, true, close)),
+                )
+                .child(divider())
+                .child(scroll().flex_1().scrollbar(true).child(body)),
+        )
+        .into_element()
+    });
+    view()
+        .flex_col()
+        .items_stretch()
+        .w_full()
+        .when(parent == Page::Settings, |v| v.flex_1())
+        .child(native())
+        .child(modal)
+        .into_element()
+}

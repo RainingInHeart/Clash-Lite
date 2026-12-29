@@ -11,6 +11,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const LOG_PAGE: usize = 200;
+pub type LogRow = (u64, String, String);
+
+/// Counts every matching record in source order, but owns messages only for rows on screen.
+pub fn visible_rows<'a>(
+    entries: impl IntoIterator<Item = (u64, &'a str, &'a str)>,
+    level: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> (usize, Vec<LogRow>) {
+    let capacity = limit.min(LOG_PAGE);
+    let mut rows = Vec::with_capacity(capacity);
+    let mut total = 0;
+    for (time, entry_level, msg) in entries {
+        if level.is_some_and(|level| level != entry_level) {
+            continue;
+        }
+        if !query.is_empty() && !msg.to_lowercase().contains(query) {
+            continue;
+        }
+        total += 1;
+        if rows.len() < limit {
+            rows.push((time, entry_level.to_owned(), msg.to_owned()));
+        }
+    }
+    (total, rows)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -59,7 +87,7 @@ impl Level {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub time: u64,
     pub level: Level,
@@ -67,7 +95,7 @@ pub struct Entry {
 }
 
 // Days since 1970-01-01 to a proleptic Gregorian date, in UTC.
-pub(crate) fn civil(days: i64) -> (i64, u32, u32) {
+pub fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z.rem_euclid(146097);
@@ -80,7 +108,7 @@ pub(crate) fn civil(days: i64) -> (i64, u32, u32) {
 }
 
 /// One line per entry in the order shown, stamped in UTC so a shared file reads the same anywhere.
-pub(crate) fn export<'a>(entries: impl IntoIterator<Item = (u64, &'a str, &'a str)>) -> String {
+pub fn export<'a>(entries: impl IntoIterator<Item = (u64, &'a str, &'a str)>) -> String {
     let mut out = String::new();
     for (time, level, text) in entries {
         let (y, m, d) = civil((time / 86400) as i64);

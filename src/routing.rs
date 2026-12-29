@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Routes {
+    #[serde(default, rename = ":smart", skip_serializing_if = "Option::is_none")]
+    pub smart: Option<crate::smart::Active>,
     // The original on-disk map was keyed by executable. A colon cannot occur in one.
     #[serde(default, rename = ":rules", skip_serializing_if = "Vec::is_empty")]
     pub overrides: Vec<(Rule, String)>,
@@ -15,6 +17,16 @@ pub struct Routes {
     pub rule_sets: Vec<RuleSet>,
     #[serde(default, rename = ":groups", skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
+    #[serde(default, rename = ":chains", skip_serializing_if = "Vec::is_empty")]
+    pub chains: Vec<Chain>,
+    #[serde(
+        default,
+        rename = ":transform",
+        skip_serializing_if = "NodeTransform::is_empty"
+    )]
+    pub transform: NodeTransform,
+    #[serde(default, rename = ":patch", skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
     #[serde(flatten)]
     pub apps: BTreeMap<String, String>,
 }
@@ -25,6 +37,54 @@ impl Routes {
             .find(|(r, _)| r == rule)
             .map(|(_, v)| v.as_str())
     }
+    fn targets(&self) -> impl Iterator<Item = &String> {
+        self.apps
+            .values()
+            .chain(self.sites.values())
+            .chain(self.overrides.iter().map(|(_, target)| target))
+            .chain(self.custom.iter().map(|rule| &rule.target))
+            .chain(self.smart.iter().map(|active| &active.settings.target))
+            .chain(self.groups.iter().flat_map(|group| &group.members))
+    }
+
+    // Only report names referenced by local rules. The rejected profile is never saved.
+    pub fn missing_targets(&self, raw: &str) -> Vec<String> {
+        let Ok(mut v) = serde_yaml::from_str::<Value>(raw) else {
+            return vec![];
+        };
+        if v.apply_merge().is_err() || !v.is_mapping() {
+            return vec![];
+        }
+        let mut known = std::collections::HashSet::with_capacity(
+            2 + self.groups.len()
+                + v["proxies"].as_sequence().map_or(0, Vec::len)
+                + v["proxy-groups"].as_sequence().map_or(0, Vec::len),
+        );
+        known.insert("DIRECT");
+        known.insert("REJECT");
+        known.extend(self.groups.iter().map(|g| g.name.as_str()));
+        for key in ["proxies", "proxy-groups"] {
+            if let Some(items) = v[key].as_sequence() {
+                known.extend(items.iter().filter_map(|item| item["name"].as_str()));
+            }
+        }
+        self.targets()
+            .filter(|name| !known.contains(name.as_str()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn retain_missing(&self, missing: &mut Vec<String>) {
+        if !missing.is_empty() {
+            let targets: std::collections::HashSet<_> = self.targets().collect();
+            let group_names: std::collections::HashSet<&str> =
+                self.groups.iter().map(|g| g.name.as_str()).collect();
+            missing.retain(|name| targets.contains(name) && !group_names.contains(name.as_str()));
+        }
+    }
+
     pub fn retain_matching(&mut self, raw: &str) {
         if !self.overrides.is_empty()
             && let Ok(v) = serde_yaml::from_str(raw)
@@ -60,18 +120,52 @@ pub fn validate_process(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_target(v: &Value, target: &str) -> Result<()> {
-    if !matches!(target, "DIRECT" | "REJECT")
-        && (!valid_field(target)
-            || !["proxy-groups", "proxies"].iter().any(|key| {
-                v[*key]
-                    .as_sequence()
-                    .is_some_and(|groups| groups.iter().any(|g| g["name"].as_str() == Some(target)))
-            }))
-    {
-        return Err(t().routing.missing_target);
+/// Names every rule may target, collected once per overlay instead of
+/// rescanning `proxies`/`proxy-groups` for each checked target. Owned
+/// because the overlay keeps mutating `v` while the set is in use.
+fn target_names(v: &Value) -> std::collections::HashSet<String> {
+    let cap = v["proxies"].as_sequence().map_or(0, Vec::len)
+        + v["proxy-groups"].as_sequence().map_or(0, Vec::len);
+    let mut known = std::collections::HashSet::with_capacity(cap);
+    for key in ["proxies", "proxy-groups"] {
+        if let Some(items) = v[key].as_sequence() {
+            known.extend(
+                items
+                    .iter()
+                    .filter_map(|item| item["name"].as_str().map(str::to_owned)),
+            );
+        }
     }
-    Ok(())
+    known
+}
+
+fn check_target_in(known: &std::collections::HashSet<String>, target: &str) -> Result<()> {
+    if matches!(target, "DIRECT" | "REJECT") {
+        return Ok(());
+    }
+    if valid_field(target) && known.contains(target) {
+        return Ok(());
+    }
+    Err(t().routing.missing_target)
+}
+
+fn sniff_ports(port: u16, sniff: &mut serde_yaml::Mapping, kind: &str) {
+    let mut entry = serde_yaml::Mapping::new();
+    entry.insert("ports".into(), Value::Sequence(vec![port.into()]));
+    sniff.insert(kind.into(), Value::Mapping(entry));
+}
+
+fn sniffer_value() -> Value {
+    let mut sniff = serde_yaml::Mapping::new();
+    sniff_ports(80, &mut sniff, "HTTP");
+    sniff_ports(443, &mut sniff, "TLS");
+    sniff_ports(443, &mut sniff, "QUIC");
+    let mut map = serde_yaml::Mapping::new();
+    map.insert("enable".into(), true.into());
+    map.insert("parse-pure-ip".into(), true.into());
+    map.insert("override-destination".into(), false.into());
+    map.insert("sniff".into(), Value::Mapping(sniff));
+    Value::Mapping(map)
 }
 pub const GITHUB: &str = "GitHub";
 pub fn domain(input: &str) -> Option<String> {
@@ -101,12 +195,83 @@ pub fn domain(input: &str) -> Option<String> {
     .then(|| host.to_owned())
 }
 
-pub fn overlay(v: &mut Value, routes: &Routes) -> Result<()> {
+#[cfg(test)]
+fn overlay(v: &mut Value, routes: &Routes) -> Result<()> {
+    overlay_in(v, routes, std::path::Path::new("."))
+}
+
+const PROTECTED_PATCH_KEYS: [&str; 7] = [
+    "external-controller",
+    "external-controller-unix",
+    "external-controller-pipe",
+    "external-controller-tls",
+    "external-ui",
+    "external-ui-url",
+    "secret",
+];
+
+fn merge_yaml(dst: &mut Value, src: Value, root: bool) {
+    match (dst, src) {
+        (Value::Mapping(dst_map), Value::Mapping(src_map)) => {
+            for (k, v) in src_map {
+                if root
+                    && k.as_str()
+                        .is_some_and(|name| PROTECTED_PATCH_KEYS.contains(&name))
+                {
+                    continue;
+                }
+                if let Some(existing) = dst_map.get_mut(&k) {
+                    merge_yaml(existing, v, false);
+                } else {
+                    dst_map.insert(k, v);
+                }
+            }
+        }
+        (dst, src) => *dst = src,
+    }
+}
+
+pub fn apply_patch(v: &mut Value, raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let patch: Value = serde_yaml::from_str(trimmed).map_err(|_| t().routing.invalid_patch)?;
+    if !patch.is_mapping() {
+        return Err(t().routing.invalid_patch);
+    }
+    merge_yaml(v, patch, true);
+    Ok(())
+}
+
+pub fn overlay_in(v: &mut Value, routes: &Routes, dir: &std::path::Path) -> Result<()> {
+    // Non-destructive node filtering and renaming runs before custom groups/chains
+    // so downstream references see the final node names.
+    apply_node_transform(v, &routes.transform)?;
+    // Stage custom groups and chains before validating rule overrides so retargeted
+    // subscription rules can also point at custom groups or proxy chains.
+    stage_groups(v, &routes.groups)?;
+    add_chains(v, &routes.chains)?;
+    // Built once, after transforms/groups/chains have settled on their final
+    // names, and reused by every later target check in this overlay.
+    let known = if !routes.overrides.is_empty()
+        || !routes.apps.is_empty()
+        || !routes.sites.is_empty()
+        || !routes.custom.is_empty()
+        || routes.smart.is_some()
+        || !routes.groups.is_empty()
+    {
+        target_names(v)
+    } else {
+        std::collections::HashSet::new()
+    };
+    verify_group_members(&known, &routes.groups)?;
+    check_chain_cycles(v, &routes.chains)?;
     for (rule, target) in &routes.overrides {
         if !rule.matches(v) {
             return Err(t().routing.rules_changed);
         }
-        check_target(v, target)?;
+        check_target_in(&known, target)?;
         let replacement = rule.retarget(target).ok_or(t().routing.unsupported_rule)?;
         let lines = if rule.scope.is_empty() {
             &mut v["rules"]
@@ -115,20 +280,26 @@ pub fn overlay(v: &mut Value, routes: &Routes) -> Result<()> {
         };
         lines[rule.index - 1] = replacement.into();
     }
-    if routes.apps.is_empty()
+    if routes.smart.is_none()
+        && routes.apps.is_empty()
         && routes.sites.is_empty()
         && routes.custom.is_empty()
         && routes.rule_sets.is_empty()
         && routes.groups.is_empty()
+        && routes.chains.is_empty()
+        && routes.transform.is_empty()
     {
+        if let Some(patch) = &routes.patch {
+            apply_patch(v, patch)?;
+        }
         return Ok(());
     }
-    add_groups(v, &routes.groups)?;
     add_rule_sets(v, &routes.rule_sets)?;
-    let mut rules = Vec::new();
+    let mut rules =
+        Vec::with_capacity(routes.apps.len() + routes.sites.len() + routes.custom.len());
     for (process, target) in &routes.apps {
         validate_process(process)?;
-        check_target(v, target)?;
+        check_target_in(&known, target)?;
         rules.push(Value::String(format!("PROCESS-NAME,{process},{target}")));
     }
     let mut sites = BTreeMap::new();
@@ -154,26 +325,45 @@ pub fn overlay(v: &mut Value, routes: &Routes) -> Result<()> {
     let mut sites: Vec<_> = sites.into_iter().collect();
     sites.sort_by_key(|(host, _)| std::cmp::Reverse(host.len()));
     for (host, target) in sites {
-        check_target(v, target)?;
+        check_target_in(&known, target)?;
         rules.push(Value::String(format!("DOMAIN-SUFFIX,{host},{target}")));
     }
     for rule in &routes.custom {
-        check_target(v, &rule.target)?;
+        check_target_in(&known, &rule.target)?;
         rules.push(rule.line(v)?.into());
     }
     if !routes.sites.is_empty() {
-        v["sniffer"] = serde_yaml::to_value(serde_json::json!({
-            "enable":true, "parse-pure-ip":true, "override-destination":false,
-            "sniff":{"HTTP":{"ports":[80]},"TLS":{"ports":[443]},"QUIC":{"ports":[443]}}
-        }))
-        .map_err(|_| t().routing.sniffer_failed)?;
+        v["sniffer"] = sniffer_value();
     }
-    if let Some(original) = v.get("rules").filter(|v| !v.is_null()) {
-        rules.extend_from_slice(original.as_sequence().ok_or(t().routing.invalid_rules)?);
+    if let Some(active) = &routes.smart {
+        let original = match v.get("rules").filter(|v| !v.is_null()) {
+            Some(lines) => lines
+                .as_sequence()
+                .ok_or(t().routing.invalid_rules)?
+                .as_slice(),
+            None => &[],
+        };
+        check_target_in(&known, &active.settings.target)?;
+        active.append(dir, &mut rules, original, &routes.overrides)?;
+    } else {
+        // `v["rules"]` is overwritten below, so move its entries into the new
+        // sequence instead of cloning every profile rule.
+        let original = match v.get_mut("rules").filter(|v| !v.is_null()) {
+            Some(lines) => {
+                let seq = lines.as_sequence_mut().ok_or(t().routing.invalid_rules)?;
+                std::mem::take(seq)
+            }
+            None => Vec::new(),
+        };
+        rules.reserve(original.len());
+        rules.extend(original);
     }
     v["rules"] = Value::Sequence(rules);
-    if !routes.apps.is_empty() {
+    if !routes.apps.is_empty() || routes.smart.as_ref().is_some_and(|s| s.settings.apps) {
         v["find-process-mode"] = "always".into();
+    }
+    if let Some(patch) = &routes.patch {
+        apply_patch(v, patch)?;
     }
     Ok(())
 }
@@ -253,23 +443,209 @@ pub struct Group {
     pub interval: u32,
 }
 
-fn named(v: &Value, key: &str, name: &str) -> bool {
-    v[key]
-        .as_sequence()
-        .is_some_and(|items| items.iter().any(|g| g["name"].as_str() == Some(name)))
+/// Maximum hops allowed in one user-defined proxy chain to avoid accidental deep recursion.
+pub const MAX_CHAIN_HOPS: usize = 8;
+
+/// Ordered proxy chain stored per profile: `hops[0]` is the entry proxy or group,
+/// and `hops[1..]` are concrete profile nodes chained via Concord's `dialer-proxy`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Chain {
+    pub name: String,
+    pub hops: Vec<String>,
+}
+
+/// Non-destructive per-profile node keyword filters and rename rules applied at config generation.
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeTransform {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rename: Vec<(String, String)>,
+}
+
+impl NodeTransform {
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty() && self.rename.is_empty()
+    }
+    pub fn parse_keywords(raw: &str) -> Vec<String> {
+        raw.split([',', '，', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+    pub fn format_keywords(items: &[String]) -> String {
+        items.join(", ")
+    }
+    pub fn parse_renames(raw: &str) -> Vec<(String, String)> {
+        raw.split([',', '，', '\n'])
+            .filter_map(|entry| {
+                let (from, to) = entry.split_once("=>")?;
+                let from = from.trim();
+                if from.is_empty() {
+                    return None;
+                }
+                Some((from.to_owned(), to.trim().to_owned()))
+            })
+            .collect()
+    }
+    pub fn format_renames(items: &[(String, String)]) -> String {
+        items
+            .iter()
+            .map(|(a, b)| format!("{a}=>{b}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn apply_node_transform(v: &mut Value, transform: &NodeTransform) -> Result<()> {
+    if transform.is_empty() {
+        return Ok(());
+    }
+    let Some(proxies) = v.get_mut("proxies").and_then(Value::as_sequence_mut) else {
+        return Ok(());
+    };
+    if proxies.is_empty() {
+        return Ok(());
+    }
+    let inc: Vec<String> = transform
+        .include
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let exc: Vec<String> = transform
+        .exclude
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut kept = Vec::with_capacity(proxies.len());
+    let mut removed = std::collections::HashSet::new();
+    let mut renamed = std::collections::HashMap::new();
+    let mut used = std::collections::HashSet::with_capacity(proxies.len());
+
+    for mut node in std::mem::take(proxies) {
+        let Some(orig) = node["name"].as_str() else {
+            kept.push(node);
+            continue;
+        };
+        // Lowercasing allocates per node; only filters need it.
+        if !inc.is_empty() || !exc.is_empty() {
+            let lower = orig.to_ascii_lowercase();
+            let pass_inc = inc.is_empty() || inc.iter().any(|k| lower.contains(k));
+            let pass_exc = !exc.iter().any(|k| lower.contains(k));
+            if !pass_inc || !pass_exc {
+                removed.insert(orig.to_owned());
+                continue;
+            }
+        }
+        let applied = if transform.rename.is_empty() {
+            None
+        } else {
+            let mut next = orig.to_owned();
+            for (from, to) in &transform.rename {
+                if !from.is_empty() {
+                    next = next.replace(from, to);
+                }
+            }
+            Some(next)
+        };
+        let candidate = applied.as_deref().unwrap_or(orig).trim();
+        let base = if candidate.is_empty() || !valid_field(candidate) {
+            orig.to_owned()
+        } else {
+            candidate.to_owned()
+        };
+        let final_name = if used.insert(base.clone()) {
+            base
+        } else {
+            let mut chosen = base.clone();
+            for n in 2u32.. {
+                let cand = format!("{base} #{n}");
+                if used.insert(cand.clone()) {
+                    chosen = cand;
+                    break;
+                }
+            }
+            chosen
+        };
+        if final_name != orig {
+            let orig_owned = orig.to_owned();
+            node["name"] = final_name.clone().into();
+            renamed.insert(orig_owned, final_name);
+        }
+        kept.push(node);
+    }
+    if kept.is_empty() {
+        return Err(t().routing.transform_empty);
+    }
+    if !renamed.is_empty() {
+        for node in &mut kept {
+            if let Some(next) = node["dialer-proxy"]
+                .as_str()
+                .and_then(|dialer| renamed.get(dialer))
+            {
+                let next = next.clone();
+                node["dialer-proxy"] = next.into();
+            }
+        }
+    }
+    *proxies = kept;
+
+    if let Some(groups) = v.get_mut("proxy-groups").and_then(Value::as_sequence_mut) {
+        for group in groups {
+            if let Some(members) = group.get_mut("proxies").and_then(Value::as_sequence_mut) {
+                if members.is_empty() {
+                    members.push(Value::String("DIRECT".into()));
+                    continue;
+                }
+                if removed.is_empty() && renamed.is_empty() {
+                    continue;
+                }
+                let mut next_members = Vec::with_capacity(members.len());
+                for item in members.drain(..) {
+                    if let Some(name) = item.as_str() {
+                        if removed.contains(name) {
+                            continue;
+                        }
+                        if let Some(mapped) = renamed.get(name) {
+                            next_members.push(Value::String(mapped.clone()));
+                        } else {
+                            next_members.push(item);
+                        }
+                    } else {
+                        next_members.push(item);
+                    }
+                }
+                if next_members.is_empty() {
+                    next_members.push(Value::String("DIRECT".into()));
+                }
+                *members = next_members;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Custom groups are added to the profile's own; a name the profile already uses is refused.
-fn add_groups(v: &mut Value, groups: &[Group]) -> Result<()> {
+/// Member existence is verified after proxy chains are registered so groups may include chains.
+fn stage_groups(v: &mut Value, groups: &[Group]) -> Result<()> {
     if groups.is_empty() {
         return Ok(());
     }
-    let mut seen = std::collections::HashSet::new();
+    let existing: std::collections::HashSet<&str> = ["proxies", "proxy-groups"]
+        .into_iter()
+        .flat_map(|key| v[key].as_sequence().into_iter().flatten())
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    let mut seen = std::collections::HashSet::with_capacity(groups.len());
     for g in groups {
         if !valid_field(&g.name)
             || matches!(g.name.as_str(), "DIRECT" | "REJECT" | "GLOBAL")
-            || named(v, "proxies", &g.name)
-            || named(v, "proxy-groups", &g.name)
+            || existing.contains(g.name.as_str())
             || !seen.insert(g.name.as_str())
         {
             return Err(t().routing.group_name);
@@ -278,7 +654,7 @@ fn add_groups(v: &mut Value, groups: &[Group]) -> Result<()> {
             return Err(t().routing.group_members);
         }
     }
-    let mut added = Vec::new();
+    let mut added = Vec::with_capacity(groups.len());
     for g in groups {
         let mut group = serde_yaml::Mapping::new();
         group.insert("name".into(), g.name.clone().into());
@@ -311,12 +687,197 @@ fn add_groups(v: &mut Value, groups: &[Group]) -> Result<()> {
         Some(list) => list.extend(added),
         None => v["proxy-groups"] = Value::Sequence(added),
     }
+    Ok(())
+}
+
+fn verify_group_members(known: &std::collections::HashSet<String>, groups: &[Group]) -> Result<()> {
     for g in groups {
         for member in &g.members {
             if member == &g.name {
                 return Err(t().routing.group_members);
             }
-            check_target(v, member).map_err(|_| t().routing.group_members)?;
+            check_target_in(known, member).map_err(|_| t().routing.group_members)?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_hop_name(
+    base: &str,
+    index: usize,
+    used: &mut std::collections::HashSet<String>,
+) -> String {
+    let candidate = format!("{base} #{index}");
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    for suffix in 2u32.. {
+        let alt = format!("{base} #{index}~{suffix}");
+        if used.insert(alt.clone()) {
+            return alt;
+        }
+    }
+    unreachable!()
+}
+
+/// Converts user-defined proxy chains into cloned Concord `proxies` entries wired with
+/// `dialer-proxy` (Concord removed `type: relay`). Original profile nodes are left untouched.
+fn add_chains(v: &mut Value, chains: &[Chain]) -> Result<()> {
+    if chains.is_empty() {
+        return Ok(());
+    }
+    // Index the profile proxies by name instead of cloning every node up
+    // front; only the few templates actually used as hops are cloned below.
+    let proxies_seq: &[Value] = v["proxies"].as_sequence().map(Vec::as_slice).unwrap_or(&[]);
+    let mut proxy_index: std::collections::HashMap<&str, &serde_yaml::Mapping> =
+        std::collections::HashMap::with_capacity(proxies_seq.len());
+    let mut used_names: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(
+            proxies_seq.len() + v["proxy-groups"].as_sequence().map_or(0, Vec::len),
+        );
+    for p in proxies_seq {
+        if let Some(name) = p["name"].as_str() {
+            used_names.insert(name.to_owned());
+            if let Some(mapping) = p.as_mapping() {
+                proxy_index.entry(name).or_insert(mapping);
+            }
+        }
+    }
+    let group_names: std::collections::HashSet<&str> = v["proxy-groups"]
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["name"].as_str())
+        .collect();
+    used_names.extend(group_names.iter().map(|name| (*name).to_owned()));
+    // Reserve every chain's public name upfront so an intermediate hop can never collide with it.
+    for chain in chains {
+        if !valid_field(&chain.name)
+            || matches!(chain.name.as_str(), "DIRECT" | "REJECT" | "GLOBAL")
+            || !used_names.insert(chain.name.clone())
+        {
+            return Err(t().routing.chain_name);
+        }
+        if chain.hops.len() < 2 || chain.hops.len() > MAX_CHAIN_HOPS {
+            return Err(t().routing.chain_hops);
+        }
+        let mut hop_seen = std::collections::HashSet::new();
+        for hop in &chain.hops {
+            if !valid_field(hop)
+                || hop == &chain.name
+                || matches!(hop.as_str(), "DIRECT" | "REJECT" | "GLOBAL")
+                || !hop_seen.insert(hop.as_str())
+            {
+                return Err(t().routing.chain_hops);
+            }
+        }
+    }
+    let mut added: Vec<Value> =
+        Vec::with_capacity(chains.iter().map(|c| c.hops.len().saturating_sub(1)).sum());
+    let mut defined_chains = std::collections::HashSet::with_capacity(chains.len());
+    let mut added_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for chain in chains {
+        let entry = &chain.hops[0];
+        let entry_mapping = proxy_index
+            .get(entry.as_str())
+            .copied()
+            .or_else(|| added_index.get(entry).and_then(|&i| added[i].as_mapping()));
+        let entry_exists = entry_mapping.is_some()
+            || group_names.contains(entry.as_str())
+            || defined_chains.contains(entry.as_str());
+        if !entry_exists {
+            return Err(t().routing.chain_missing);
+        }
+        let mut prev_name = entry.clone();
+        let mut prev_udp_disabled =
+            entry_mapping.is_some_and(|m| m.get("udp") == Some(&Value::Bool(false)));
+        for (offset, hop) in chain.hops[1..].iter().enumerate() {
+            let Some(template) = proxy_index.get(hop.as_str()).copied() else {
+                if group_names.contains(hop.as_str()) || defined_chains.contains(hop.as_str()) {
+                    return Err(t().routing.chain_hops);
+                }
+                return Err(t().routing.chain_missing);
+            };
+            let is_exit = offset + 2 == chain.hops.len();
+            let hop_name = if is_exit {
+                chain.name.clone()
+            } else {
+                unique_hop_name(&chain.name, offset + 2, &mut used_names)
+            };
+            let mut cloned = template.clone();
+            cloned.insert("name".into(), hop_name.clone().into());
+            cloned.insert("dialer-proxy".into(), prev_name.into());
+            let hop_udp_disabled = cloned.get("udp") == Some(&Value::Bool(false));
+            if prev_udp_disabled {
+                cloned.insert("udp".into(), Value::Bool(false));
+            }
+            prev_udp_disabled = prev_udp_disabled || hop_udp_disabled;
+            added_index.insert(hop_name.clone(), added.len());
+            prev_name = hop_name;
+            added.push(Value::Mapping(cloned));
+        }
+        defined_chains.insert(chain.name.as_str());
+    }
+    match v["proxies"].as_sequence_mut() {
+        Some(list) => list.extend(added),
+        None => v["proxies"] = Value::Sequence(added),
+    }
+    Ok(())
+}
+
+/// Rejects circular references across chains, groups, and dialer-proxy links before invoking Concord.
+fn check_chain_cycles(v: &Value, chains: &[Chain]) -> Result<()> {
+    if chains.is_empty() {
+        return Ok(());
+    }
+    let mut edges: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::with_capacity(
+            v["proxies"].as_sequence().map_or(0, Vec::len)
+                + v["proxy-groups"].as_sequence().map_or(0, Vec::len),
+        );
+    for p in v["proxies"].as_sequence().into_iter().flatten() {
+        if let (Some(name), Some(dialer)) = (p["name"].as_str(), p["dialer-proxy"].as_str()) {
+            edges.entry(name).or_default().push(dialer);
+        }
+    }
+    for g in v["proxy-groups"].as_sequence().into_iter().flatten() {
+        if let Some(name) = g["name"].as_str() {
+            edges.entry(name).or_default().extend(
+                g["proxies"]
+                    .as_sequence()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            );
+        }
+    }
+    // 0 = unvisited, 1 = visiting (on stack), 2 = finished
+    let mut state: std::collections::HashMap<&str, u8> = std::collections::HashMap::new();
+    fn dfs<'a>(
+        node: &'a str,
+        edges: &std::collections::HashMap<&'a str, Vec<&'a str>>,
+        state: &mut std::collections::HashMap<&'a str, u8>,
+    ) -> bool {
+        match state.get(node).copied().unwrap_or(0) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
+        state.insert(node, 1);
+        if let Some(nexts) = edges.get(node) {
+            for &next in nexts {
+                if dfs(next, edges, state) {
+                    return true;
+                }
+            }
+        }
+        state.insert(node, 2);
+        false
+    }
+    for chain in chains {
+        if dfs(chain.name.as_str(), &edges, &mut state) {
+            return Err(t().routing.chain_cycle);
         }
     }
     Ok(())
@@ -349,23 +910,22 @@ fn add_rule_sets(v: &mut Value, sets: &[RuleSet]) -> Result<()> {
         } else {
             &set.format
         };
-        let entry = serde_json::json!({
-            "type": "http",
-            "url": set.url.trim(),
-            "behavior": set.behavior,
-            "format": set.format,
-            "interval": 86400,
-            "path": format!("./providers/custom-rule-{index}.{ext}"),
-        });
-        providers.insert(
-            set.name.clone().into(),
-            serde_yaml::to_value(entry).map_err(|_| t().routing.invalid_rule_set)?,
+        let mut entry = serde_yaml::Mapping::new();
+        entry.insert("type".into(), "http".into());
+        entry.insert("url".into(), set.url.trim().into());
+        entry.insert("behavior".into(), set.behavior.clone().into());
+        entry.insert("format".into(), set.format.clone().into());
+        entry.insert("interval".into(), 86400.into());
+        entry.insert(
+            "path".into(),
+            format!("./providers/custom-rule-{index}.{ext}").into(),
         );
+        providers.insert(set.name.clone().into(), Value::Mapping(entry));
     }
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Rule {
     pub scope: String,
     pub index: usize,
@@ -407,18 +967,34 @@ impl Rule {
         Some(parts.join(","))
     }
     fn category(line: &str) -> usize {
-        let upper = line.to_ascii_uppercase();
-        if upper.contains("PROCESS-NAME")
-            || upper.contains("PROCESS-PATH")
-            || upper.starts_with("UID,")
+        fn starts_with_ci(s: &str, prefix: &str) -> bool {
+            s.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        }
+        fn contains_ci(s: &str, needle: &str) -> bool {
+            !needle.is_empty()
+                && needle.len() <= s.len()
+                && s.as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        }
+        if contains_ci(line, "PROCESS-NAME")
+            || contains_ci(line, "PROCESS-PATH")
+            || starts_with_ci(line, "UID,")
         {
             1
         } else if [
             "DOMAIN", "GEOSITE", "RULE-SET", "DST-PORT", "NETWORK", "IN-NAME", "IN-PORT", "SERVICE",
         ]
         .iter()
-        .any(|k| upper.starts_with(k) || upper.contains(&format!("({k}")))
-        {
+        .any(|k| {
+            starts_with_ci(line, k)
+                || line
+                    .as_bytes()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &b)| b == b'(' && starts_with_ci(&line[i + 1..], k))
+        }) {
             2
         } else {
             3
@@ -433,7 +1009,14 @@ impl Rule {
     }
 }
 pub fn imported(value: &serde_json::Value) -> Vec<Rule> {
-    let mut out = Vec::new();
+    let mut capacity = value["rules"].as_array().map_or(0, Vec::len);
+    if let Some(sub) = value["sub-rules"].as_object() {
+        capacity += sub
+            .values()
+            .map(|lines| lines.as_array().map_or(0, Vec::len))
+            .sum::<usize>();
+    }
+    let mut out = Vec::with_capacity(capacity);
     let mut add = |scope: &str, lines: &serde_json::Value| {
         for (index, line) in lines.as_array().into_iter().flatten().enumerate() {
             if let Some(line) = line.as_str() {
@@ -453,6 +1036,263 @@ pub fn imported(value: &serde_json::Value) -> Vec<Rule> {
         }
     }
     out
+}
+
+/// Formats custom rules as one `TYPE,VALUE,TARGET` rule per line for export.
+pub fn export_custom_rules(rules: &[Custom]) -> String {
+    rules
+        .iter()
+        .map(|r| format!("{},{},{}", r.kind, r.value, r.target))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Why a batch of custom rules is refused as a whole, so that a half-understood batch never
+/// lands behind the rules the user already has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchRulesError {
+    /// The 1-based line of the pasted text, comments and blank lines included, that is no rule.
+    Line(usize),
+    /// No line holds a rule.
+    Empty,
+}
+
+/// Parses newline-separated `TYPE,VALUE,TARGET[,no-resolve]` custom rules, ignoring blank lines and `#` comments.
+/// A line that is not a rule refuses the batch and names that line.
+pub fn parse_custom_rules_batch(input: &str) -> std::result::Result<Vec<Custom>, BatchRulesError> {
+    let mut out = Vec::new();
+    for (number, raw) in input.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        let valid_len =
+            parts.len() == 3 || (parts.len() == 4 && parts[3].eq_ignore_ascii_case("no-resolve"));
+        let kind = parts[0].to_ascii_uppercase();
+        if !valid_len
+            || !KINDS.contains(&kind.as_str())
+            || !valid_field(parts[1])
+            || !valid_field(parts[2])
+        {
+            return Err(BatchRulesError::Line(number + 1));
+        }
+        out.push(Custom {
+            kind,
+            value: parts[1].to_owned(),
+            target: parts[2].to_owned(),
+        });
+    }
+    if out.is_empty() {
+        return Err(BatchRulesError::Empty);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchSource {
+    Site,
+    Custom,
+    Profile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleMatch {
+    pub source: MatchSource,
+    pub line: String,
+    pub target: String,
+    pub saw_dynamic: bool,
+}
+
+fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
+    let Some((net_str, bits_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(bits)) = (
+        net_str.trim().parse::<std::net::IpAddr>(),
+        bits_str.trim().parse::<u8>(),
+    ) else {
+        return false;
+    };
+    match (ip, net) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if bits <= 32 => {
+            if bits == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - bits);
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(b)) if bits <= 128 => {
+            if bits == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - bits);
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn wildcard_matches(pattern: &str, host: &str) -> bool {
+    let pat: Vec<&str> = pattern.split('.').collect();
+    let labels: Vec<&str> = host.split('.').collect();
+    fn rec(p: &[&str], h: &[&str]) -> bool {
+        match (p.first(), h.first()) {
+            (None, None) => true,
+            (Some(&"+"), _) => rec(&p[1..], h) || (!h.is_empty() && rec(p, &h[1..])),
+            (Some(&"*"), Some(_)) => rec(&p[1..], &h[1..]),
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => rec(&p[1..], &h[1..]),
+            _ => false,
+        }
+    }
+    rec(&pat, &labels)
+}
+
+fn domain_suffix_matches(host: &str, suffix: &str) -> bool {
+    let suffix = suffix.trim().trim_start_matches('.');
+    host.eq_ignore_ascii_case(suffix)
+        || (host.len() > suffix.len()
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+            && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+}
+
+fn eval_rule_line(
+    kind: &str,
+    value: &str,
+    host: Option<&str>,
+    ip: Option<std::net::IpAddr>,
+) -> Option<bool> {
+    match kind {
+        "DOMAIN" => Some(host.is_some_and(|h| h.eq_ignore_ascii_case(value))),
+        "DOMAIN-SUFFIX" => Some(host.is_some_and(|h| domain_suffix_matches(h, value))),
+        "DOMAIN-KEYWORD" => {
+            Some(host.is_some_and(|h| h.to_ascii_lowercase().contains(&value.to_ascii_lowercase())))
+        }
+        "DOMAIN-WILDCARD" => Some(host.is_some_and(|h| wildcard_matches(value, h))),
+        "IP-CIDR" | "IP-CIDR6" => Some(ip.is_some_and(|addr| ip_in_cidr(addr, value))),
+        "MATCH" | "FINAL" => Some(true),
+        "GEOSITE" | "GEOIP" | "RULE-SET" => None,
+        _ => Some(false),
+    }
+}
+
+/// Simulates static rule evaluation for a user-supplied domain, URL, or IP address
+/// in the exact precedence order used by `overlay_in`: site routes -> custom rules -> profile rules.
+pub fn match_rule(input: &str, routes: &Routes, profile_rules: &[Rule]) -> Option<RuleMatch> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ip = trimmed.parse::<std::net::IpAddr>().ok();
+    let host = if ip.is_some() {
+        None
+    } else {
+        domain(trimmed).or_else(|| {
+            let bare = trimmed
+                .split_once(':')
+                .map_or(trimmed, |(h, _)| h)
+                .trim_matches('.');
+            domain(bare)
+        })
+    };
+    if ip.is_none() && host.is_none() {
+        return None;
+    }
+    let host_ref = host.as_deref();
+
+    // 1. Site routes (longest suffix first, expanding built-in GitHub preset).
+    let mut sites: Vec<(&str, &str)> = Vec::new();
+    if let Some(target) = routes.sites.get(GITHUB) {
+        for h in [
+            "github.com",
+            "githubusercontent.com",
+            "githubassets.com",
+            "ghcr.io",
+        ] {
+            sites.push((h, target.as_str()));
+        }
+    }
+    for (h, target) in &routes.sites {
+        if h != GITHUB {
+            sites.push((h.as_str(), target.as_str()));
+        }
+    }
+    sites.sort_by_key(|(h, _)| std::cmp::Reverse(h.len()));
+    for (suffix, target) in sites {
+        if host_ref.is_some_and(|h| domain_suffix_matches(h, suffix)) {
+            return Some(RuleMatch {
+                source: MatchSource::Site,
+                line: format!("DOMAIN-SUFFIX,{suffix},{target}"),
+                target: target.to_owned(),
+                saw_dynamic: false,
+            });
+        }
+    }
+
+    let mut saw_dynamic = false;
+    // 2. Custom rules in user order.
+    for rule in &routes.custom {
+        let kind = rule.kind.to_ascii_uppercase();
+        match eval_rule_line(&kind, rule.value.trim(), host_ref, ip) {
+            Some(true) => {
+                return Some(RuleMatch {
+                    source: MatchSource::Custom,
+                    line: format!("{},{},{}", rule.kind, rule.value, rule.target),
+                    target: rule.target.clone(),
+                    saw_dynamic,
+                });
+            }
+            None => saw_dynamic = true,
+            Some(false) => {}
+        }
+    }
+
+    // 3. Main-scope profile rules, applying any saved retarget override.
+    // Indexed once so each profile rule is an O(1) lookup instead of a scan
+    // over every saved override; first saved target wins, as in `target`.
+    let mut override_targets: std::collections::HashMap<&Rule, &str> =
+        std::collections::HashMap::with_capacity(routes.overrides.len());
+    for (saved, target) in &routes.overrides {
+        override_targets.entry(saved).or_insert(target.as_str());
+    }
+    for rule in profile_rules.iter().filter(|r| r.scope.is_empty()) {
+        let line = override_targets
+            .get(rule)
+            .copied()
+            .and_then(|target| rule.retarget(target))
+            .unwrap_or_else(|| rule.line.clone());
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        let Some(kind_raw) = parts.first() else {
+            continue;
+        };
+        let kind = kind_raw.to_ascii_uppercase();
+        if matches!(kind.as_str(), "MATCH" | "FINAL") {
+            let target = parts.get(1).copied().unwrap_or_default().to_owned();
+            return Some(RuleMatch {
+                source: MatchSource::Profile,
+                line,
+                target,
+                saw_dynamic,
+            });
+        }
+        if parts.len() < 3 {
+            continue;
+        }
+        match eval_rule_line(&kind, parts[1], host_ref, ip) {
+            Some(true) => {
+                let target = parts[2].to_owned();
+                return Some(RuleMatch {
+                    source: MatchSource::Profile,
+                    line,
+                    target,
+                    saw_dynamic,
+                });
+            }
+            None => saw_dynamic = true,
+            Some(false) => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -531,6 +1371,27 @@ mod tests {
         assert!(rules[3].process().is_none());
     }
     #[test]
+    fn missing_group_members_clear_when_reassigned() {
+        let mut routes = Routes {
+            apps: [("demo.exe".into(), "Local".into())].into(),
+            sites: [("example.org".into(), "DIRECT".into())].into(),
+            groups: vec![Group {
+                name: "Local".into(),
+                kind: "select".into(),
+                members: vec!["Gone".into(), "Node".into()],
+                url: String::new(),
+                interval: 0,
+            }],
+            ..Default::default()
+        };
+        let mut missing = routes.missing_targets("proxies: [{name: Node}]");
+        assert_eq!(missing, ["Gone"]);
+        routes.groups[0].members.remove(0);
+        routes.retain_missing(&mut missing);
+        assert!(missing.is_empty());
+    }
+
+    #[test]
     fn custom_groups_rule_sets_and_rules() {
         let mut v: Value = serde_yaml::from_str(
             "proxies: [{name: A}, {name: B}]\nproxy-groups: [{name: P, type: select, proxies: [A]}]\nrules: ['MATCH,P']",
@@ -599,6 +1460,15 @@ mod tests {
     fn live_core_accepts_custom_overlay() {
         let raw = "proxies: [{name: A, type: socks5, server: 127.0.0.1, port: 9}]\nproxy-groups: [{name: P, type: select, proxies: [A]}]\nrules: ['MATCH,P']";
         let routes = Routes {
+            overrides: vec![(
+                Rule {
+                    scope: String::new(),
+                    index: 1,
+                    category: 0,
+                    line: "MATCH,P".into(),
+                },
+                "Pick".into(),
+            )],
             groups: vec![Group {
                 name: "Pick".into(),
                 kind: "fallback".into(),
@@ -658,6 +1528,730 @@ mod tests {
                 &Routes::from([("browser.exe".into(), "absent".into())])
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn proxy_chains_generate_dialer_proxy_and_integrate_with_groups_and_rules() {
+        let base_yaml = r#"
+proxies:
+  - {name: Entry, type: socks5, server: 127.0.0.1, port: 10001, udp: false}
+  - {name: Mid, type: socks5, server: 127.0.0.1, port: 10002, udp: true}
+  - {name: Exit, type: socks5, server: 127.0.0.1, port: 10003, udp: true}
+  - {name: "ThreeHop #2", type: socks5, server: 127.0.0.1, port: 10004, udp: true}
+proxy-groups:
+  - {name: SubGroup, type: select, proxies: [Entry]}
+rules:
+  - DOMAIN,retarget.test,SubGroup
+  - MATCH,SubGroup
+"#;
+        let fresh = || -> Value { serde_yaml::from_str(base_yaml).unwrap() };
+        let retarget_rule = imported(&serde_yaml::from_str(base_yaml).unwrap())[0].clone();
+
+        let routes = Routes {
+            groups: vec![
+                Group {
+                    name: "EntryGroup".into(),
+                    kind: "select".into(),
+                    members: vec!["Entry".into(), "Mid".into()],
+                    url: String::new(),
+                    interval: 0,
+                },
+                Group {
+                    name: "UseChain".into(),
+                    kind: "select".into(),
+                    members: vec!["TwoHop".into(), "ThreeHop".into(), "GroupEntry".into()],
+                    url: String::new(),
+                    interval: 0,
+                },
+            ],
+            chains: vec![
+                Chain {
+                    name: "TwoHop".into(),
+                    hops: vec!["Entry".into(), "Exit".into()],
+                },
+                Chain {
+                    name: "ThreeHop".into(),
+                    hops: vec!["Entry".into(), "Mid".into(), "Exit".into()],
+                },
+                Chain {
+                    name: "GroupEntry".into(),
+                    hops: vec!["EntryGroup".into(), "Exit".into()],
+                },
+            ],
+            custom: vec![Custom {
+                kind: "DOMAIN-SUFFIX".into(),
+                value: "chain.test".into(),
+                target: "TwoHop".into(),
+            }],
+            overrides: vec![(retarget_rule, "GroupEntry".into())],
+            ..Default::default()
+        };
+
+        // Serialization round-trip and legacy profile compatibility (missing `:chains`).
+        let saved = serde_json::to_string(&routes).unwrap();
+        let loaded: Routes = serde_json::from_str(&saved).unwrap();
+        assert!(loaded == routes);
+        let legacy: Routes = serde_json::from_str(r#"{"app.exe":"DIRECT"}"#).unwrap();
+        assert!(legacy.chains.is_empty());
+
+        let mut v = fresh();
+        overlay(&mut v, &routes).unwrap();
+        let proxies = v["proxies"].as_sequence().unwrap();
+        let find = |name: &str| {
+            proxies
+                .iter()
+                .find(|p| p["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing generated proxy {name}"))
+        };
+
+        // Original nodes stay unmodified (no dialer-proxy attached).
+        assert!(find("Entry").get("dialer-proxy").is_none());
+        assert!(find("Exit").get("dialer-proxy").is_none());
+
+        // Two-hop chain propagates `udp: false` from Entry to cloned Exit.
+        let two = find("TwoHop");
+        assert_eq!(two["dialer-proxy"].as_str(), Some("Entry"));
+        assert_eq!(two["port"].as_u64(), Some(10003));
+        assert_eq!(two["udp"].as_bool(), Some(false));
+
+        // Three-hop chain avoids colliding with existing `"ThreeHop #2"` node.
+        let three = find("ThreeHop");
+        assert_eq!(three["dialer-proxy"].as_str(), Some("ThreeHop #2~2"));
+        let mid = find("ThreeHop #2~2");
+        assert_eq!(mid["dialer-proxy"].as_str(), Some("Entry"));
+        assert_eq!(mid["port"].as_u64(), Some(10002));
+        assert_eq!(mid["udp"].as_bool(), Some(false));
+
+        // Group entry chain keeps Exit's UDP flag and can be targeted by rules & overrides.
+        let group_entry = find("GroupEntry");
+        assert_eq!(group_entry["dialer-proxy"].as_str(), Some("EntryGroup"));
+        assert_eq!(group_entry["udp"].as_bool(), Some(true));
+        let rules = v["rules"].as_sequence().unwrap();
+        assert_eq!(rules[0].as_str(), Some("DOMAIN-SUFFIX,chain.test,TwoHop"));
+        assert_eq!(rules[1].as_str(), Some("DOMAIN,retarget.test,GroupEntry"));
+
+        // Table-driven rejection cases: invalid names, bad hops, missing nodes, and cycles.
+        let cases: &[(&str, Routes)] = &[
+            (
+                "reserved chain name",
+                Routes {
+                    chains: vec![Chain {
+                        name: "DIRECT".into(),
+                        hops: vec!["Entry".into(), "Exit".into()],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate existing node name",
+                Routes {
+                    chains: vec![Chain {
+                        name: "Entry".into(),
+                        hops: vec!["Mid".into(), "Exit".into()],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "fewer than two hops",
+                Routes {
+                    chains: vec![Chain {
+                        name: "Single".into(),
+                        hops: vec!["Entry".into()],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "duplicate hop in chain",
+                Routes {
+                    chains: vec![Chain {
+                        name: "DupHop".into(),
+                        hops: vec!["Entry".into(), "Entry".into()],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "group used as non-entry hop",
+                Routes {
+                    chains: vec![Chain {
+                        name: "BadExit".into(),
+                        hops: vec!["Entry".into(), "SubGroup".into()],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "missing node after subscription update",
+                Routes {
+                    chains: vec![Chain {
+                        name: "Gone".into(),
+                        hops: vec!["Entry".into(), "DeletedNode".into()],
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "circular chain -> custom group -> chain",
+                Routes {
+                    groups: vec![Group {
+                        name: "LoopGroup".into(),
+                        kind: "select".into(),
+                        members: vec!["LoopChain".into()],
+                        url: String::new(),
+                        interval: 0,
+                    }],
+                    chains: vec![Chain {
+                        name: "LoopChain".into(),
+                        hops: vec!["LoopGroup".into(), "Exit".into()],
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (label, bad) in cases {
+            assert!(
+                overlay(&mut fresh(), bad).is_err(),
+                "expected chain validation failure for case: {label}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CLASHLITE_TEST_EXE pointing to a trusted local Concord"]
+    fn live_core_chains_two_local_hops() {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        fn spawn_socks5(hits: Arc<AtomicUsize>) -> u16 {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                while let Ok((mut client, _)) = listener.accept() {
+                    let hits = Arc::clone(&hits);
+                    std::thread::spawn(move || {
+                        let mut head = [0u8; 2];
+                        if client.read_exact(&mut head).is_err() || head[0] != 5 {
+                            return;
+                        }
+                        let mut methods = vec![0u8; head[1] as usize];
+                        if client.read_exact(&mut methods).is_err() {
+                            return;
+                        }
+                        if client.write_all(&[5, 0]).is_err() {
+                            return;
+                        }
+                        let mut req = [0u8; 4];
+                        if client.read_exact(&mut req).is_err() || req[0] != 5 || req[1] != 1 {
+                            return;
+                        }
+                        let dest = match req[3] {
+                            1 => {
+                                let mut addr = [0u8; 6];
+                                if client.read_exact(&mut addr).is_err() {
+                                    return;
+                                }
+                                let ip = Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]);
+                                let p = u16::from_be_bytes([addr[4], addr[5]]);
+                                format!("{ip}:{p}")
+                            }
+                            3 => {
+                                let mut len = [0u8; 1];
+                                if client.read_exact(&mut len).is_err() {
+                                    return;
+                                }
+                                let mut host = vec![0u8; len[0] as usize + 2];
+                                if client.read_exact(&mut host).is_err() {
+                                    return;
+                                }
+                                let p = u16::from_be_bytes([
+                                    host[host.len() - 2],
+                                    host[host.len() - 1],
+                                ]);
+                                let name =
+                                    String::from_utf8_lossy(&host[..host.len() - 2]).into_owned();
+                                format!("{name}:{p}")
+                            }
+                            _ => return,
+                        };
+                        let Ok(upstream) = TcpStream::connect(&dest) else {
+                            let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+                            return;
+                        };
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
+                        let (mut cr, mut cw) = (client.try_clone().unwrap(), client);
+                        let (mut ur, mut uw) = (upstream.try_clone().unwrap(), upstream);
+                        let t1 = std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut cr, &mut uw);
+                        });
+                        let _ = std::io::copy(&mut ur, &mut cw);
+                        let _ = t1.join();
+                    });
+                }
+            });
+            port
+        }
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        {
+            let target_hits = Arc::clone(&target_hits);
+            std::thread::spawn(move || {
+                while let Ok((mut s, _)) = target_listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    target_hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nchain-ok!",
+                    );
+                }
+            });
+        }
+
+        let hop1_hits = Arc::new(AtomicUsize::new(0));
+        let hop2_hits = Arc::new(AtomicUsize::new(0));
+        let hop1_port = spawn_socks5(Arc::clone(&hop1_hits));
+        let hop2_port = spawn_socks5(Arc::clone(&hop2_hits));
+
+        let raw = format!(
+            "proxies:\n  - {{name: Hop1, type: socks5, server: 127.0.0.1, port: {hop1_port}}}\n  - {{name: Hop2, type: socks5, server: 127.0.0.1, port: {hop2_port}}}\nproxy-groups:\n  - {{name: Pick, type: select, proxies: [Hop1]}}\nrules:\n  - MATCH,TwoHop\n"
+        );
+        let routes = Routes {
+            chains: vec![Chain {
+                name: "TwoHop".into(),
+                hops: vec!["Hop1".into(), "Hop2".into()],
+            }],
+            ..Default::default()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::path::PathBuf::from(std::env::var_os("CLASHLITE_TEST_EXE").unwrap());
+        assert_eq!(crate::core::inspect(&exe, dir.path(), &raw, &routes), Ok(3));
+
+        let yaml_path = dir.path().join("profile.yaml");
+        std::fs::write(&yaml_path, &raw).unwrap();
+        let mut catalog = crate::subscriptions::Catalog::default();
+        catalog.migrate(&yaml_path);
+        let id = catalog.cards()[0].id;
+        catalog = catalog
+            .apply(
+                crate::subscriptions::Operation::Custom {
+                    id,
+                    rules: vec![],
+                    rule_sets: vec![],
+                    groups: vec![],
+                    chains: routes.chains.clone(),
+                },
+                dir.path(),
+                &exe,
+            )
+            .unwrap();
+        let files = crate::core::Files {
+            exe: exe.clone(),
+            yaml: yaml_path,
+            profiles: catalog,
+            prefs: crate::preferences::Preferences {
+                mixed_port: None,
+                fallback: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let core = crate::core::Core::start_raw(
+            &files,
+            dir.path(),
+            Some(crate::proxy::ProxyMode::Rule),
+            &raw,
+        )
+        .unwrap();
+        let proxy_port = core.http_port.expect("mixed/http port");
+
+        let mut client =
+            TcpStream::connect(SocketAddrV4::new(Ipv4Addr::LOCALHOST, proxy_port)).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let req = format!(
+            "GET http://127.0.0.1:{target_port}/ping HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+
+        assert!(resp.contains("chain-ok!"), "unexpected response: {resp}");
+        assert!(
+            hop1_hits.load(Ordering::SeqCst) >= 1,
+            "traffic bypassed Hop1"
+        );
+        assert!(
+            hop2_hits.load(Ordering::SeqCst) >= 1,
+            "traffic bypassed Hop2"
+        );
+        assert!(
+            target_hits.load(Ordering::SeqCst) >= 1,
+            "traffic never reached Target"
+        );
+    }
+
+    #[test]
+    fn batch_rules_and_match_rule_precedence() {
+        let parsed = parse_custom_rules_batch(
+            "# comment\n\nDOMAIN-SUFFIX,Example.com,DIRECT\nIP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].kind, "DOMAIN-SUFFIX");
+        assert_eq!(parsed[1].value, "10.0.0.0/8");
+        assert_eq!(
+            export_custom_rules(&parsed),
+            "DOMAIN-SUFFIX,Example.com,DIRECT\nIP-CIDR,10.0.0.0/8,DIRECT"
+        );
+        assert_eq!(
+            parse_custom_rules_batch("   \n# only comment"),
+            Err(BatchRulesError::Empty)
+        );
+        assert_eq!(
+            parse_custom_rules_batch("BOGUS,a.com,DIRECT"),
+            Err(BatchRulesError::Line(1))
+        );
+        // The line named is the one in the pasted text, with its comments and blank lines.
+        for (text, line) in [
+            ("# c\n\nDOMAIN,x.com,DIRECT\nBOGUS,a.com,DIRECT\n", 4),
+            (
+                "\nDOMAIN,a.com,DIRECT\nIP-CIDR,10.0.0.0/8,DIRECT,extra\n",
+                3,
+            ),
+            ("\n\nDOMAIN-SUFFIX,,DIRECT\n", 3),
+            ("DOMAIN,x.com,\n", 1),
+        ] {
+            assert_eq!(
+                parse_custom_rules_batch(text),
+                Err(BatchRulesError::Line(line)),
+                "{text:?}"
+            );
+        }
+
+        let mut routes = Routes {
+            custom: parsed,
+            ..Default::default()
+        };
+        routes
+            .sites
+            .insert("api.example.com".into(), "Proxy".into());
+        let profile_rules = vec![
+            Rule {
+                scope: String::new(),
+                index: 1,
+                line: "GEOSITE,cn,DIRECT".into(),
+                category: 2,
+            },
+            Rule {
+                scope: String::new(),
+                index: 2,
+                line: "DOMAIN-WILDCARD,*.corp.test,Work".into(),
+                category: 2,
+            },
+            Rule {
+                scope: String::new(),
+                index: 3,
+                line: "MATCH,Fallback".into(),
+                category: 3,
+            },
+        ];
+
+        // Site route beats custom rule.
+        let m1 = match_rule("https://sub.api.example.com/v1", &routes, &profile_rules).unwrap();
+        assert_eq!(m1.source, MatchSource::Site);
+        assert_eq!(m1.target, "Proxy");
+        assert!(!m1.saw_dynamic);
+
+        // Custom rule matches sibling subdomain.
+        let m2 = match_rule("www.example.com", &routes, &profile_rules).unwrap();
+        assert_eq!(m2.source, MatchSource::Custom);
+        assert_eq!(m2.target, "DIRECT");
+
+        // IP-CIDR matches private IPv4.
+        let m3 = match_rule("10.20.30.40", &routes, &profile_rules).unwrap();
+        assert_eq!(m3.source, MatchSource::Custom);
+        assert_eq!(m3.target, "DIRECT");
+
+        // Wildcard profile rule matches and notes earlier GEOSITE rule.
+        let m4 = match_rule("git.corp.test", &routes, &profile_rules).unwrap();
+        assert_eq!(m4.source, MatchSource::Profile);
+        assert_eq!(m4.target, "Work");
+        assert!(m4.saw_dynamic);
+
+        // Fallback MATCH catches unmatched domains.
+        let m5 = match_rule("unknown.org", &routes, &profile_rules).unwrap();
+        assert_eq!(m5.target, "Fallback");
+        assert!(m5.saw_dynamic);
+    }
+
+    #[test]
+    fn node_transform_filters_renames_and_updates_groups() {
+        let yaml = r#"
+proxies:
+  - {name: "HK-01 VIP", type: socks5, server: 127.0.0.1, port: 10001}
+  - {name: "HK-02 Expire", type: socks5, server: 127.0.0.1, port: 10002}
+  - {name: "US-01 VIP", type: socks5, server: 127.0.0.1, port: 10003}
+proxy-groups:
+  - {name: Select, type: select, proxies: ["HK-01 VIP", "HK-02 Expire", "US-01 VIP"]}
+  - {name: OnlyExcluded, type: select, proxies: ["HK-02 Expire"]}
+rules:
+  - MATCH,Select
+"#;
+        let mut v: Value = serde_yaml::from_str(yaml).unwrap();
+        let routes = Routes {
+            transform: NodeTransform {
+                include: NodeTransform::parse_keywords("HK, US"),
+                exclude: NodeTransform::parse_keywords("Expire"),
+                rename: NodeTransform::parse_renames("VIP=>Pro"),
+            },
+            ..Default::default()
+        };
+        overlay(&mut v, &routes).unwrap();
+        let names: Vec<&str> = v["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert_eq!(names, ["HK-01 Pro", "US-01 Pro"]);
+        let members: Vec<&str> = v["proxy-groups"][0]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(members, ["HK-01 Pro", "US-01 Pro"]);
+        let fallback_members: Vec<&str> = v["proxy-groups"][1]["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(fallback_members, ["DIRECT"]);
+
+        let mut v2: Value = serde_yaml::from_str(yaml).unwrap();
+        let empty = Routes {
+            transform: NodeTransform {
+                include: vec!["NoSuchNode".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(overlay(&mut v2, &empty).is_err());
+    }
+
+    #[test]
+    fn profile_patch_survives_roundtrip_with_node_transforms_and_chains() {
+        let routes = Routes {
+            transform: NodeTransform {
+                exclude: vec!["Expired".into()],
+                rename: NodeTransform::parse_renames("Old=>Entry"),
+                ..Default::default()
+            },
+            chains: vec![Chain {
+                name: "TwoHop".into(),
+                hops: vec!["Entry".into(), "Exit".into()],
+            }],
+            patch: Some("dns:\n  ipv6: true\nsecret: replaced".into()),
+            ..Default::default()
+        };
+        let saved = serde_json::to_vec(&routes).unwrap();
+        let restored: Routes = serde_json::from_slice(&saved).unwrap();
+        let mut config: Value = serde_yaml::from_str(
+            r#"
+secret: original
+dns: {enable: true}
+proxies:
+  - {name: Old, type: socks5, server: 127.0.0.1, port: 10001}
+  - {name: Exit, type: socks5, server: 127.0.0.1, port: 10002}
+  - {name: Expired, type: socks5, server: 127.0.0.1, port: 10003}
+rules: ["MATCH,DIRECT"]
+"#,
+        )
+        .unwrap();
+        overlay(&mut config, &restored).unwrap();
+        let nodes = config["proxies"].as_sequence().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert!(nodes.iter().all(|p| p["name"] != "Expired"));
+        assert!(
+            nodes
+                .iter()
+                .any(|p| p["name"] == "TwoHop" && p["dialer-proxy"] == "Entry")
+        );
+        assert_eq!(config["secret"], "original");
+        assert_eq!(config["dns"]["enable"], true);
+        assert_eq!(config["dns"]["ipv6"], true);
+    }
+
+    /// The order and the merge rules the manage form states: the card's content, then
+    /// what the app routes add, then the YAML patch. A mapping is merged key by key at
+    /// any depth; a list, a scalar or a null replaces what was there. The patch being
+    /// last, a patch with `rules` replaces the app's rules as well.
+    #[test]
+    fn yaml_patch_comes_last_and_replaces_lists_and_scalars_wholesale() {
+        let profile = || {
+            serde_yaml::from_str::<Value>(
+                "mode: rule\ndns: {enable: true, nameserver: [1.1.1.1]}\nrules: ['MATCH,DIRECT']\n\
+                 feature: {a: 1, b: {c: 2}}\n",
+            )
+            .unwrap()
+        };
+        let mut v = profile();
+        let routes = Routes {
+            patch: Some(
+                "mode: global\ndns:\n  nameserver: [9.9.9.9]\n  ipv6: null\nfeature:\n  b: {d: 4}\n"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        overlay(&mut v, &routes).unwrap();
+        assert_eq!(v["mode"].as_str(), Some("global"));
+        assert_eq!(v["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(
+            v["dns"]["nameserver"].as_sequence().unwrap()[0].as_str(),
+            Some("9.9.9.9")
+        );
+        assert!(v["dns"]["ipv6"].is_null());
+        assert_eq!(v["feature"]["a"].as_i64(), Some(1));
+        assert_eq!(v["feature"]["b"]["c"].as_i64(), Some(2));
+        assert_eq!(v["feature"]["b"]["d"].as_i64(), Some(4));
+
+        // The app's rule is there, until a patch brings its own list.
+        let mut v = profile();
+        overlay(
+            &mut v,
+            &Routes {
+                apps: [("chrome.exe".into(), "DIRECT".into())].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rules: Vec<&str> = v["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(rules, ["PROCESS-NAME,chrome.exe,DIRECT", "MATCH,DIRECT"]);
+        let mut v = profile();
+        overlay(
+            &mut v,
+            &Routes {
+                apps: [("chrome.exe".into(), "DIRECT".into())].into(),
+                patch: Some("rules: ['MATCH,REJECT']".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            v["rules"].as_sequence().unwrap()[0].as_str(),
+            Some("MATCH,REJECT")
+        );
+    }
+
+    #[test]
+    fn yaml_patch_deep_merges_and_protects_controller_keys() {
+        let mut v: Value = serde_yaml::from_str(
+            "external-controller: 127.0.0.1:9090\nsecret: keep\ndns:\n  enable: false\n  ipv6: false\n",
+        )
+        .unwrap();
+        let routes = Routes {
+            patch: Some(
+                "external-controller: 0.0.0.0:1234\nsecret: hacked\ndns:\n  enable: true\nlog-level: debug\n"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        overlay(&mut v, &routes).unwrap();
+        assert_eq!(v["external-controller"].as_str(), Some("127.0.0.1:9090"));
+        assert_eq!(v["secret"].as_str(), Some("keep"));
+        assert_eq!(v["dns"]["enable"].as_bool(), Some(true));
+        assert_eq!(v["dns"]["ipv6"].as_bool(), Some(false));
+        assert_eq!(v["log-level"].as_str(), Some("debug"));
+
+        let bad = Routes {
+            patch: Some("- not-a-mapping".into()),
+            ..Default::default()
+        };
+        assert!(overlay(&mut v, &bad).is_err());
+    }
+
+    /// P1 baseline: synthetic 1,000-node / 2,000-rule profile through the
+    /// parse + overlay + render pipeline. Correctness is asserted; elapsed
+    /// time is only printed (no hard threshold) so loaded CI cannot flake.
+    /// No files, sockets or kernel are involved.
+    #[test]
+    fn synthetic_overlay_baseline_1000_nodes_2000_rules() {
+        let mut raw = String::from("proxies:\n");
+        for i in 0..1000 {
+            raw.push_str(&format!(
+                "  - {{name: synthetic-node-{i}, type: socks5, server: 198.51.100.1, port: {}}}\n",
+                10_000 + i
+            ));
+        }
+        raw.push_str(
+            "proxy-groups:\n  - {name: SyntheticGroup, type: select, proxies: [synthetic-node-0]}\nrules:\n",
+        );
+        for i in 0..2000 {
+            raw.push_str(&format!(
+                "  - DOMAIN-SUFFIX,synthetic-{i}.example,SyntheticGroup\n"
+            ));
+        }
+        raw.push_str("  - MATCH,DIRECT\n");
+        let routes = Routes {
+            groups: vec![Group {
+                name: "BaselineGroup".into(),
+                kind: "select".into(),
+                members: vec!["synthetic-node-999".into(), "SyntheticGroup".into()],
+                url: String::new(),
+                interval: 0,
+            }],
+            custom: (0..16)
+                .map(|i| Custom {
+                    kind: "DOMAIN-SUFFIX".into(),
+                    value: format!("baseline-{i}.example"),
+                    target: "BaselineGroup".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let start = std::time::Instant::now();
+        let mut v: Value = serde_yaml::from_str(&raw).unwrap();
+        overlay(&mut v, &routes).unwrap();
+        let rendered = serde_yaml::to_string(&v).unwrap();
+        let elapsed_ms = start.elapsed().as_millis();
+
+        assert_eq!(v["proxies"].as_sequence().unwrap().len(), 1000);
+        assert_eq!(v["proxy-groups"][1]["name"], "BaselineGroup");
+        let rules = v["rules"].as_sequence().unwrap();
+        // 16 custom rules precede the 2,000 profile rules and terminal MATCH.
+        assert_eq!(rules.len(), 2017);
+        assert_eq!(
+            rules[0].as_str(),
+            Some("DOMAIN-SUFFIX,baseline-0.example,BaselineGroup")
+        );
+        assert_eq!(
+            rules[16].as_str(),
+            Some("DOMAIN-SUFFIX,synthetic-0.example,SyntheticGroup")
+        );
+        assert_eq!(rules.last().unwrap().as_str(), Some("MATCH,DIRECT"));
+        assert!(rendered.contains("synthetic-node-999"));
+        eprintln!(
+            "synthetic_overlay_baseline: nodes=1000 profile_rules=2000 custom=16 \
+             total_rules={} parse+overlay+render_ms={elapsed_ms}",
+            rules.len()
         );
     }
 }

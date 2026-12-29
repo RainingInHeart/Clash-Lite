@@ -1,21 +1,38 @@
+#[cfg(any(unix, test))]
 use crate::core::Files;
 use crate::i18n::t;
 use crate::routing::Routes;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
+mod fetch;
 pub(crate) mod links;
 #[cfg(windows)]
-mod protected;
+pub(crate) mod protected;
+mod storage;
 #[cfg(unix)]
-pub(crate) mod vault;
+pub mod vault;
+
+pub use fetch::{FetchVia, Usage};
+pub use storage::{HISTORY_KEPT, RemovedCard, Version, file_hash, read_snapshot};
+
+use fetch::{Fetched, download};
+#[allow(unused_imports)]
+pub(crate) use fetch::{content_disposition_title, profile_title};
+pub use fetch::{curl, sanitize_timeout, sanitize_user_agent};
+#[cfg(test)]
+use fetch::{curl_failure, response_headers};
+pub(crate) use fetch::{decode_base64, looks_like_html};
+#[cfg(test)]
+use std::io::Read;
+use storage::{keep, read, user_name};
 
 type Result<T> = std::result::Result<T, &'static str>;
 fn io() -> &'static str {
@@ -25,121 +42,6 @@ fn fetch() -> &'static str {
     crate::i18n::t().subscription.fetch
 }
 const MAX: u64 = 8 * 1024 * 1024;
-
-/// Traffic reported by the provider's `subscription-userinfo` header.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Usage {
-    pub upload: u64,
-    pub download: u64,
-    pub total: u64,
-    #[serde(default)]
-    pub expire: Option<u64>,
-}
-impl Usage {
-    fn parse(header: &str) -> Option<Self> {
-        let mut usage = Usage::default();
-        let mut seen = false;
-        for part in header.split(';') {
-            let Some((key, value)) = part.split_once('=') else {
-                continue;
-            };
-            // Some providers send floats or scientific notation.
-            let Some(n) = value
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite() && *n >= 0.)
-                .map(|n| n as u64)
-            else {
-                continue;
-            };
-            match key.trim().to_ascii_lowercase().as_str() {
-                "upload" => usage.upload = n,
-                "download" => usage.download = n,
-                "total" => usage.total = n,
-                "expire" => usage.expire = (n > 0).then_some(n),
-                _ => continue,
-            }
-            seen = true;
-        }
-        seen.then_some(usage)
-    }
-    pub fn used(&self) -> u64 {
-        self.upload.saturating_add(self.download)
-    }
-}
-
-struct Fetched {
-    body: String,
-    usage: Option<Usage>,
-    title: Option<String>,
-}
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0u32, 0);
-    for c in text.trim().bytes().filter(|c| *c != b'=') {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn profile_title(header: &str) -> Option<String> {
-    let header = header.trim();
-    let title = match header.strip_prefix("base64:") {
-        Some(encoded) => String::from_utf8(decode_base64(encoded)?).ok()?,
-        None => header.to_owned(),
-    };
-    let title = title.trim();
-    (!title.is_empty() && title.chars().count() <= 64 && !title.chars().any(char::is_control))
-        .then(|| title.to_owned())
-}
-
-// Keep only the final response's headers, after any redirects.
-fn response_headers(dump: &str) -> (Option<Usage>, Option<String>) {
-    let last = dump
-        .split("\r\n\r\n")
-        .filter(|block| block.trim_start().starts_with("HTTP/"))
-        .last()
-        .unwrap_or_default();
-    let mut usage = None;
-    let mut title = None;
-    for line in last.lines().skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        match name.trim().to_ascii_lowercase().as_str() {
-            "subscription-userinfo" => usage = Usage::parse(value),
-            "profile-title" => title = profile_title(value),
-            _ => {}
-        }
-    }
-    (usage, title)
-}
-
-fn looks_like_html(body: &str) -> bool {
-    let head: String = body
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .chars()
-        .take(64)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    head.starts_with("<!doctype html") || head.starts_with("<html") || head.starts_with("<head")
-}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub enum Source {
@@ -151,13 +53,25 @@ pub enum Operation {
     Import(Source),
     /// Share links pasted into the import field.
     Paste(String),
-    /// Replaces the user's own rules, rule sets and proxy groups for a profile.
+    /// Merges nodes from two or more profiles into a new local profile.
+    Merge {
+        name: String,
+        ids: Vec<u64>,
+    },
+    /// Replaces the user's own rules, rule sets, proxy groups and proxy chains for a profile.
     Custom {
         id: u64,
         rules: Vec<crate::routing::Custom>,
         rule_sets: Vec<crate::routing::RuleSet>,
         groups: Vec<crate::routing::Group>,
+        #[serde(default)]
+        chains: Vec<crate::routing::Chain>,
     },
+    Smart {
+        id: u64,
+        settings: Option<crate::smart::Settings>,
+    },
+    RefreshSmart(u64),
     Retarget {
         id: u64,
         rule: crate::routing::Rule,
@@ -179,29 +93,152 @@ pub enum Operation {
         text: String,
     },
     Update(u64),
+    UpdateAll,
+    /// Refreshes exactly these profiles; used to retry the failures of an `UpdateAll`.
+    UpdateMany(Vec<u64>),
     Select(u64),
     Remove(u64),
+    /// Puts back the card removed last, at its old position and without taking over
+    /// a configuration the user enabled in the meantime.
+    UndoRemove,
+    /// Makes a kept earlier version of a card its current content, as a new version.
+    RestoreVersion {
+        id: u64,
+        version: String,
+    },
+    /// Copies a kept earlier version into a new local card; the source card is untouched.
+    SaveVersionAs {
+        id: u64,
+        version: String,
+        name: String,
+    },
+    /// Copies a card's current content into a new local card without its link or
+    /// schedule: the way to keep what a remote card has without its URL.
+    SaveLocalCopy {
+        id: u64,
+        name: String,
+    },
+    /// Keeps the text of an open document as a new local card, for a source that
+    /// changed since it was opened or a change that must not replace the card.
+    SaveDraftAs {
+        id: u64,
+        text: String,
+        name: String,
+    },
+    Reorder {
+        id: u64,
+        to: usize,
+    },
+    Patch {
+        id: u64,
+        patch: Option<String>,
+    },
     Edit {
         #[serde(default)]
         interval: Option<u32>,
+        #[serde(default)]
+        via: FetchVia,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u32>,
+        #[serde(default)]
+        transform: Option<crate::routing::NodeTransform>,
         id: u64,
         name: String,
         source: Option<Source>,
     },
 }
+
+#[derive(Debug)]
+pub struct PrepareError {
+    pub message: &'static str,
+    missing: Vec<(u64, Vec<String>)>,
+}
+
+impl From<&'static str> for PrepareError {
+    fn from(message: &'static str) -> Self {
+        Self {
+            message,
+            missing: Vec::new(),
+        }
+    }
+}
+
+pub type Prepared = std::result::Result<Catalog, PrepareError>;
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Catalog {
     items: Vec<Profile>,
     active: Option<u64>,
+    /// The card removed last while its removal can still be undone. Boxed so every
+    /// catalog stays small; one card is most of what the catalog itself weighs.
+    #[serde(default)]
+    removed: Option<Box<RemovedCard>>,
+    /// Cards whose undo ended with a change that is not saved yet. Their files go
+    /// once it is (`purge_removed`), so a refused change leaves the card undoable.
+    #[serde(default)]
+    superseded: Vec<RemovedCard>,
+    /// What the last `UpdateAll` / `UpdateMany` did to each profile. It rides with
+    /// the catalog the batch produced so the service can report every item.
+    #[serde(skip)]
+    batch: Option<Batch>,
+}
+
+/// Per-profile outcome of one batch refresh.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    /// Content changed and a new snapshot was kept.
+    pub updated: Vec<u64>,
+    /// The source returned the same bytes, so nothing was replaced.
+    pub unchanged: Vec<u64>,
+    pub failed: Vec<(u64, String)>,
+    /// Never started because the run was cancelled, or not remote so nothing to fetch.
+    pub cancelled: Vec<u64>,
+}
+
+impl Batch {
+    /// Localized count summary joined in a fixed order; empty parts are left out.
+    pub fn summary(&self) -> String {
+        let s = &t().subscription;
+        let count = |n: usize| n.to_string();
+        let parts: Vec<String> = [
+            (!self.updated.is_empty()).then(|| s.batch_updated(count(self.updated.len()))),
+            (!self.unchanged.is_empty()).then(|| s.batch_unchanged(count(self.unchanged.len()))),
+            (!self.failed.is_empty()).then(|| s.batch_failed(count(self.failed.len()))),
+            (!self.cancelled.is_empty()).then(|| s.batch_cancelled(count(self.cancelled.len()))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            return s.batch_nothing.into();
+        }
+        parts.join(s.batch_separator)
+    }
+    /// True when no profile ended up refreshed or confirmed current.
+    pub fn nothing_done(&self) -> bool {
+        self.updated.is_empty() && self.unchanged.is_empty()
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Profile {
     #[serde(default)]
+    draft: Option<(String, String)>,
+    #[serde(default)]
     choices: crate::proxy::Choices,
     #[serde(default)]
     interval: Option<u32>,
+    #[serde(default)]
+    via: FetchVia,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout_secs: Option<u32>,
     #[serde(skip)]
     attempted: u64,
+    #[serde(skip)]
+    missing_targets: Vec<String>,
     #[serde(default)]
     routes: Routes,
     id: u64,
@@ -211,8 +248,6 @@ struct Profile {
     path: PathBuf,
     updated: u64,
     nodes: Option<usize>,
-    #[serde(default)]
-    providers: usize,
     #[serde(default)]
     usage: Option<Usage>,
 }
@@ -225,6 +260,12 @@ pub struct Exported {
     #[serde(default)]
     pub interval: Option<u32>,
     #[serde(default)]
+    pub via: FetchVia,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u32>,
+    #[serde(default)]
     pub routes: Routes,
     #[serde(default)]
     pub choices: crate::proxy::Choices,
@@ -235,7 +276,17 @@ pub struct Exported {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Card {
     #[serde(default)]
+    pub draft: Option<(String, String)>,
+    #[serde(default)]
+    pub missing_targets: Vec<String>,
+    #[serde(default)]
     pub interval: Option<u32>,
+    #[serde(default)]
+    pub via: FetchVia,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u32>,
     #[serde(default)]
     pub routes: Routes,
     pub id: u64,
@@ -248,14 +299,17 @@ pub struct Card {
     pub updated: u64,
     pub nodes: Option<usize>,
     #[serde(default)]
-    pub providers: usize,
-    #[serde(default)]
     pub usage: Option<Usage>,
 }
 fn locked(url: &str) -> bool {
     url.starts_with("dpapi:") || url.starts_with("vault:")
 }
 impl Source {
+    /// A link as the catalog stores it, or why it cannot be one.
+    pub fn validate(self) -> Result<Self> {
+        self.normalize()
+    }
+
     fn normalize(self) -> Result<Self> {
         match self {
             Self::Local(p) => {
@@ -301,7 +355,13 @@ impl Source {
                 .unwrap_or_else(|| t().subscription.remote.into()),
         }
     }
-    fn load(&self) -> Result<Fetched> {
+    fn load(
+        &self,
+        via: FetchVia,
+        port: Option<u16>,
+        user_agent: Option<&str>,
+        timeout_secs: Option<u32>,
+    ) -> Result<Fetched> {
         let fetched = match self {
             Self::Local(p) => Fetched {
                 body: read_snapshot(p)?,
@@ -311,7 +371,7 @@ impl Source {
             Self::Remote(url) if locked(url) => {
                 return Err(t().subscription.locked);
             }
-            Self::Remote(url) => download(url)?,
+            Self::Remote(url) => download(url, via, port, user_agent, timeout_secs)?,
         };
         if looks_like_html(&fetched.body) {
             return Err(t().subscription.html);
@@ -322,119 +382,107 @@ impl Source {
         })
     }
 }
-/// Writes a profile the app owns, such as a restored backup or converted share links.
-fn keep(folder: &Path, prefix: &str, text: &str) -> Result<PathBuf> {
-    fs::create_dir_all(folder).map_err(|_| io())?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(prefix)
-        .suffix(".yaml")
-        .tempfile_in(folder)
-        .map_err(|_| io())?;
-    tmp.write_all(text.as_bytes()).map_err(|_| io())?;
-    tmp.as_file().sync_all().map_err(|_| io())?;
-    Ok(tmp.keep().map_err(|_| io())?.1)
-}
-pub fn file_hash(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-pub fn read_snapshot(path: &Path) -> Result<String> {
-    read(fs::File::open(path).map_err(|_| io())?)
-}
-fn read(input: impl Read) -> Result<String> {
-    let mut data = Vec::new();
-    input
-        .take(MAX + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| io())?;
-    if data.len() as u64 > MAX {
-        return Err(t().subscription.too_large);
+
+fn merge_profiles(sources: &[(&str, &str)]) -> Result<String> {
+    use serde_yaml::{Mapping, Value};
+    use std::collections::HashSet;
+
+    let mut proxies = Vec::new();
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for (label, raw) in sources {
+        let Ok(doc) = serde_yaml::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(items) = doc.get("proxies").and_then(Value::as_sequence) else {
+            continue;
+        };
+        for item in items {
+            let mut proxy = item.clone();
+            let Some(orig) = proxy
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let mut unique = orig.clone();
+            if !seen.insert(unique.clone()) {
+                let base = format!("{orig} [{label}]");
+                unique = base.clone();
+                let mut n = 2usize;
+                while !seen.insert(unique.clone()) {
+                    unique = format!("{base} #{n}");
+                    n += 1;
+                }
+                if let Some(map) = proxy.as_mapping_mut() {
+                    map.insert(Value::String("name".into()), Value::String(unique.clone()));
+                }
+            }
+            names.push(unique);
+            proxies.push(proxy);
+        }
     }
-    String::from_utf8(data).map_err(|_| t().subscription.utf8)
-}
-pub(crate) fn curl() -> Result<Command> {
-    #[cfg(windows)]
-    let mut cmd = Command::new(
-        PathBuf::from(std::env::var_os("SystemRoot").ok_or(io())?).join("System32/curl.exe"),
+    if proxies.is_empty() {
+        return Err(t().subscription.merge_empty);
+    }
+
+    let select_name = t().subscription.links_select.to_owned();
+    let auto_name = t().subscription.links_auto.to_owned();
+
+    let mut select_members = Vec::with_capacity(names.len() + 1);
+    select_members.push(Value::String(auto_name.clone()));
+    select_members.extend(names.iter().cloned().map(Value::String));
+
+    let mut select_group = Mapping::new();
+    select_group.insert(
+        Value::String("name".into()),
+        Value::String(select_name.clone()),
     );
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
-    #[cfg(not(windows))]
-    #[cfg(not(target_os = "linux"))]
-    let cmd = Command::new("/usr/bin/curl");
-    #[cfg(target_os = "linux")]
-    let cmd = Command::new("curl");
-    Ok(cmd)
+    select_group.insert(Value::String("type".into()), Value::String("select".into()));
+    select_group.insert(
+        Value::String("proxies".into()),
+        Value::Sequence(select_members),
+    );
+
+    let mut auto_group = Mapping::new();
+    auto_group.insert(Value::String("name".into()), Value::String(auto_name));
+    auto_group.insert(
+        Value::String("type".into()),
+        Value::String("url-test".into()),
+    );
+    auto_group.insert(
+        Value::String("url".into()),
+        Value::String(crate::routing::TEST_URL.into()),
+    );
+    auto_group.insert(
+        Value::String("interval".into()),
+        Value::Number(300u64.into()),
+    );
+    auto_group.insert(
+        Value::String("proxies".into()),
+        Value::Sequence(names.into_iter().map(Value::String).collect()),
+    );
+
+    let mut root = Mapping::new();
+    root.insert(Value::String("mode".into()), Value::String("rule".into()));
+    root.insert(Value::String("proxies".into()), Value::Sequence(proxies));
+    root.insert(
+        Value::String("proxy-groups".into()),
+        Value::Sequence(vec![
+            Value::Mapping(select_group),
+            Value::Mapping(auto_group),
+        ]),
+    );
+    root.insert(
+        Value::String("rules".into()),
+        Value::Sequence(vec![Value::String(format!("MATCH,{select_name}"))]),
+    );
+    serde_yaml::to_string(&Value::Mapping(root)).map_err(|_| io())
 }
-fn download(url: &str) -> Result<Fetched> {
-    // Headers go to a private file and only two of them are kept. Cookies are discarded.
-    let headers = tempfile::NamedTempFile::new().map_err(|_| io())?;
-    let quote = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let mut cmd = curl()?;
-    // Keep private URLs out of process listings, shell expansion and diagnostic logs.
-    let mut child = cmd
-        .args([
-            "-q",
-            "--globoff",
-            "--fail",
-            "--silent",
-            "--compressed",
-            "--location",
-            "--max-redirs",
-            "4",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            if url.starts_with("https:") {
-                "=https"
-            } else {
-                "=http,https"
-            },
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "25",
-            "--user-agent",
-            // Request the extended Clash.Meta format without claiming a third-party version.
-            concat!(
-                "mihomo (Clash.Meta compatible) Clash-Lite/",
-                env!("CARGO_PKG_VERSION"),
-                " Concord"
-            ),
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| t().subscription.no_curl)?;
-    let written = writeln!(
-        child.stdin.take().unwrap(),
-        "url = \"{}\"\ndump-header = \"{}\"",
-        quote(url),
-        quote(&headers.path().to_string_lossy())
-    )
-    .map_err(|_| fetch());
-    // Close the config pipe before waiting for curl to produce output.
-    let result = written.and_then(|_| read(child.stdout.take().unwrap()));
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|_| fetch())?;
-    let body = result?;
-    if !status.success() {
-        return Err(fetch());
-    }
-    let mut dump = String::new();
-    let _ =
-        fs::File::open(headers.path()).and_then(|f| f.take(256 * 1024).read_to_string(&mut dump));
-    let (usage, title) = response_headers(&dump);
-    Ok(Fetched { body, usage, title })
-}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -456,6 +504,12 @@ impl Catalog {
             }
         }
         None
+    }
+    pub fn smart_checked(&self) -> Option<u64> {
+        self.routes()?.smart.as_ref().map(|s| s.checked)
+    }
+    pub fn smart_due(&self) -> Option<(u64, u64)> {
+        Some((self.active?, self.routes()?.smart.as_ref()?.due()?))
     }
     pub fn refresh_wait(&self, time: u64) -> Option<std::time::Duration> {
         self.items
@@ -480,53 +534,62 @@ impl Catalog {
     }
     pub fn migrate(&mut self, path: &Path) {
         if self.items.is_empty() && !path.as_os_str().is_empty() {
-            let counts = read_snapshot(path)
-                .ok()
-                .and_then(|raw| crate::core::raw_profile_counts(&raw));
             let source = Source::Local(path.canonicalize().unwrap_or_else(|_| path.into()));
             self.items.push(Profile {
+                draft: None,
                 choices: Default::default(),
                 interval: None,
+                via: FetchVia::Auto,
+                user_agent: None,
+                timeout_secs: None,
                 attempted: 0,
+                missing_targets: Vec::new(),
                 routes: Routes::default(),
                 id: 1,
                 name: source.label(),
                 source,
                 path: path.into(),
                 updated: 0,
-                nodes: counts.map(|(n, _)| n),
-                providers: counts.map_or(0, |(_, p)| p),
+                nodes: None,
                 usage: None,
             });
             self.active = Some(1);
         }
     }
-    /// Populates `nodes` (inline payload included) and `providers` (`http` proxy-providers)
-    /// for profiles saved in `files.json` before provider counting existed.
-    pub(crate) fn backfill_counts(&mut self) {
-        for p in &mut self.items {
-            if p.providers == 0
-                && matches!(p.nodes, None | Some(0))
-                && let Ok(raw) = read_snapshot(&p.path)
-                && let Some((nodes, providers)) = crate::core::raw_profile_counts(&raw)
-                && (nodes > 0 || providers > 0)
-            {
-                p.nodes = Some(nodes);
-                p.providers = providers;
-            }
-        }
+    pub(crate) fn snapshot_for_copy(&self, id: u64) -> Option<(String, String)> {
+        let item = self.items.iter().find(|p| p.id == id)?;
+        Some((item.name.clone(), read_snapshot(&item.path).ok()?))
     }
+
     pub fn link(&self, id: u64) -> Option<String> {
         match &self.items.iter().find(|p| p.id == id)?.source {
             Source::Remote(url) if !locked(url) => Some(url.clone()),
             _ => None,
         }
     }
+
+    /// How many remote node sources each profile refers to, leaving out those with none.
+    pub(crate) fn sources(&self) -> std::collections::BTreeMap<u64, usize> {
+        self.items
+            .iter()
+            .filter_map(|p| Some((p.id, crate::core::snapshot_counts(&p.path)?.1)))
+            .filter(|&(_, sources)| sources > 0)
+            .collect()
+    }
+
+    pub(crate) fn active_id(&self) -> Option<u64> {
+        self.active
+    }
     pub fn cards(&self) -> Vec<Card> {
         self.items
             .iter()
             .map(|p| Card {
+                draft: p.draft.clone(),
+                missing_targets: p.missing_targets.clone(),
                 interval: p.interval,
+                via: p.via,
+                user_agent: p.user_agent.clone(),
+                timeout_secs: p.timeout_secs,
                 routes: p.routes.clone(),
                 id: p.id,
                 name: p.name.clone(),
@@ -538,8 +601,12 @@ impl Catalog {
                 remote: matches!(p.source, Source::Remote(_)),
                 active: self.active == Some(p.id),
                 updated: p.updated,
-                nodes: p.nodes,
-                providers: p.providers,
+                // Counted before inline node sources were: look at the snapshot again.
+                nodes: p
+                    .nodes
+                    .filter(|&n| n > 0)
+                    .or_else(|| crate::core::snapshot_counts(&p.path).map(|(nodes, _)| nodes))
+                    .or(p.nodes),
                 usage: p.usage,
             })
             .collect()
@@ -561,6 +628,7 @@ impl Catalog {
         let latest: std::collections::HashMap<_, _> =
             current.items.iter().map(|p| (p.id, &p.choices)).collect();
         for p in &mut self.items {
+            p.routes.retain_missing(&mut p.missing_targets);
             if let Some(choices) = latest.get(&p.id) {
                 p.choices.clone_from(choices);
             }
@@ -572,6 +640,94 @@ impl Catalog {
             .find(|p| Some(p.id) == self.active)
             .map(|p| &p.routes)
     }
+
+    /// Routing overrides of one profile by id, active or not.
+    pub fn routes_for(&self, id: u64) -> Routes {
+        self.items
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.routes.clone())
+            .unwrap_or_default()
+    }
+
+    // A published draft is an immutable local snapshot. Never overwrite an
+    // external source file or let a background draft refresh change live traffic.
+    pub(crate) fn publish_draft(
+        mut self,
+        draft: crate::features::Draft,
+        dir: &Path,
+        exe: &Path,
+    ) -> Result<Self> {
+        let crate::features::Draft {
+            key,
+            name,
+            yaml,
+            digest,
+        } = draft;
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return Err(t().studio.stale);
+        }
+        let name = name.chars().take(64).collect::<String>();
+        if yaml.len() as u64 > MAX || looks_like_html(&yaml) {
+            return Err(t().subscription.too_large);
+        }
+        let existing = self
+            .items
+            .iter()
+            .position(|p| p.draft.as_ref().is_some_and(|d| d.0 == key));
+        crate::service::verify_core(exe)?;
+        let mut routes = existing
+            .map(|i| self.items[i].routes.clone())
+            .unwrap_or_default();
+        routes.retain_matching(&yaml);
+        let nodes = crate::core::inspect(exe, dir, &yaml, &routes)?;
+        if let Some(i) = existing
+            && self.items[i].draft.as_ref().is_some_and(|d| d.1 == digest)
+            && read_snapshot(&self.items[i].path).is_ok_and(|s| s == yaml)
+        {
+            self.active = Some(self.items[i].id);
+            return Ok(self);
+        }
+        let id = existing.map(|i| self.items[i].id).unwrap_or_else(|| {
+            self.items
+                .iter()
+                .map(|p| p.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+        });
+        let path = keep(&dir.join("profiles"), "profile-", &yaml)?;
+        let profile = Profile {
+            draft: Some((key, digest)),
+            missing_targets: Vec::new(),
+            choices: existing
+                .map(|i| self.items[i].choices.clone())
+                .unwrap_or_default(),
+            interval: None,
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
+            attempted: 0,
+            routes,
+            id,
+            name,
+            source: Source::Local(path.clone()),
+            path,
+            updated: now(),
+            nodes: Some(nodes),
+            usage: None,
+        };
+        if let Some(i) = existing {
+            self.items[i] = profile;
+        } else {
+            self.items.push(profile);
+        }
+        self.active = Some(id);
+        // Content was added or replaced, so an earlier removal is final.
+        self.close_removal();
+        Ok(self)
+    }
+
     pub fn current(&self) -> PathBuf {
         self.items
             .iter()
@@ -585,35 +741,112 @@ impl Catalog {
             .position(|p| p.id == id)
             .ok_or(t().subscription.missing)
     }
-    pub fn apply(mut self, op: Operation, dir: &Path, exe: &Path) -> Result<Self> {
+    #[cfg(test)]
+    pub fn apply(self, op: Operation, dir: &Path, exe: &Path) -> Result<Self> {
+        self.apply_via(op, dir, exe, None).map_err(|e| e.message)
+    }
+
+    pub fn record_failure(&mut self, error: PrepareError) {
+        for (id, names) in error.missing {
+            if let Some(profile) = self.items.iter_mut().find(|p| p.id == id) {
+                profile.missing_targets = names;
+            }
+        }
+    }
+
+    pub fn apply_via(self, op: Operation, dir: &Path, exe: &Path, port: Option<u16>) -> Prepared {
+        self.apply_via_cancellable(op, dir, exe, port, None)
+    }
+
+    /// `cancel` only stops a batch refresh before its next download; the download
+    /// already in flight is bounded by its own timeout and is kept when it succeeds.
+    pub fn apply_via_cancellable(
+        mut self,
+        op: Operation,
+        dir: &Path,
+        exe: &Path,
+        port: Option<u16>,
+        cancel: Option<&AtomicBool>,
+    ) -> Prepared {
         use Operation::*;
-        let mut draft = None;
+        let refresh = matches!(op, Update(_));
+        // `(expected hash of the file being replaced, new text)`; no hash for a restore.
+        let mut draft: Option<(Option<String>, String)> = None;
+        let mut managed_edit = false;
+        let mut fetch_via = FetchVia::Auto;
+        let mut fetch_ua: Option<String> = None;
+        let mut fetch_timeout: Option<u32> = None;
+        // What replaces a card's content, for the history record.
+        let mut kind = "update";
         let (id, source, name) = match op {
             SaveLocal { id, original, text } => {
                 let p = &self.items[self.index(id)?];
                 let Source::Local(path) = &p.source else {
-                    return Err(t().subscription.local_only);
+                    return Err(t().subscription.local_only.into());
                 };
                 if text.len() as u64 > MAX {
-                    return Err(t().subscription.too_large);
+                    return Err(t().subscription.too_large.into());
                 }
                 if path
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))
                     && serde_json::from_str::<serde_json::Value>(&text).is_err()
                 {
-                    return Err(t().subscription.invalid_json);
+                    return Err(t().subscription.invalid_json.into());
                 }
-                draft = Some((original, text));
+                // A published draft uses its cache as the source. Editing it
+                // in place would make the unchanged-content check skip restart
+                // and destroy the rollback copy before the new core starts.
+                managed_edit =
+                    path == &p.path && p.path.parent() == Some(dir.join("profiles").as_path());
+                kind = "edit";
+                draft = Some((Some(original), text));
                 (
                     Some(id),
                     p.source.clone().normalize()?,
                     Some(p.name.clone()),
                 )
             }
+            Smart { id, .. } | RefreshSmart(id) => {
+                if Some(id) != self.active {
+                    return Err(t().subscription.changed.into());
+                }
+                let idx = self.index(id)?;
+                let p = &mut self.items[idx];
+                let previous = p.routes.smart.clone();
+                match op {
+                    Smart { settings, .. } => {
+                        p.routes.smart = settings.map(|settings| {
+                            if let Some(mut current) = previous.clone()
+                                && current.settings.preset == settings.preset
+                            {
+                                if settings.apps && !current.settings.apps {
+                                    current.checked = 0;
+                                }
+                                current.settings = settings;
+                                return current;
+                            }
+                            crate::smart::Active::new(settings)
+                        });
+                    }
+                    RefreshSmart(_) => p
+                        .routes
+                        .smart
+                        .as_mut()
+                        .ok_or(t().subscription.changed)?
+                        .refresh(dir, port)?,
+                    _ => unreachable!(),
+                }
+                if !crate::smart::same_runtime(previous.as_ref(), p.routes.smart.as_ref()) {
+                    let raw = read_snapshot(&p.path)?;
+                    crate::service::verify_core(exe)?;
+                    crate::core::inspect(exe, dir, &raw, &p.routes)?;
+                }
+                return Ok(self);
+            }
             Retarget { id, rule, target } => {
                 if Some(id) != self.active {
-                    return Err(t().subscription.changed);
+                    return Err(t().subscription.changed.into());
                 }
                 let i = self.index(id)?;
                 let p = &mut self.items[i];
@@ -628,7 +861,7 @@ impl Catalog {
             }
             Site { id, host, target } => {
                 if Some(id) != self.active {
-                    return Err(t().subscription.changed);
+                    return Err(t().subscription.changed.into());
                 }
                 let i = self.index(id)?;
                 let p = &mut self.items[i];
@@ -647,9 +880,10 @@ impl Catalog {
                 rules,
                 rule_sets,
                 groups,
+                chains,
             } => {
                 if Some(id) != self.active {
-                    return Err(t().subscription.changed);
+                    return Err(t().subscription.changed.into());
                 }
                 let i = self.index(id)?;
                 let p = &mut self.items[i];
@@ -657,6 +891,7 @@ impl Catalog {
                 routes.custom = rules;
                 routes.rule_sets = rule_sets;
                 routes.groups = groups;
+                routes.chains = chains;
                 let raw = read_snapshot(&p.path)?;
                 crate::service::verify_core(exe)?;
                 crate::core::inspect(exe, dir, &raw, &routes)?;
@@ -669,7 +904,7 @@ impl Catalog {
                 target,
             } => {
                 if Some(id) != self.active {
-                    return Err(t().subscription.changed);
+                    return Err(t().subscription.changed.into());
                 }
                 crate::routing::validate_process(&process)?;
                 let i = self.index(id)?;
@@ -687,11 +922,73 @@ impl Catalog {
             }
             Remove(id) => {
                 let i = self.index(id)?;
-                self.items.remove(i);
-                if Some(id) == self.active {
-                    self.active = self.items.first().map(|p| p.id)
+                let was_active = self.active == Some(id);
+                let profile = self.items.remove(i);
+                if was_active {
+                    self.active = self.items.first().map(|p| p.id);
+                }
+                // Only the latest removal can be undone.
+                self.close_removal();
+                self.removed = Some(Box::new(RemovedCard {
+                    index: i,
+                    profile,
+                    was_active,
+                    fallback: was_active.then_some(self.active).flatten(),
+                }));
+                return Ok(self);
+            }
+            Reorder { id, to } => {
+                let from = self.index(id)?;
+                let to = to.min(self.items.len().saturating_sub(1));
+                if from != to {
+                    let item = self.items.remove(from);
+                    self.items.insert(to, item);
                 }
                 return Ok(self);
+            }
+            Patch { id, patch } => {
+                let i = self.index(id)?;
+                let patch = patch.and_then(|s| (!s.trim().is_empty()).then_some(s));
+                let mut routes = self.items[i].routes.clone();
+                routes.patch = patch;
+                let raw = read_snapshot(&self.items[i].path)?;
+                crate::service::verify_core(exe)?;
+                crate::core::inspect(exe, dir, &raw, &routes)?;
+                self.items[i].routes = routes;
+                return Ok(self);
+            }
+            Merge { name, ids } => {
+                let mut unique_ids = Vec::new();
+                for id in ids {
+                    if !unique_ids.contains(&id) {
+                        unique_ids.push(id);
+                    }
+                }
+                if unique_ids.len() < 2 {
+                    return Err(t().subscription.merge_need_two.into());
+                }
+                let trimmed = name.trim();
+                let final_name = if trimmed.is_empty() {
+                    t().subscription.merged_name.to_owned()
+                } else {
+                    if trimmed.chars().count() > 64 || trimmed.chars().any(char::is_control) {
+                        return Err(t().subscription.name_length.into());
+                    }
+                    trimmed.to_owned()
+                };
+                let mut loaded = Vec::with_capacity(unique_ids.len());
+                for id in unique_ids {
+                    let p = &self.items[self.index(id)?];
+                    let raw = read_snapshot(&p.path)?;
+                    loaded.push((p.name.clone(), raw));
+                }
+                let refs: Vec<(&str, &str)> = loaded
+                    .iter()
+                    .map(|(n, raw)| (n.as_str(), raw.as_str()))
+                    .collect();
+                let yaml = merge_profiles(&refs)?;
+                let path = keep(&dir.join("merged"), "merged-", &yaml)?;
+                (None, Source::Local(path).normalize()?, Some(final_name))
             }
             Select(id) => {
                 let p = &self.items[self.index(id)?];
@@ -701,7 +998,54 @@ impl Catalog {
                 self.active = Some(id);
                 return Ok(self);
             }
+            // Undo goes through `undo_remove`, which alone knows the kept card.
+            UndoRemove => return Err(t().subscription.nothing_to_undo.into()),
             Import(s) => (None, s.normalize()?, None),
+            RestoreVersion { id, version } => {
+                let i = self.index(id)?;
+                let text = Self::version_text(dir, id, &version)?;
+                // The stored content is checked like a save; a broken version never
+                // replaces the current one.
+                kind = "restore";
+                draft = Some((None, text));
+                (
+                    Some(id),
+                    self.items[i].source.clone().normalize()?,
+                    Some(self.items[i].name.clone()),
+                )
+            }
+            SaveVersionAs { id, version, name } => {
+                let name = user_name(name)?;
+                let text = Self::version_text(dir, id, &version)?;
+                let path = keep(&dir.join("profiles"), "version-", &text)?;
+                draft = Some((None, text));
+                (None, Source::Local(path).normalize()?, Some(name))
+            }
+            SaveLocalCopy { id, name } => {
+                let name = user_name(name)?;
+                let text = read_snapshot(&self.items[self.index(id)?].path)?;
+                let path = keep(&dir.join("profiles"), "version-", &text)?;
+                draft = Some((None, text));
+                (None, Source::Local(path).normalize()?, Some(name))
+            }
+            SaveDraftAs { id, text, name } => {
+                let name = user_name(name)?;
+                // Checked like a save of the card it came from.
+                let p = &self.items[self.index(id)?];
+                if text.len() as u64 > MAX {
+                    return Err(t().subscription.too_large.into());
+                }
+                if p.path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    && serde_json::from_str::<serde_json::Value>(&text).is_err()
+                {
+                    return Err(t().subscription.invalid_json.into());
+                }
+                let path = keep(&dir.join("profiles"), "version-", &text)?;
+                draft = Some((None, text));
+                (None, Source::Local(path).normalize()?, Some(name))
+            }
             Paste(text) => {
                 let yaml = links::convert(&text).ok_or(t().subscription.invalid_link)?;
                 let path = keep(&dir.join("pasted"), "links-", &yaml)?;
@@ -713,40 +1057,76 @@ impl Catalog {
             }
             Update(id) => {
                 let p = &self.items[self.index(id)?];
+                fetch_via = p.via;
+                fetch_ua = p.user_agent.clone();
+                fetch_timeout = p.timeout_secs;
                 (
                     Some(id),
                     p.source.clone().normalize()?,
                     Some(p.name.clone()),
                 )
             }
+            UpdateAll | UpdateMany(_) => {
+                let ids: Vec<u64> = match op {
+                    UpdateMany(ids) => ids,
+                    _ => self
+                        .items
+                        .iter()
+                        .filter(|p| matches!(p.source, Source::Remote(_)))
+                        .map(|p| p.id)
+                        .collect(),
+                };
+                if ids.is_empty() {
+                    return Err(t().subscription.remote_only.into());
+                }
+                return self.update_batch(&ids, dir, exe, port, cancel);
+            }
             Edit {
                 id,
                 name,
                 source,
                 interval,
+                via,
+                user_agent,
+                timeout_secs,
+                transform,
             } => {
-                let name = name.trim().to_owned();
-                if name.is_empty()
-                    || name.chars().count() > 64
-                    || name.chars().any(char::is_control)
-                {
-                    return Err(t().subscription.name_length);
-                }
+                let name = user_name(name)?;
+                let user_agent = sanitize_user_agent(user_agent)?;
+                let timeout_secs = sanitize_timeout(timeout_secs)?;
                 let i = self.index(id)?;
                 if let Some(m) = interval {
                     if !(1..=10080).contains(&m) {
-                        return Err(t().subscription.interval_range);
+                        return Err(t().subscription.interval_range.into());
                     }
                     if !matches!(
                         source.as_ref().unwrap_or(&self.items[i].source),
                         Source::Remote(_)
                     ) {
-                        return Err(t().subscription.remote_only);
+                        return Err(t().subscription.remote_only.into());
                     }
                 }
                 self.items[i].interval = interval;
+                self.items[i].via = via;
+                self.items[i].user_agent = user_agent.clone();
+                self.items[i].timeout_secs = timeout_secs;
+                fetch_via = via;
+                fetch_ua = user_agent;
+                fetch_timeout = timeout_secs;
+                let transform_changed = transform
+                    .as_ref()
+                    .is_some_and(|next| *next != self.items[i].routes.transform);
+                if let Some(next) = transform {
+                    self.items[i].routes.transform = next;
+                }
                 let Some(s) = source else {
                     self.items[i].name = name;
+                    if transform_changed {
+                        let raw = read_snapshot(&self.items[i].path)?;
+                        crate::service::verify_core(exe)?;
+                        let nodes = crate::core::inspect(exe, dir, &raw, &self.items[i].routes)?;
+                        self.items[i].nodes = Some(nodes);
+                    }
                     return Ok(self);
                 };
                 (Some(id), s.normalize()?, Some(name))
@@ -757,17 +1137,21 @@ impl Catalog {
             .iter()
             .any(|p| Some(p.id) != id && p.source == source)
         {
-            return Err(t().subscription.duplicate);
+            return Err(t().subscription.duplicate.into());
         }
-        let (original, raw, usage, title) = match draft {
-            Some((before, text)) => (Some(before), text, None, None),
+        let (original, raw, usage, title) = match &draft {
+            Some((before, text)) => (before.as_deref(), text.clone(), None, None),
             None => {
-                let fetched = source.load()?;
+                let fetched = source.load(fetch_via, port, fetch_ua.as_deref(), fetch_timeout)?;
                 (None, fetched.body, fetched.usage, fetched.title)
             }
         };
-        // The provider's title only names a new import; user-chosen names are kept.
-        let name = name.or(title.filter(|_| id.is_none()));
+        // The provider's title names a new import, or replaces the default host fallback
+        // on refresh. Any user-chosen name is kept.
+        let upgrade_fallback = id
+            .and_then(|key| self.items.iter().find(|p| p.id == key))
+            .is_some_and(|p| p.name == source.label());
+        let name = name.or(title.filter(|_| id.is_none() || upgrade_fallback));
         fs::create_dir_all(dir).map_err(|_| io())?;
         crate::service::verify_core(exe)?;
         let mut routes = if let Some(id) = id {
@@ -776,32 +1160,53 @@ impl Catalog {
             Routes::default()
         };
         routes.retain_matching(&raw);
-        let (nodes, providers) = crate::core::inspect_profile(exe, dir, &raw, &routes)?;
+        let nodes = crate::core::inspect(exe, dir, &raw, &routes).map_err(|message| {
+            if refresh
+                && let Some(id) = id
+                && (message == t().routing.missing_target || message == t().routing.group_members)
+            {
+                let names = routes.missing_targets(&raw);
+                if !names.is_empty() {
+                    return PrepareError {
+                        message: t().subscription.missing_targets,
+                        missing: vec![(id, names)],
+                    };
+                }
+            }
+            PrepareError::from(message)
+        })?;
+        // A user's file is only written when it is still what the editor opened.
         if let (Some(before), Source::Local(path)) = (original, &source) {
             let mut tmp =
                 tempfile::NamedTempFile::new_in(path.parent().ok_or(io())?).map_err(|_| io())?;
             tmp.write_all(raw.as_bytes()).map_err(|_| io())?;
             tmp.as_file().sync_all().map_err(|_| io())?;
             if file_hash(&read_snapshot(path)?) != before {
-                return Err(t().subscription.file_changed);
+                return Err(t().subscription.file_changed.into());
             }
-            tmp.persist(path).map_err(|_| io())?;
+            if !managed_edit {
+                tmp.persist(path).map_err(|_| io())?;
+            }
         }
         // A refresh returning the same bytes must not interrupt live connections.
         if let Some(id) = id {
             let i = self.index(id)?;
             let old = &mut self.items[i];
             if old.updated != 0 && read_snapshot(&old.path).is_ok_and(|v| v == raw) {
-                old.source = source;
+                old.missing_targets.clear();
+                if !managed_edit {
+                    old.source = source;
+                }
                 old.updated = now();
                 old.nodes = Some(nodes);
-                old.providers = providers;
                 old.usage = usage;
                 if let Some(name) = name {
                     old.name = name
                 }
                 return Ok(self);
             }
+            // The content about to be replaced becomes the card's newest earlier version.
+            self.archive(dir, id, &file_hash(&raw), kind);
         }
         let cache = dir.join("profiles");
         fs::create_dir_all(&cache).map_err(|_| io())?;
@@ -813,14 +1218,36 @@ impl Catalog {
         tmp.write_all(raw.as_bytes()).map_err(|_| io())?;
         let key = id.unwrap_or_else(|| self.items.iter().map(|p| p.id).max().unwrap_or(0) + 1);
         let (_, path) = tmp.keep().map_err(|_| io())?;
+        let source = if managed_edit {
+            Source::Local(path.clone())
+        } else {
+            source
+        };
         let p = Profile {
+            draft: None,
             choices: Default::default(),
             interval: self
                 .items
                 .iter()
                 .find(|p| Some(p.id) == id)
                 .and_then(|p| p.interval),
+            via: self
+                .items
+                .iter()
+                .find(|p| Some(p.id) == id)
+                .map_or(fetch_via, |p| p.via),
+            user_agent: self
+                .items
+                .iter()
+                .find(|p| Some(p.id) == id)
+                .map_or(fetch_ua, |p| p.user_agent.clone()),
+            timeout_secs: self
+                .items
+                .iter()
+                .find(|p| Some(p.id) == id)
+                .map_or(fetch_timeout, |p| p.timeout_secs),
             attempted: 0,
+            missing_targets: Vec::new(),
             routes,
             id: key,
             name: name.unwrap_or_else(|| source.label()),
@@ -828,7 +1255,6 @@ impl Catalog {
             path,
             updated: now(),
             nodes: Some(nodes),
-            providers,
             usage,
         };
         if let Some(id) = id {
@@ -838,114 +1264,65 @@ impl Catalog {
             self.items.push(p);
             self.active.get_or_insert(key);
         }
+        // Content was added or replaced, so an earlier removal is final.
+        self.close_removal();
         Ok(self)
     }
-    /// Profiles whose snapshot cannot be read are left out and counted.
-    pub fn export(&self, links: bool) -> (Vec<Exported>, usize) {
-        let mut out = Vec::new();
-        let mut skipped = 0;
-        for p in &self.items {
-            let Ok(config) = read_snapshot(&p.path) else {
-                skipped += 1;
+    /// Hands the outcome of the batch this catalog came from to its caller, once.
+    pub(crate) fn take_batch(&mut self) -> Option<Batch> {
+        self.batch.take()
+    }
+    /// Refreshes each profile in turn and keeps every success. A cancelled run
+    /// stops before the next download; the one already in flight finishes and counts.
+    fn update_batch(
+        self,
+        ids: &[u64],
+        dir: &Path,
+        exe: &Path,
+        port: Option<u16>,
+        cancel: Option<&AtomicBool>,
+    ) -> Prepared {
+        let mut current = self;
+        let mut batch = Batch::default();
+        let mut missing = Vec::new();
+        for id in ids {
+            // Local profiles have nothing to download, so they are reported, not fetched.
+            let remote = current
+                .items
+                .get(current.index(*id)?)
+                .is_some_and(|p| matches!(p.source, Source::Remote(_)));
+            if !remote || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                batch.cancelled.push(*id);
                 continue;
-            };
-            out.push(Exported {
-                name: p.name.clone(),
-                link: links.then(|| self.link(p.id)).flatten(),
-                interval: p.interval,
-                routes: p.routes.clone(),
-                choices: p.choices.clone(),
-                active: self.active == Some(p.id),
-                config,
+            }
+            // A changed snapshot is always written to a new cache file.
+            let before = current.items[current.index(*id)?].path.clone();
+            match current
+                .clone()
+                .apply_via(Operation::Update(*id), dir, exe, port)
+            {
+                Ok(next) => {
+                    if next.items[next.index(*id)?].path == before {
+                        batch.unchanged.push(*id);
+                    } else {
+                        batch.updated.push(*id);
+                    }
+                    current = next;
+                }
+                Err(e) => {
+                    missing.extend(e.missing);
+                    batch.failed.push((*id, e.message.to_owned()));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            current.record_failure(PrepareError {
+                message: t().subscription.missing_targets,
+                missing,
             });
         }
-        (out, skipped)
-    }
-    /// Adds backed-up profiles next to the existing ones. Every file written here
-    /// is created by the app inside `dir`; nothing in the backup names a path.
-    /// Profiles that fail validation or repeat an existing link are skipped.
-    pub fn restore(mut self, saved: Vec<Exported>, dir: &Path, exe: &Path) -> Result<Self> {
-        fs::create_dir_all(dir).map_err(|_| io())?;
-        crate::service::verify_core(exe)?;
-        let mut accepted = Vec::new();
-        for mut e in saved {
-            e.name = e.name.trim().to_owned();
-            if e.name.is_empty()
-                || e.name.chars().count() > 64
-                || e.name.chars().any(char::is_control)
-            {
-                continue;
-            }
-            let link = match e.link.take().map(|l| Source::Remote(l).normalize()) {
-                Some(Ok(source)) => Some(source),
-                Some(Err(_)) => continue,
-                None => None,
-            };
-            if link
-                .as_ref()
-                .is_some_and(|s| self.items.iter().any(|p| &p.source == s))
-                || e.config.len() as u64 > MAX
-                || looks_like_html(&e.config)
-            {
-                continue;
-            }
-            e.routes.retain_matching(&e.config);
-            let Ok((nodes, providers)) =
-                crate::core::inspect_profile(exe, dir, &e.config, &e.routes)
-            else {
-                continue;
-            };
-            e.interval = e
-                .interval
-                .filter(|m| link.is_some() && (1..=10080).contains(m));
-            accepted.push((e, link, nodes, providers));
-        }
-        let mut first = None;
-        for (e, link, nodes, providers) in accepted {
-            let source = match link {
-                Some(source) => source,
-                None => Source::Local(keep(&dir.join("restored"), "restored-", &e.config)?),
-            };
-            let id = self.items.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-            let path = keep(&dir.join("profiles"), "profile-", &e.config)?;
-            if e.active {
-                first = Some(id);
-            } else {
-                first.get_or_insert(id);
-            }
-            self.items.push(Profile {
-                choices: e.choices,
-                interval: e.interval,
-                attempted: 0,
-                routes: e.routes,
-                id,
-                name: e.name,
-                source,
-                path,
-                updated: now(),
-                nodes: Some(nodes),
-                providers,
-                usage: None,
-            });
-        }
-        if self.active.is_none() {
-            self.active = first;
-        }
-        Ok(self)
-    }
-    // Only discard superseded managed snapshots, never the user's original file.
-    pub fn cleanup(&self, kept: &Files, dir: &Path) {
-        for p in &self.items {
-            if p.updated != 0
-                && p.path.parent() == Some(dir.join("profiles").as_path())
-                && p.path
-                    .file_name()
-                    .is_some_and(|x| x.to_string_lossy().starts_with("profile-"))
-                && !kept.profiles.items.iter().any(|k| k.path == p.path)
-            {
-                let _ = fs::remove_file(&p.path);
-            }
-        }
+        current.batch = Some(batch);
+        Ok(current)
     }
 }
 
@@ -977,6 +1354,43 @@ mod tests {
         assert!(Usage::parse("nothing here").is_none());
         assert!(profile_title("bad\u{7}name").is_none());
         assert!(profile_title(&"x".repeat(65)).is_none());
+        assert_eq!(
+            content_disposition_title("attachment;filename*=UTF-8''HENET").as_deref(),
+            Some("HENET")
+        );
+        assert_eq!(
+            content_disposition_title(
+                "attachment; filename*=utf-8'zh-CN'%E6%9C%BA%E5%9C%BA%20A.yaml"
+            )
+            .as_deref(),
+            Some("机场 A")
+        );
+        assert_eq!(
+            content_disposition_title("attachment; filename=\"my-sub.yml\"").as_deref(),
+            Some("my-sub")
+        );
+        assert_eq!(
+            content_disposition_title(
+                "attachment; filename=\"fallback.yaml\"; filename*=UTF-8''preferred.json"
+            )
+            .as_deref(),
+            Some("preferred")
+        );
+        assert_eq!(
+            content_disposition_title("attachment; filename=\"a/b/node-sub.yaml\"").as_deref(),
+            Some("node-sub")
+        );
+        assert!(content_disposition_title("attachment; filename=\"\"").is_none());
+        assert!(content_disposition_title("attachment; filename*=UTF-8''%ZZ").is_none());
+        assert!(content_disposition_title("attachment; filename=\"bad\\u0007\"").is_some());
+        assert!(content_disposition_title("attachment; filename=\"bad\u{7}\"").is_none());
+        let cd_only =
+            "HTTP/2 200\r\ncontent-disposition: attachment;filename*=UTF-8''HENET\r\n\r\n";
+        assert_eq!(response_headers(cd_only).1.as_deref(), Some("HENET"));
+        let both = "HTTP/2 200\r\ncontent-disposition: attachment;filename*=UTF-8''HENET\r\nprofile-title: Priority\r\n\r\n";
+        assert_eq!(response_headers(both).1.as_deref(), Some("Priority"));
+        let invalid_pt = "HTTP/2 200\r\nprofile-title: bad\u{7}\r\ncontent-disposition: attachment;filename*=UTF-8''HENET\r\n\r\n";
+        assert_eq!(response_headers(invalid_pt).1.as_deref(), Some("HENET"));
         assert!(looks_like_html("\u{feff}  <!DOCTYPE html><html>"));
         assert!(looks_like_html("<html lang=en>"));
         assert!(!looks_like_html("proxies: []\n# <html>"));
@@ -1003,12 +1417,106 @@ mod tests {
     use crate::service::{self, Action, Message, Phase, Status};
     use std::{net::TcpListener, sync::mpsc, time::Duration};
     #[test]
+    #[ignore = "requires packaged Concord and loopback curl"]
+    fn live_missing_targets_keep_last_good_profile_and_clear_after_refresh() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from(std::env::var_os("CLASHLITE_TEST_EXE").unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sub", listener.local_addr().unwrap());
+        let valid = "proxies: [{name: Node, type: socks5, server: 127.0.0.1, port: 9}]\nproxy-groups: [{name: Pick, type: select, proxies: [Node]}]\nrules: ['MATCH,DIRECT']\n";
+        let peer = std::thread::spawn(move || {
+            for (status, body) in [
+                ("503 Unavailable", ""),
+                ("200 OK", valid),
+                // Single refresh fails, then only the first of two batch refreshes fails.
+                ("200 OK", "rules: ['MATCH,DIRECT']\n"),
+                ("200 OK", "rules: ['MATCH,DIRECT']\n"),
+                ("200 OK", valid),
+                ("200 OK", valid),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut c = Catalog::default()
+            .apply(
+                Operation::Import(Source::Remote(url.clone())),
+                dir.path(),
+                &exe,
+            )
+            .unwrap();
+        c.items[0]
+            .routes
+            .apps
+            .insert("demo.exe".into(), "Pick".into());
+        c.items[0]
+            .routes
+            .sites
+            .insert("example.org".into(), "Node".into());
+        let file = c.current();
+        let failure = c
+            .clone()
+            .apply_via(Operation::Update(1), dir.path(), &exe, None)
+            .err()
+            .unwrap();
+        assert_eq!(failure.message, t().subscription.missing_targets);
+        c.record_failure(failure);
+        assert_eq!(c.cards()[0].missing_targets, ["Node", "Pick"]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), valid);
+        // A successful sibling refresh must not mask a failed profile's missing targets.
+        let mut other = c.items[0].clone();
+        other.id = 2;
+        other.routes = Routes::default();
+        other.source = Source::Remote(format!("{url}/other"));
+        c.items.push(other);
+        c.items[0].missing_targets.clear();
+        let c = c.apply(Operation::UpdateAll, dir.path(), &exe).unwrap();
+        assert_eq!(c.cards()[0].missing_targets, ["Node", "Pick"]);
+        assert!(c.cards()[1].missing_targets.is_empty());
+        let restored = c.apply(Operation::Update(1), dir.path(), &exe).unwrap();
+        assert!(restored.cards()[0].missing_targets.is_empty());
+        assert_eq!(restored.current(), file);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn download_retries_only_transient_failures() {
+        let s = &t().subscription;
+        assert_eq!(curl_failure(Some(60), ""), (s.certificate, false));
+        assert_eq!(curl_failure(Some(28), ""), (s.network, true));
+        assert_eq!(
+            curl_failure(Some(22), "HTTP/1.1 301 Moved\nHTTP/2 503"),
+            (s.unavailable, true)
+        );
+        assert_eq!(
+            curl_failure(Some(22), "HTTP/2 429"),
+            (s.rate_limited, false)
+        );
+        assert_eq!(curl_failure(Some(22), "HTTP/2 403"), (s.fetch, false));
+    }
+
+    #[test]
     fn refresh_schedule_is_per_remote_and_cools_down_on_failure() {
         let mut c = Catalog::default();
         c.migrate(Path::new("local.yaml"));
         let edit = |id, interval| Operation::Edit {
             id,
             interval,
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
+            transform: None,
             name: "test".into(),
             source: None,
         };
@@ -1205,9 +1713,11 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&files).unwrap()).unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = server.accept().unwrap();
-            let mut buf = [0; 4096];
-            stream.read_exact(&mut buf[..4]).unwrap();
-            assert_eq!(&buf[..4], b"GET ");
+            // Closing a socket with unread request headers may reset it on Windows.
+            use std::io::{BufRead, BufReader};
+            let mut lines = BufReader::new(&stream).lines();
+            assert!(lines.next().unwrap().unwrap().starts_with("GET /sub "));
+            assert!(lines.any(|line| line.unwrap().is_empty()));
             let body = "mode: rule\nrules: ['MATCH,DIRECT']\n";
             write!(
                 stream,
@@ -1255,9 +1765,14 @@ mod tests {
         let exe = PathBuf::from(std::env::var_os("CLASHLITE_TEST_EXE").unwrap());
         let yaml = "mode: rule\nproxies: [{name: a, type: socks5, server: 127.0.0.1, port: 9}]\nrules: ['MATCH,DIRECT']\n";
         let profile = |id, name: &str, source, path: PathBuf| Profile {
+            draft: None,
             choices: Default::default(),
             interval: Some(30),
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
             attempted: 0,
+            missing_targets: Vec::new(),
             routes: Routes::default(),
             id,
             name: name.into(),
@@ -1265,7 +1780,6 @@ mod tests {
             path,
             updated: 1,
             nodes: Some(1),
-            providers: 0,
             usage: None,
         };
         let cached = root.join("cached.yaml");
@@ -1283,6 +1797,9 @@ mod tests {
                 ),
             ],
             active: Some(2),
+            superseded: Vec::new(),
+            removed: None,
+            batch: None,
         };
         let (plain, skipped) = original.export(false);
         assert_eq!((plain.len(), skipped), (2, 1));
@@ -1293,6 +1810,9 @@ mod tests {
             name: "broken".into(),
             link: None,
             interval: None,
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
             routes: Routes::default(),
             choices: Default::default(),
             active: false,
@@ -1363,10 +1883,15 @@ mod tests {
         );
         let recv = || rx.recv_timeout(Duration::from_secs(40)).unwrap();
         let op = |op, ok| {
+            let refreshing = match &op {
+                Operation::Update(id) => Some(*id),
+                _ => None,
+            };
             svc.send(Message::Subscription(op)).unwrap();
             let mut busy = false;
             loop {
                 let s: Status = recv();
+                assert_eq!(s.library.refreshing, refreshing.filter(|_| s.library.busy));
                 if s.library.busy {
                     busy = true;
                 }
@@ -1466,6 +1991,10 @@ mod tests {
         let s = op(
             Operation::Edit {
                 interval: None,
+                via: FetchVia::Auto,
+                user_agent: None,
+                timeout_secs: None,
+                transform: None,
                 id: 2,
                 name: "工作".into(),
                 source: None,
@@ -1476,17 +2005,37 @@ mod tests {
         op(Operation::Update(1), true);
         let s = op(Operation::Remove(2), true);
         assert_eq!(s.mode.as_str(), "direct");
-        op(Operation::Remove(1), false);
         assert_eq!(fs::read_to_string(&file).unwrap(), yaml);
+        // The card removed before it is kept, with its cache, until it can no longer be
+        // undone; coming back it is the enabled configuration again.
+        assert_eq!(fs::read_dir(root.join("profiles")).unwrap().count(), 2);
+        let s = op(Operation::UndoRemove, true);
+        assert_eq!(s.library.cards.len(), 2);
+        assert_eq!(s.yaml, "工作");
+        let s = op(Operation::Remove(2), true);
+        assert_eq!(s.mode.as_str(), "direct");
+        assert_eq!(s.library.removed.as_deref(), Some("工作"));
+        // The next change to a card's content ends the undo and takes the file.
+        let s = op(save(yaml.replace("direct", "rule")), true);
+        assert!(s.library.removed.is_none());
         assert_eq!(fs::read_dir(root.join("profiles")).unwrap().count(), 1);
+        // Local-only service stops when the final card is removed.
+        assert_eq!(s.network, crate::network::Mode::Local);
+        let removed = op(Operation::Remove(1), true);
+        assert_eq!(removed.phase, Phase::Idle);
+        assert!(removed.library.cards.is_empty());
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            yaml.replace("direct", "rule")
+        );
         svc.send(Message::Quit).unwrap();
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]
-    fn backfill_counts_upgrades_legacy_provider_profiles() {
+    fn cards_count_the_node_sources_of_profiles_without_own_nodes() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gist.yaml");
+        let path = dir.path().join("sources.yaml");
         fs::write(
             &path,
             "\
@@ -1494,34 +2043,590 @@ proxies: []
 proxy-providers:
   A: {type: http, url: https://example.com/a.yaml}
   B: {type: http, url: https://example.com/b.yaml}
-  C: {type: http, url: https://example.com/c.yaml}
-  Self:
-    type: inline
-    payload:
-      - {name: HK, type: vless, server: 127.0.0.1, port: 443}
 ",
         )
         .unwrap();
-        let mut catalog = Catalog {
-            items: vec![Profile {
-                choices: Default::default(),
-                interval: None,
-                attempted: 0,
-                routes: Routes::default(),
-                id: 1,
-                name: "gist".into(),
-                source: Source::Remote("https://gist.githubusercontent.com/u/1/raw".into()),
-                path,
-                updated: 100,
-                nodes: Some(0),
-                providers: 0,
-                usage: None,
-            }],
-            active: Some(1),
+        let profile = |id, path: PathBuf, nodes| Profile {
+            draft: None,
+            missing_targets: Vec::new(),
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
+            choices: Default::default(),
+            interval: None,
+            attempted: 0,
+            routes: Routes::default(),
+            id,
+            name: format!("p{id}"),
+            source: Source::Remote(format!("https://example.com/{id}.yaml")),
+            path,
+            updated: 1,
+            nodes,
+            usage: None,
         };
-        catalog.backfill_counts();
-        let card = &catalog.cards()[0];
-        assert_eq!(card.nodes, Some(1));
-        assert_eq!(card.providers, 3);
+        let catalog = Catalog {
+            items: vec![
+                profile(1, path, Some(0)),
+                profile(2, dir.path().join("gone.yaml"), Some(12)),
+                profile(3, dir.path().join("gone.yaml"), Some(0)),
+            ],
+            ..Default::default()
+        };
+        let mut library = crate::service::Status::default().library;
+        library.cards = catalog.cards();
+        library.sources = catalog.sources();
+        assert_eq!(library.sources, [(1, 2)].into());
+        let said: Vec<_> = library
+            .cards
+            .iter()
+            .map(|card| library.node_summary(card))
+            .collect();
+        let f = &t().files;
+        assert_eq!(said, [Some(f.sources(2)), Some(f.nodes(12)), Some(f.nodes(0))]);
+    }
+
+    #[test]
+    fn reorder_moves_and_pins_profiles() {
+        let mut catalog = Catalog {
+            items: [1u64, 2, 3]
+                .into_iter()
+                .map(|id| Profile {
+                    draft: None,
+                    missing_targets: Vec::new(),
+                    via: FetchVia::Auto,
+                    user_agent: None,
+                    timeout_secs: None,
+                    choices: Default::default(),
+                    interval: None,
+                    attempted: 0,
+                    routes: Routes::default(),
+                    id,
+                    name: format!("p{id}"),
+                    source: Source::Remote(format!("https://example.com/{id}.yaml")),
+                    path: PathBuf::from(format!("/tmp/p{id}.yaml")),
+                    updated: 1,
+                    nodes: Some(1),
+                    usage: None,
+                })
+                .collect(),
+            active: Some(2),
+            superseded: Vec::new(),
+            removed: None,
+            batch: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/nonexistent");
+        catalog = catalog
+            .apply(Operation::Reorder { id: 3, to: 0 }, dir.path(), &exe)
+            .unwrap();
+        let ids: Vec<u64> = catalog.items.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![3, 1, 2]);
+        assert_eq!(catalog.active, Some(2));
+
+        catalog = catalog
+            .apply(Operation::Reorder { id: 3, to: 99 }, dir.path(), &exe)
+            .unwrap();
+        let ids: Vec<u64> = catalog.items.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+    }
+
+    /// Cards whose cache copies live where the app writes them, as after an import.
+    fn managed_catalog(ids: &[u64], dir: &Path, active: Option<u64>) -> Catalog {
+        let cache = dir.join("profiles");
+        fs::create_dir_all(&cache).unwrap();
+        Catalog {
+            items: ids
+                .iter()
+                .map(|id| {
+                    let path = cache.join(format!("profile-{id}.yaml"));
+                    fs::write(&path, format!("rules: ['MATCH,DIRECT'] # {id}\n")).unwrap();
+                    Profile {
+                        draft: None,
+                        missing_targets: Vec::new(),
+                        via: FetchVia::Auto,
+                        user_agent: None,
+                        timeout_secs: None,
+                        choices: Default::default(),
+                        interval: None,
+                        attempted: 0,
+                        routes: Routes::default(),
+                        id: *id,
+                        name: format!("p{id}"),
+                        source: Source::Local(path.clone()),
+                        path,
+                        updated: 1,
+                        nodes: Some(1),
+                        usage: None,
+                    }
+                })
+                .collect(),
+            active,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_removal_is_undoable_until_other_content_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = PathBuf::from("/nonexistent");
+        let cache = |id: u64| root.join("profiles").join(format!("profile-{id}.yaml"));
+        let apply = |catalog: Catalog, op| catalog.apply(op, root, &exe).unwrap();
+        let catalog = managed_catalog(&[1, 2], root, Some(1));
+        let catalog = apply(catalog, Operation::Remove(1));
+        // The enabled configuration fell back to the first card left; the cache stays.
+        assert_eq!(catalog.active, Some(2));
+        assert_eq!(catalog.cards().len(), 1);
+        let kept = catalog.removed_card().unwrap();
+        assert!(kept.was_active());
+        assert_eq!(kept.fallback(), Some(2));
+        assert_eq!(kept.name(), "p1");
+        assert!(cache(1).is_file());
+        // The kept card is part of the saved catalog, so the undo outlives a restart.
+        let catalog =
+            serde_json::from_slice::<Catalog>(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert_eq!(catalog.removed_card().map(|k| k.name()), Some("p1"));
+        // Cleanup of the catalog that removed the card must keep the kept copy.
+        let files = Files {
+            profiles: catalog.clone(),
+            ..Default::default()
+        };
+        managed_catalog(&[1, 2], root, Some(1)).cleanup(&files, root);
+        assert!(cache(1).is_file());
+        let catalog = catalog.undo_remove(true).unwrap();
+        let ids: Vec<u64> = catalog.items.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(catalog.active, Some(1));
+        assert!(catalog.removed_card().is_none());
+        // With another card enabled in the meantime the card returns unused.
+        let mut catalog = managed_catalog(&[1, 2, 3], root, Some(1));
+        catalog = apply(catalog, Operation::Remove(1));
+        assert_eq!(catalog.removed_card().unwrap().fallback(), Some(2));
+        catalog.active = Some(3);
+        let reclaim = catalog.active_id() == catalog.removed_card().unwrap().fallback();
+        let catalog = catalog.undo_remove(reclaim).unwrap();
+        assert_eq!(catalog.active, Some(3));
+        assert!(catalog.items.iter().any(|p| p.id == 1));
+        assert!(catalog.undo_remove(true).err().is_some());
+    }
+
+    #[test]
+    fn only_content_ends_an_undo_window_and_the_files_go_once_it_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = PathBuf::from("/nonexistent");
+        let cache = |id: u64| root.join("profiles").join(format!("profile-{id}.yaml"));
+        let catalog = managed_catalog(&[1, 2], root, Some(2));
+        let catalog = catalog.apply(Operation::Remove(1), root, &exe).unwrap();
+        // A card that was not enabled comes back unused.
+        assert!(!catalog.removed_card().unwrap().was_active());
+        // Changes that touch no content leave the window open.
+        let catalog = catalog
+            .apply(Operation::Reorder { id: 2, to: 0 }, root, &exe)
+            .unwrap();
+        assert!(catalog.removed_card().is_some());
+        assert!(cache(1).is_file());
+        // A second replacement of the kept card keeps the first one's files until the
+        // change is saved; a refused change must leave it undoable.
+        fs::create_dir_all(root.join("history/1")).unwrap();
+        fs::write(root.join("history/1/index.json"), "{}").unwrap();
+        let mut catalog = catalog.apply(Operation::Remove(2), root, &exe).unwrap();
+        assert_eq!(catalog.removed_card().map(|k| k.name()), Some("p2"));
+        assert!(cache(1).is_file());
+        catalog.purge_removed(root);
+        assert!(!cache(1).exists());
+        assert!(!root.join("history/1").exists());
+        assert!(cache(2).is_file());
+        // Content added by a restore ends the window the same way.
+        let restored = || Exported {
+            name: "restored".into(),
+            link: None,
+            interval: None,
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
+            routes: Routes::default(),
+            choices: Default::default(),
+            active: false,
+            config: "rules: ['MATCH,DIRECT']".into(),
+        };
+        let mut catalog = catalog
+            .restore_with(vec![restored()], root, &exe, false)
+            .unwrap();
+        assert!(catalog.removed_card().is_none());
+        assert!(cache(2).is_file());
+        catalog.purge_removed(root);
+        assert!(!cache(2).exists());
+        assert_eq!(catalog.cards().len(), 1);
+        // The list of the last run's window is what startup clears.
+        let catalog = managed_catalog(&[3], root, Some(3));
+        let catalog = catalog.apply(Operation::Remove(3), root, &exe).unwrap();
+        let mut catalog =
+            serde_json::from_slice::<Catalog>(&serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert!(cache(3).is_file());
+        catalog.discard_removed(root);
+        assert!(catalog.removed_card().is_none());
+        assert!(!cache(3).exists());
+    }
+
+    #[test]
+    fn a_user_file_removed_with_its_card_is_never_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = PathBuf::from("/nonexistent");
+        let mine = root.join("mine.yaml");
+        fs::write(&mine, "rules: ['MATCH,DIRECT']\n").unwrap();
+        let mut catalog = managed_catalog(&[1], root, Some(1));
+        catalog.items[0].path = mine.clone();
+        let catalog = catalog.apply(Operation::Remove(1), root, &exe).unwrap();
+        let mut catalog = catalog;
+        catalog.discard_removed(root);
+        assert!(catalog.removed_card().is_none());
+        assert!(mine.is_file());
+    }
+
+    #[test]
+    fn replaced_versions_are_kept_beside_the_card_and_read_back_by_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cache = root.join("profiles/profile-1.yaml");
+        let catalog = managed_catalog(&[1], root, Some(1));
+        let first = read_snapshot(&cache).unwrap();
+        // The content a change is about to replace is recorded once it differs.
+        catalog.archive(root, 1, &file_hash(&first), "edit");
+        assert!(catalog.history(root, 1).is_empty());
+        assert!(catalog.history(root, 9).is_empty());
+        // The record is written before the replacement, so it holds the earlier content.
+        catalog.archive(root, 1, &"0".repeat(64), "update");
+        fs::write(&cache, "mode: rule\nrules: ['MATCH,PROXY']\n").unwrap();
+        let history = catalog.history(root, 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].kind, "update");
+        assert_eq!(history[0].nodes, Some(1));
+        assert!(history[0].saved > 0);
+        assert_eq!(
+            Catalog::version_text(root, 1, &history[0].id).unwrap(),
+            first
+        );
+        // Unknown and tampered versions are refused rather than restored.
+        assert!(Catalog::version_text(root, 1, &"0".repeat(64)).is_err());
+        assert!(Catalog::version_text(root, 1, "not-a-hash").is_err());
+        // Only the newest versions stay; the files of the older ones go with them.
+        // The newest is what the last step was about to replace.
+        for i in 0..(HISTORY_KEPT + 3) {
+            catalog.archive(root, 1, "x", "edit");
+            fs::write(&cache, format!("rules: ['MATCH,DIRECT'] # {i}\n")).unwrap();
+        }
+        let history = catalog.history(root, 1);
+        assert_eq!(history.len(), HISTORY_KEPT);
+        assert!(history.iter().all(|v| v.kind == "edit"));
+        assert_eq!(
+            fs::read_dir(root.join("history/1")).unwrap().count(),
+            HISTORY_KEPT + 1
+        );
+        assert_eq!(
+            Catalog::version_text(root, 1, &history[0].id).unwrap(),
+            format!("rules: ['MATCH,DIRECT'] # {}\n", HISTORY_KEPT + 1)
+        );
+        assert_eq!(
+            Catalog::version_text(root, 1, &history[HISTORY_KEPT - 1].id).unwrap(),
+            "rules: ['MATCH,DIRECT'] # 2\n"
+        );
+    }
+
+    /// Restoring and copying versions, with the kernel that validates each one.
+    #[test]
+    #[ignore = "requires packaged Concord"]
+    fn live_history_restore_and_local_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let exe = PathBuf::from(std::env::var_os("CLASHLITE_TEST_EXE").unwrap());
+        crate::service::verify_core(&exe).unwrap();
+        let first = "mode: rule\nrules: ['MATCH,DIRECT']\n";
+        let second = "mode: rule\nrules: ['MATCH,REJECT']\n";
+        let file = root.join("mine.yaml");
+        fs::write(&file, first).unwrap();
+        let catalog = Catalog::default()
+            .apply(Operation::Import(Source::Local(file.clone())), root, &exe)
+            .unwrap();
+        let id = catalog.items[0].id;
+        assert!(catalog.history(root, id).is_empty());
+        // The content an update replaces is kept as a version.
+        fs::write(&file, second).unwrap();
+        let catalog = catalog.apply(Operation::Update(id), root, &exe).unwrap();
+        let history = catalog.history(root, id);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].kind, "update");
+        let version = history[0].id.clone();
+        // Restoring makes the version the card's content and records what it replaced.
+        let catalog = catalog
+            .apply(
+                Operation::RestoreVersion {
+                    id,
+                    version: version.clone(),
+                },
+                root,
+                &exe,
+            )
+            .unwrap();
+        assert_eq!(read_snapshot(&catalog.items[0].path).unwrap(), first);
+        let history = catalog.history(root, id);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].kind, "restore");
+        assert_eq!(
+            Catalog::version_text(root, id, &history[0].id).unwrap(),
+            second
+        );
+        assert_eq!(Catalog::version_text(root, id, &version).unwrap(), first);
+        // A kept version becomes a card of its own, not the enabled one.
+        let catalog = catalog
+            .apply(
+                Operation::SaveVersionAs {
+                    id,
+                    version: history[0].id.clone(),
+                    name: "copy".into(),
+                },
+                root,
+                &exe,
+            )
+            .unwrap();
+        let copy = catalog.items.iter().find(|p| p.name == "copy").unwrap();
+        assert_eq!(read_snapshot(&copy.path).unwrap(), second);
+        assert!(!copy.interval.is_some() && catalog.active == Some(id));
+        // The same for the current content and for text that is not saved anywhere.
+        let catalog = catalog
+            .apply(
+                Operation::SaveLocalCopy {
+                    id,
+                    name: "local".into(),
+                },
+                root,
+                &exe,
+            )
+            .unwrap();
+        let local = catalog.items.iter().find(|p| p.name == "local").unwrap();
+        assert!(matches!(local.source, Source::Local(_)) && local.interval.is_none());
+        assert_eq!(read_snapshot(&local.path).unwrap(), first);
+        let catalog = catalog
+            .apply(
+                Operation::SaveDraftAs {
+                    id,
+                    text: "mode: global\n".into(),
+                    name: "draft".into(),
+                },
+                root,
+                &exe,
+            )
+            .unwrap();
+        assert!(catalog.items.iter().any(|p| p.name == "draft"));
+        assert_eq!(catalog.cards().len(), 4);
+        assert_eq!(catalog.active, Some(id));
+        // A version that cannot be read never replaces the current content.
+        for name in ["not-a-hash".to_owned(), "0".repeat(64)] {
+            assert!(
+                catalog
+                    .clone()
+                    .apply(Operation::RestoreVersion { id, version: name }, root, &exe)
+                    .is_err()
+            );
+        }
+        assert_eq!(read_snapshot(&catalog.items[0].path).unwrap(), first);
+        // A copy with no usable name is refused before anything is written.
+        assert!(
+            catalog
+                .clone()
+                .apply(
+                    Operation::SaveLocalCopy {
+                        id,
+                        name: "  ".into()
+                    },
+                    root,
+                    &exe
+                )
+                .is_err()
+        );
+        assert_eq!(catalog.cards().len(), 4);
+    }
+
+    #[test]
+    fn merge_profiles_deduplicates_proxy_names() {
+        let a = "proxies:\n  - {name: HK-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: a}\n  - {name: JP-1, type: ss, server: 1.1.1.2, port: 443, cipher: aes-128-gcm, password: a}\n";
+        let b = "proxies:\n  - {name: HK-1, type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: b}\n";
+        let merged = merge_profiles(&[("Alpha", a), ("Beta", b)]).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&merged).unwrap();
+        let names: Vec<&str> = doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["HK-1", "JP-1", "HK-1 [Beta]"]);
+        assert_eq!(doc["proxy-groups"].as_sequence().unwrap().len(), 2);
+        assert_eq!(doc["rules"].as_sequence().unwrap().len(), 1);
+    }
+
+    fn batch_profile(id: u64, source: Source, cached: &Path) -> Profile {
+        Profile {
+            draft: None,
+            missing_targets: Vec::new(),
+            choices: Default::default(),
+            interval: Some(30),
+            via: FetchVia::Auto,
+            user_agent: None,
+            timeout_secs: None,
+            attempted: 0,
+            routes: Routes::default(),
+            id,
+            name: format!("p{id}"),
+            source,
+            path: cached.to_path_buf(),
+            updated: 1,
+            nodes: Some(1),
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn batch_summary_lists_each_outcome_and_leaves_out_empty_parts() {
+        let s = &t().subscription;
+        let full = Batch {
+            updated: vec![1, 2],
+            unchanged: vec![3],
+            failed: vec![(4, "x".into())],
+            cancelled: vec![5],
+        };
+        let parts = [
+            s.batch_updated("2"),
+            s.batch_unchanged("1"),
+            s.batch_failed("1"),
+            s.batch_cancelled("1"),
+        ];
+        assert_eq!(full.summary(), parts.join(s.batch_separator));
+        assert!(!full.nothing_done());
+        // Only failures: nothing claims a save.
+        let failed = Batch {
+            failed: vec![(4, "x".into())],
+            ..Default::default()
+        };
+        assert!(failed.nothing_done());
+        assert_eq!(failed.summary(), s.batch_failed("1"));
+        assert_eq!(Batch::default().summary(), s.batch_nothing);
+    }
+
+    #[test]
+    fn batch_stopped_before_start_downloads_nothing_and_keeps_every_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/nonexistent");
+        let cached = dir.path().join("cached.yaml");
+        fs::write(&cached, "mode: rule\nrules: ['MATCH,DIRECT']\n").unwrap();
+        let catalog = Catalog {
+            items: vec![
+                batch_profile(
+                    1,
+                    Source::Remote("https://example.invalid/a.yaml".to_owned()),
+                    &cached,
+                ),
+                batch_profile(2, Source::Local(cached.clone()), &cached),
+            ],
+            active: Some(1),
+            superseded: Vec::new(),
+            removed: None,
+            batch: None,
+        };
+        let stop = AtomicBool::new(true);
+        // Update all covers remote profiles only.
+        let mut next = catalog
+            .clone()
+            .apply_via_cancellable(Operation::UpdateAll, dir.path(), &exe, None, Some(&stop))
+            .unwrap();
+        assert_eq!(next.take_batch().unwrap().cancelled, vec![1]);
+        // An explicit list also reports the local profile it has nothing to fetch.
+        let mut next = catalog
+            .apply_via_cancellable(
+                Operation::UpdateMany(vec![1, 2]),
+                dir.path(),
+                &exe,
+                None,
+                Some(&stop),
+            )
+            .unwrap();
+        let batch = next.take_batch().unwrap();
+        assert_eq!(batch.cancelled, vec![1, 2]);
+        assert!(batch.updated.is_empty() && batch.failed.is_empty());
+        assert_eq!(next.items.len(), 2);
+        assert_eq!(next.active, Some(1));
+        // Nothing was fetched, so the data directory still holds only the fixture.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn batch_keeps_a_failed_profile_and_its_reason_without_losing_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/nonexistent");
+        let cached = dir.path().join("cached.yaml");
+        fs::write(&cached, "mode: rule\nrules: ['MATCH,DIRECT']\n").unwrap();
+        let catalog = Catalog {
+            items: vec![
+                // Loopback port 1 refuses the connection at once; no network is used.
+                batch_profile(
+                    7,
+                    Source::Remote("http://127.0.0.1:1/sub".to_owned()),
+                    &cached,
+                ),
+                batch_profile(
+                    8,
+                    Source::Remote("https://example.invalid/b.yaml".to_owned()),
+                    &cached,
+                ),
+            ],
+            active: Some(7),
+            superseded: Vec::new(),
+            removed: None,
+            batch: None,
+        };
+        let stop = AtomicBool::new(false);
+        let mut next = catalog
+            .clone()
+            .apply_via_cancellable(
+                Operation::UpdateMany(vec![7]),
+                dir.path(),
+                &exe,
+                None,
+                Some(&stop),
+            )
+            .unwrap();
+        let batch = next.take_batch().unwrap();
+        assert_eq!(batch.failed.len(), 1);
+        assert_eq!(batch.failed[0].0, 7);
+        assert!(!batch.failed[0].1.is_empty());
+        assert!(batch.nothing_done());
+        let ids: Vec<u64> = next.items.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![7, 8]);
+        assert_eq!(next.active, Some(7));
+    }
+
+    #[test]
+    fn update_many_without_remote_profiles_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = PathBuf::from("/nonexistent");
+        let cached = dir.path().join("cached.yaml");
+        fs::write(&cached, "mode: rule\nrules: ['MATCH,DIRECT']\n").unwrap();
+        let local_only = Catalog {
+            items: vec![batch_profile(3, Source::Local(cached.clone()), &cached)],
+            active: Some(3),
+            superseded: Vec::new(),
+            removed: None,
+            batch: None,
+        };
+        assert!(
+            local_only
+                .apply(Operation::UpdateAll, dir.path(), &exe)
+                .is_err()
+        );
+        assert!(
+            Catalog::default()
+                .apply(Operation::UpdateMany(vec![42]), dir.path(), &exe)
+                .is_err()
+        );
     }
 }

@@ -1,14 +1,26 @@
 //! Tray and page actions. Names stay stable so the menu and the window send the same messages.
 use crate::i18n::t;
 use crate::network;
-use crate::service::{Action, Message, Phase, Status};
+use crate::service::{Action, Message, Phase, RepairPlan, Status};
 use crate::subscriptions;
 
-pub(crate) fn can_start(s: &Status) -> bool {
+/// The repair the confirmation describes. Reads only published status, so it is the
+/// plan the service executes for the same state.
+pub fn repair_plan(s: &Status) -> RepairPlan {
+    RepairPlan::new(
+        s.dns != crate::dns::Settings::default() || s.prefs.secure_dns,
+        s.network.system() || s.recovery,
+        s.phase == Phase::Running,
+        !s.yaml.is_empty(),
+        s.available,
+    )
+}
+
+pub fn can_start(s: &Status) -> bool {
     s.phase == Phase::Idle && s.available && !s.yaml.is_empty() && !s.library.busy
 }
 
-pub(crate) fn can_toggle(s: &Status, key: &str, active: bool) -> bool {
+pub fn can_toggle(s: &Status, key: &str, active: bool) -> bool {
     let platform = if key == "tun" {
         crate::network::tun_supported()
     } else {
@@ -20,7 +32,7 @@ pub(crate) fn can_toggle(s: &Status, key: &str, active: bool) -> bool {
         && (active || (!s.recovery && (s.phase == Phase::Running || can_start(s))))
 }
 
-pub(crate) fn command(id: &str, s: &Status) -> Option<Message> {
+pub fn command(id: &str, s: &Status) -> Option<Message> {
     use crate::proxy::Request;
     Some(match id {
         "start" => Message::Run(Action::Start),
@@ -46,17 +58,71 @@ pub(crate) fn command(id: &str, s: &Status) -> Option<Message> {
 
 /// System-wide keystrokes and what they do. Off unless the user turns them on,
 /// since another app may already rely on the same keys.
-pub(crate) const SHORTCUTS: [(&str, &str); 3] = [
+pub const SHORTCUTS: [(&str, &str); 4] = [
     ("ctrl+alt+c", "show"),
     ("ctrl+alt+p", "system"),
+    ("ctrl+alt+t", "tun"),
     ("ctrl+alt+m", "next_mode"),
 ];
 
+#[cfg(feature = "ui")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutValidationError {
+    Invalid,
+    NeedModifier,
+    Conflict(crate::preferences::ShortcutAction),
+}
+
+/// Validates a user-recorded global shortcut for `action` against existing
+/// bindings. Empty text clears the slot. Global shortcuts require Ctrl, Alt,
+/// or Cmd/Win/Super — or a function key (`F1..=F24`) — so normal typing is
+/// never hijacked system-wide.
+#[cfg(feature = "ui")]
+pub fn validate_shortcut_for(
+    action: crate::preferences::ShortcutAction,
+    raw: &str,
+    bindings: crate::preferences::ShortcutBindings,
+    mod_is_meta: bool,
+) -> Result<crate::preferences::ShortcutKey, ShortcutValidationError> {
+    use crate::preferences::{ShortcutAction, ShortcutKey};
+    use nsh_core::desktop::{Key, Shortcut};
+
+    let Some(key) = ShortcutKey::parse(raw) else {
+        return Err(ShortcutValidationError::Invalid);
+    };
+    if key.is_empty() {
+        return Ok(ShortcutKey::EMPTY);
+    }
+    let parsed =
+        Shortcut::parse(key.as_str(), mod_is_meta).map_err(|_| ShortcutValidationError::Invalid)?;
+    let has_safe_modifier = parsed.ctrl || parsed.alt || parsed.meta;
+    let is_fn_key = matches!(parsed.key, Key::F(_));
+    if !has_safe_modifier && !is_fn_key {
+        return Err(ShortcutValidationError::NeedModifier);
+    }
+    for other in ShortcutAction::ALL {
+        if other == action {
+            continue;
+        }
+        let existing = bindings.get(other);
+        if existing.is_empty() {
+            continue;
+        }
+        if let Ok(other_parsed) = Shortcut::parse(existing.as_str(), mod_is_meta)
+            && other_parsed == parsed
+        {
+            return Err(ShortcutValidationError::Conflict(other));
+        }
+    }
+    Ok(key)
+}
+
 /// The message a global shortcut sends, if the service can act on it now.
 /// Opening the window stays in the UI, so "show" has none.
-pub(crate) fn shortcut(id: &str, s: &Status) -> Option<Message> {
+pub fn shortcut(id: &str, s: &Status) -> Option<Message> {
     match id {
         "system" if can_toggle(s, "system", s.network.system()) => command("system", s),
+        "tun" if can_toggle(s, "tun", s.network.tun()) => command("tun", s),
         "next_mode" if s.phase == Phase::Running => {
             let all = crate::proxy::ProxyMode::ALL;
             let next = all[(all.iter().position(|m| *m == s.mode)? + 1) % all.len()];
@@ -66,7 +132,7 @@ pub(crate) fn shortcut(id: &str, s: &Status) -> Option<Message> {
     }
 }
 
-pub(crate) fn reveal_folder(folder: &std::path::Path) {
+pub fn reveal_folder(folder: &std::path::Path) {
     if std::fs::create_dir_all(folder).is_ok() {
         let opener = if cfg!(windows) {
             "explorer.exe"
@@ -79,7 +145,7 @@ pub(crate) fn reveal_folder(folder: &std::path::Path) {
     }
 }
 
-pub(crate) fn open_url(url: &str) {
+pub fn open_url(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return;
     }
@@ -95,19 +161,26 @@ pub(crate) fn open_url(url: &str) {
 
 // Native menus size themselves to their longest entry. Match the width
 // of “系统代理” without shortening the more detailed dashboard text.
-pub(crate) fn tray_label(s: &Status) -> String {
-    if !cfg!(target_os = "macos")
-        && s.phase == Phase::Running
-        && s.network_error.is_none()
-        && s.network == network::Mode::Local
-    {
-        return t().phase.running_local.into();
+pub fn tray_label(s: &Status) -> String {
+    if s.phase == Phase::Running && !cfg!(target_os = "macos") {
+        // Keep transient status text within the native tray menu's width.
+        let tr = &t().tray;
+        return match s.network {
+            _ if s.proxy_authorizing => tr.proxy_auth,
+            _ if s.tun_authorizing => tr.tun_auth,
+            _ if s.network_error.is_some() => tr.network_warning,
+            network::Mode::Both => tr.both,
+            network::Mode::Local => t().phase.running_local,
+            network::Mode::System => t().phase.running_system,
+            network::Mode::Tun => t().phase.running_tun,
+        }
+        .into();
     }
     phase_label(s)
 }
 
 // Keep the switch tied to the session so a lost takeover can still be released.
-pub(crate) fn takeover_warning(s: &Status) -> Option<&'static str> {
+pub fn takeover_warning(s: &Status) -> Option<&'static str> {
     if !cfg!(target_os = "macos") || !s.network.system() {
         return None;
     }
@@ -120,7 +193,7 @@ pub(crate) fn takeover_warning(s: &Status) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn phase_label(s: &Status) -> String {
+pub fn phase_label(s: &Status) -> String {
     match s.phase {
         Phase::Starting => t().phase.checking.into(),
         Phase::Idle if s.library.busy => t().phase.processing.into(),
@@ -147,6 +220,7 @@ pub(crate) fn phase_label(s: &Status) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "ui")]
     #[test]
     fn shortcuts_parse_and_only_act_when_ready() {
         use crate::proxy::{ProxyMode, Request};
@@ -165,6 +239,53 @@ mod tests {
             Some(super::Message::Proxy(Request::Mode(ProxyMode::Rule)))
         ));
         assert!(super::shortcut("show", &s).is_none());
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn custom_shortcut_validation_checks_modifiers_and_conflicts() {
+        use crate::preferences::{ShortcutAction, ShortcutBindings};
+        let bindings = ShortcutBindings::default();
+        // Bare keys and Shift-only keys are rejected so typing is not hijacked.
+        assert_eq!(
+            super::validate_shortcut_for(ShortcutAction::Show, "c", bindings, false),
+            Err(super::ShortcutValidationError::NeedModifier)
+        );
+        assert_eq!(
+            super::validate_shortcut_for(ShortcutAction::Show, "shift+k", bindings, false),
+            Err(super::ShortcutValidationError::NeedModifier)
+        );
+        // Function keys and modifier combos are accepted.
+        assert_eq!(
+            super::validate_shortcut_for(ShortcutAction::Show, "f8", bindings, false)
+                .unwrap()
+                .as_str(),
+            "f8"
+        );
+        assert_eq!(
+            super::validate_shortcut_for(ShortcutAction::Show, "ctrl+shift+o", bindings, false)
+                .unwrap()
+                .as_str(),
+            "ctrl+shift+o"
+        );
+        // Empty clears the action.
+        assert!(
+            super::validate_shortcut_for(ShortcutAction::Show, "", bindings, false)
+                .unwrap()
+                .is_empty()
+        );
+        // Equivalent modifier order is detected as a conflict with the other action.
+        assert_eq!(
+            super::validate_shortcut_for(ShortcutAction::Show, "alt+ctrl+p", bindings, false),
+            Err(super::ShortcutValidationError::Conflict(
+                ShortcutAction::System
+            ))
+        );
+        // Re-assigning the action's own current shortcut is allowed.
+        assert!(
+            super::validate_shortcut_for(ShortcutAction::Show, "ctrl+alt+c", bindings, false)
+                .is_ok()
+        );
     }
     use super::*;
 
@@ -239,6 +360,14 @@ mod tests {
         }
         status.network = network::Mode::System;
         assert_eq!(tray_label(&status), t().phase.running_system);
+        if !cfg!(target_os = "macos") {
+            status.network = network::Mode::Both;
+            assert_eq!(tray_label(&status), t().tray.both);
+            status.tun_authorizing = true;
+            assert_eq!(tray_label(&status), t().tray.tun_auth);
+            status.proxy_authorizing = true;
+            assert_eq!(tray_label(&status), t().tray.proxy_auth);
+        }
         // Chinese menus are sized by their longest entry; keep both labels one width.
         let zh = crate::i18n::LOCALES
             .iter()

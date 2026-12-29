@@ -4,9 +4,11 @@
 .env.*
 /target/
 /vendor/nsh-platform-windows/target/
+/vendor/nsh-platform-windows/Cargo.lock
 __pycache__/
 .claude/
 .cursor/
+.agents/
 
 # Local notes, IDE files and build output
 /.local/
@@ -21,3 +23,13 @@ __pycache__/
 *.bak
 *.tmp
 *.swp
+*.swo
+*.orig
+*.rej
+Thumbs.db
+Desktop.ini
+/.vs/
+.pytest_cache/
+*.pyc
+!.env.example
+/assets/fonts/MiSansVF.ttf

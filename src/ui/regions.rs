@@ -1,40 +1,165 @@
-//! Flags for proxy nodes, read from the names subscriptions give them.
+//! Flags and metadata for proxy nodes, drawn from the shared region matcher.
 
-/// `(ISO code, keywords)` from `assets/regions.txt`, mainland China last.
-fn regions() -> &'static [(String, Vec<String>)] {
-    static REGIONS: std::sync::OnceLock<Vec<(String, Vec<String>)>> = std::sync::OnceLock::new();
-    REGIONS.get_or_init(|| {
-        include_str!("../../assets/regions.txt")
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .filter_map(|l| l.split_once(':'))
-            .map(|(code, words)| {
-                let words = words.split(',').map(|w| w.trim().to_lowercase());
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+pub(super) use clashlite::regions::node_region;
+
+pub(super) const GLOBE: &str = "🌐";
+
+/// Geographic group order shown inside the Proxy Groups "More regions" popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Continent {
+    Asia,
+    Europe,
+    Americas,
+    Oceania,
+    Africa,
+    Other,
+}
+
+impl Continent {
+    pub(super) const ALL: [Self; 6] = [
+        Self::Asia,
+        Self::Europe,
+        Self::Americas,
+        Self::Oceania,
+        Self::Africa,
+        Self::Other,
+    ];
+
+    pub(super) fn label(self) -> &'static str {
+        let g = &clashlite::i18n::t().groups;
+        match self {
+            Self::Asia => g.continent_asia,
+            Self::Europe => g.continent_europe,
+            Self::Americas => g.continent_americas,
+            Self::Oceania => g.continent_oceania,
+            Self::Africa => g.continent_africa,
+            Self::Other => g.continent_other,
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "asia" => Self::Asia,
+            "europe" => Self::Europe,
+            "americas" => Self::Americas,
+            "oceania" => Self::Oceania,
+            "africa" => Self::Africa,
+            _ => Self::Other,
+        }
+    }
+}
+
+pub(super) struct CountryMeta {
+    pub(super) continent: Continent,
+    pub(super) en: String,
+    pub(super) zh: String,
+}
+
+fn meta_table() -> &'static HashMap<String, CountryMeta> {
+    static TABLE: OnceLock<HashMap<String, CountryMeta>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let raw: HashMap<String, [String; 3]> =
+            serde_json::from_str(include_str!("../../assets/flags/meta.json")).unwrap_or_default();
+        raw.into_iter()
+            .map(|(code, [cont, en, zh])| {
                 (
-                    code.trim().to_owned(),
-                    words.filter(|w| !w.is_empty()).collect(),
+                    code.to_ascii_uppercase(),
+                    CountryMeta {
+                        continent: Continent::parse(&cont),
+                        en,
+                        zh,
+                    },
                 )
             })
             .collect()
     })
 }
 
-/// Kinds the core gives groups and built-ins rather than servers.
-const NOT_SERVERS: &[&str] = &[
-    "Selector",
-    "URLTest",
-    "Fallback",
-    "LoadBalance",
-    "Relay",
-    "Direct",
-    "Reject",
-    "RejectDrop",
-    "Pass",
-    "Compatible",
-    "Dns",
-];
+pub(super) fn country_meta(code: &str) -> Option<&'static CountryMeta> {
+    if code.is_empty() {
+        return None;
+    }
+    meta_table().get(&code.to_ascii_uppercase())
+}
 
-pub(super) const GLOBE: &str = "🌐";
+pub(super) fn region_continent(code: &str) -> Continent {
+    country_meta(code).map_or(Continent::Other, |m| m.continent)
+}
+
+fn is_zh_locale() -> bool {
+    clashlite::i18n::t().language.name.contains("中文") // l10n: data
+}
+
+/// Full display name for a region code used in the "More regions" popover
+/// (localized Chinese in `zh-*` locales, English elsewhere).
+pub(super) fn region_display_name(code: &str) -> String {
+    if code.is_empty() {
+        return clashlite::i18n::t().groups.region_labels.other.to_owned();
+    }
+    if let Some(meta) = country_meta(code) {
+        if is_zh_locale() && !meta.zh.is_empty() {
+            return meta.zh.clone();
+        }
+        if !meta.en.is_empty() {
+            return meta.en.clone();
+        }
+    }
+    region_pill_label(code)
+}
+
+/// Label for the compact shortcut bar: Chinese uses full localized names
+/// (covering rare codes too), while non-Chinese locales keep compact ISO codes
+/// from `region_labels`.
+pub(super) fn region_short_label(code: &str) -> String {
+    if code.is_empty() {
+        return clashlite::i18n::t().groups.region_labels.other.to_owned();
+    }
+    if is_zh_locale() {
+        region_display_name(code)
+    } else {
+        region_pill_label(code)
+    }
+}
+
+/// Case-insensitive match against ISO code, Chinese name, English name, and
+/// localized label so users can search `HK`, `Hong Kong`, or `香港` in any UI language.
+pub(super) fn region_matches_query(code: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if code.is_empty() {
+        return clashlite::i18n::t()
+            .groups
+            .region_labels
+            .other
+            .to_lowercase()
+            .contains(query_lower)
+            || clashlite::i18n::t()
+                .groups
+                .continent_other
+                .to_lowercase()
+                .contains(query_lower)
+            || "other".contains(query_lower);
+    }
+    if code.to_ascii_lowercase().contains(query_lower) {
+        return true;
+    }
+    if region_pill_label(code).to_lowercase().contains(query_lower) {
+        return true;
+    }
+    if let Some(meta) = country_meta(code) {
+        if !meta.en.is_empty() && meta.en.to_lowercase().contains(query_lower) {
+            return true;
+        }
+        if !meta.zh.is_empty() && meta.zh.to_lowercase().contains(query_lower) {
+            return true;
+        }
+    }
+    false
+}
 
 /// The flag for a server named `name`, a globe when its region is unknown, and
 /// `None` for groups and built-ins such as DIRECT.
@@ -42,22 +167,57 @@ pub(super) fn node_flag(name: &str, kind: Option<&str>) -> Option<String> {
     node_region(name, kind).map(|code| region_flag(&code))
 }
 
-/// The ISO code of a server's region, empty when the name gives none, and `None`
-/// for groups and built-ins.
-pub(super) fn node_region(name: &str, kind: Option<&str>) -> Option<String> {
-    if kind.is_none_or(|k| NOT_SERVERS.contains(&k)) {
-        return None;
-    }
-    Some(region(name).unwrap_or_default())
-}
-
 /// The flag for a code from [`node_region`], a globe for an unknown region.
 pub(super) fn region_flag(code: &str) -> String {
     if code.is_empty() {
         GLOBE.to_owned()
+    } else if code.eq_ignore_ascii_case("TW") {
+        // Display Taiwan nodes with the China flag while keeping region code `TW`.
+        flag("CN".to_owned())
     } else {
         flag(code.to_owned())
     }
+}
+
+/// Compact display label for a region filter pill. Each language decides how
+/// much of the name to spell out (`groups.region_labels`): `zh-CN` writes the
+/// region, the others keep the ISO code.
+pub(super) fn region_pill_label(code: &str) -> String {
+    let labels = &clashlite::i18n::t().groups.region_labels;
+    let name = match code {
+        "" => labels.other,
+        "HK" => labels.hk,
+        "TW" => labels.tw,
+        "JP" => labels.jp,
+        "SG" => labels.sg,
+        "US" => labels.us,
+        "KR" => labels.kr,
+        "GB" => labels.gb,
+        "DE" => labels.de,
+        "FR" => labels.fr,
+        "NL" => labels.nl,
+        "AU" => labels.au,
+        "CA" => labels.ca,
+        "IN" => labels.in_,
+        "RU" => labels.ru,
+        "TR" => labels.tr,
+        "AR" => labels.ar,
+        "BR" => labels.br,
+        "MY" => labels.my,
+        "TH" => labels.th,
+        "VN" => labels.vn,
+        "PH" => labels.ph,
+        "ID" => labels.id,
+        "CH" => labels.ch,
+        "SE" => labels.se,
+        "IT" => labels.it,
+        "ES" => labels.es,
+        "PL" => labels.pl,
+        "IE" => labels.ie,
+        "AE" => labels.ae,
+        _ => return code.to_owned(),
+    };
+    name.to_owned()
 }
 
 /// The flag for an ISO 3166 code such as `US`.
@@ -67,46 +227,12 @@ pub(super) fn country_flag(code: &str) -> Option<String> {
 
 /// `name` without a leading flag, which the card draws in the bundled font.
 pub(super) fn without_flag(name: &str) -> &str {
+    let flag = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
     let mut chars = name.chars();
     match (chars.next(), chars.next()) {
-        (Some(a), Some(b)) if indicator(a) && indicator(b) => chars.as_str().trim_start(),
+        (Some(a), Some(b)) if flag(a) && flag(b) => chars.as_str().trim_start(),
         _ => name,
     }
-}
-
-/// The ISO 3166 code of the region `name` mentions first.
-fn region(name: &str) -> Option<String> {
-    let chars: Vec<char> = name.chars().collect();
-    if let Some(pair) = chars
-        .windows(2)
-        .find(|p| indicator(p[0]) && indicator(p[1]))
-    {
-        return Some(pair.iter().map(|&c| letter(c)).collect());
-    }
-    let lower = name.to_lowercase();
-    let (mainland, others) = regions().split_last()?;
-    let first = |regions: &[(String, Vec<String>)]| {
-        regions
-            .iter()
-            .flat_map(|(code, words)| words.iter().map(move |w| (code, w)))
-            .filter_map(|(code, word)| find(&lower, word).map(|at| (at, word.len(), code)))
-            .min_by_key(|&(at, len, _)| (at, std::cmp::Reverse(len)))
-            .map(|(_, _, code)| code.clone())
-    };
-    first(others).or_else(|| first(std::slice::from_ref(mainland)))
-}
-
-/// Byte offset of `word` in `name`; Latin words only at word edges.
-fn find(name: &str, word: &str) -> Option<usize> {
-    if !word.is_ascii() {
-        return name.find(word);
-    }
-    let bytes = name.as_bytes();
-    name.match_indices(word).map(|(at, _)| at).find(|&at| {
-        let end = at + word.len();
-        let edge = |i: Option<&u8>| i.is_none_or(|b| !b.is_ascii_alphabetic());
-        edge(at.checked_sub(1).and_then(|i| bytes.get(i))) && edge(bytes.get(end))
-    })
 }
 
 fn flag(code: String) -> String {
@@ -115,49 +241,9 @@ fn flag(code: String) -> String {
         .collect()
 }
 
-fn indicator(c: char) -> bool {
-    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
-}
-
-fn letter(c: char) -> char {
-    char::from_u32('A' as u32 + (c as u32 - 0x1F1E6)).unwrap_or('?')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_map_to_regions() {
-        for (name, code) in [
-            ("香港 01", "HK"),
-            ("HK01 IPLC", "HK"),
-            ("[SS] Hong Kong 03", "HK"),
-            ("日本 东京", "JP"),
-            ("JP-Osaka", "JP"),
-            ("狮城 2x", "SG"),
-            ("美国 洛杉矶", "US"),
-            ("US|Los Angeles", "US"),
-            ("台湾 01", "TW"),
-            ("印度尼西亚 01", "ID"),
-            ("印度 孟买", "IN"),
-            ("中国香港 01", "HK"),
-            ("China → Japan", "JP"),
-            ("回国 上海", "CN"),
-            ("UK London", "GB"),
-            ("🇰🇷 Seoul", "KR"),
-            ("Node 🇩🇪", "DE"),
-        ] {
-            assert_eq!(region(name).as_deref(), Some(code), "{name}");
-        }
-    }
-
-    #[test]
-    fn words_inside_others_are_not_regions() {
-        for name in ["PUSH relay", "Premium 01", "Best node", "Trojan", "Auto"] {
-            assert_eq!(region(name), None, "{name}");
-        }
-    }
 
     #[test]
     fn only_servers_get_flags() {
@@ -184,6 +270,78 @@ mod tests {
         );
         assert_eq!(region_flag(""), GLOBE);
         assert_eq!(region_flag("JP"), "🇯🇵");
+        assert_eq!(region_flag("TW"), "🇨🇳");
+        assert_eq!(
+            node_flag("台湾 01", Some("Shadowsocks")).as_deref(),
+            Some("🇨🇳")
+        );
+        assert_eq!(
+            node_region("台湾 01", Some("Shadowsocks")).as_deref(),
+            Some("TW")
+        );
+    }
+
+    #[test]
+    fn region_pill_labels_follow_the_locale_and_fall_back_to_the_code() {
+        let labels = &clashlite::i18n::t().groups.region_labels;
+        for (code, name) in [
+            ("", labels.other),
+            ("HK", labels.hk),
+            ("TW", labels.tw),
+            ("JP", labels.jp),
+            ("SG", labels.sg),
+            ("US", labels.us),
+            ("KR", labels.kr),
+            ("GB", labels.gb),
+            ("DE", labels.de),
+            ("FR", labels.fr),
+            ("NL", labels.nl),
+            ("AU", labels.au),
+            ("CA", labels.ca),
+            ("IN", labels.in_),
+            ("RU", labels.ru),
+            ("TR", labels.tr),
+            ("AR", labels.ar),
+            ("BR", labels.br),
+            ("MY", labels.my),
+            ("TH", labels.th),
+            ("VN", labels.vn),
+            ("PH", labels.ph),
+            ("ID", labels.id),
+            ("CH", labels.ch),
+            ("SE", labels.se),
+            ("IT", labels.it),
+            ("ES", labels.es),
+            ("PL", labels.pl),
+            ("IE", labels.ie),
+            ("AE", labels.ae),
+        ] {
+            assert_eq!(region_pill_label(code), name, "{code}");
+        }
+        assert_eq!(region_pill_label("ZZ"), "ZZ");
+    }
+
+    #[test]
+    fn metadata_search_and_continents_cover_regions() {
+        assert_eq!(region_continent("HK"), Continent::Asia);
+        assert_eq!(region_continent("DE"), Continent::Europe);
+        assert_eq!(region_continent("US"), Continent::Americas);
+        assert_eq!(region_continent("BR"), Continent::Americas);
+        assert_eq!(region_continent("AU"), Continent::Oceania);
+        assert_eq!(region_continent("ZA"), Continent::Africa);
+        assert_eq!(region_continent(""), Continent::Other);
+        assert_eq!(region_continent("ZZ"), Continent::Other);
+
+        assert!(region_matches_query("HK", "hk"));
+        assert!(region_matches_query("HK", "hong kong"));
+        assert!(region_matches_query("HK", "香港"));
+        assert!(region_matches_query("GB", "united kingdom"));
+        assert!(region_matches_query("GB", "英国"));
+        assert!(!region_matches_query("HK", "japan"));
+        assert!(region_matches_query("", "other"));
+        for code in clashlite::regions::region_codes() {
+            assert!(country_meta(code).is_some(), "missing meta for {code}");
+        }
     }
 
     #[test]
@@ -192,14 +350,11 @@ mod tests {
         assert_eq!(without_flag("东京 🇯🇵"), "东京 🇯🇵");
         assert_eq!(without_flag("🌐 Any"), "🌐 Any");
     }
-
     #[test]
     fn every_region_flag_is_in_the_bundled_font() {
         let kept = include_str!("../../assets/emoji/emoji.txt");
-        assert_eq!(regions().last().map(|r| r.0.as_str()), Some("CN"));
-        for (code, words) in regions() {
+        for code in clashlite::regions::region_codes() {
             assert_eq!(code.len(), 2, "{code}");
-            assert!(!words.is_empty(), "{code}");
             let flag = flag(code.clone());
             assert!(kept.contains(&flag), "{code}: {flag} is not in emoji.txt");
         }

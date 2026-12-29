@@ -101,13 +101,66 @@ fn hints_use_utf16_caret() {
     );
 }
 
+/// Differences listed before the rest is only counted.
+const COMPARE_SHOWN: usize = 200;
+
+/// Where an open document differs from the file it came from, one line each, with
+/// secrets left out by the diff. `Err` when either side is not a YAML document.
+pub(super) fn compare_lines(
+    source: &std::path::Path,
+    draft: &str,
+) -> std::result::Result<Vec<String>, ()> {
+    use clashlite::features::compat::yaml::{self, Limits};
+    let disk = std::fs::read_to_string(source).map_err(|_| ())?;
+    let parse = |text: &str| yaml::parse_with(text, Limits::default()).value;
+    let (Some(before), Some(after)) = (parse(&disk), parse(draft)) else {
+        return Err(());
+    };
+    let diffs = clashlite::features::compat::diff::diff_trees(
+        "edit",
+        "compare",
+        "source_changed",
+        "review",
+        &before,
+        &after,
+    );
+    let shown = |v: &serde_json::Value| {
+        let text = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "—".into(),
+            other => serde_json::to_string(other).unwrap_or_default(),
+        };
+        text.chars().take(120).collect::<String>()
+    };
+    let mut lines: Vec<String> = diffs
+        .iter()
+        .take(COMPARE_SHOWN)
+        .map(|d| format!("{}  {} → {}", d.path, shown(&d.before), shown(&d.after)))
+        .collect();
+    if diffs.len() > COMPARE_SHOWN {
+        lines.push(t().files.editor.compare_more(diffs.len() - COMPARE_SHOWN));
+    }
+    Ok(lines)
+}
+
 pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
     let saving = e.saving.get();
     let loading = e.loading.get();
     let close = move || {
-        if !e.saving.get_untracked() {
-            e.close()
+        if e.saving.get_untracked() {
+            return;
         }
+        // Esc on the question keeps the document. A changed document is never
+        // closed without asking.
+        if e.discard.get_untracked() {
+            e.discard.set(false);
+            return;
+        }
+        if e.dirty() {
+            e.discard.set(true);
+            return;
+        }
+        e.close()
     };
 
     let code = component_ref::<CodeEditor>();
@@ -135,130 +188,132 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
         }
     };
     let ed = &t().files.editor;
-    let file_name = e.file_name.get();
-    let heading_block = if file_name.is_empty() {
-        view()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(title(ed.title))
-            .child(semantic_badge(language.to_uppercase(), accent()))
-            .when(saving, |v| {
-                v.child(semantic_badge(ed.checking, warn_color()))
-            })
-    } else {
-        view()
-            .gap(px(2.))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(eyebrow_label(ed.title))
-                    .child(semantic_badge(language.to_uppercase(), accent()))
-                    .when(saving, |v| {
-                        v.child(semantic_badge(ed.checking, warn_color()))
-                    }),
-            )
-            .child(title(file_name))
-    };
     let header = view()
         .flex_row()
         .items_center()
         .gap_3()
         .flex_wrap()
+        .child(title(ed.title))
+        .child(
+            text(language.to_uppercase())
+                .text_size(px(TEXT_CAPTION))
+                .text_color(muted()),
+        )
+        .when(!loading, |v| {
+            v.child(compact(ed.fold_all, !saving, move || {
+                fold(EditorCommand::FoldAll)
+            }))
+            .child(compact(ed.unfold_all, !saving, move || {
+                fold(EditorCommand::UnfoldAll)
+            }))
+        })
+        .child(view().flex_1())
+        .when(!loading, |v| {
+            v.child(compact(ed.check, !saving, move || {
+                let mut text = e.body.get_untracked().to_string();
+                if e.crlf.get_untracked() {
+                    text = text.replace("\r\n", "\n");
+                }
+                e.check
+                    .open_draft(e.id.get_untracked(), &e.name.get_untracked(), text)
+            }))
+        })
+        .child(action(t().common.cancel, !saving, close))
+        .when(!loading, |v| {
+            v.child(primary_action(
+                if saving { ed.checking } else { ed.save },
+                ready && !saving,
+                move || {
+                    if let (Some(id), Some(original)) =
+                        (e.id.get_untracked(), e.hash.get_untracked())
+                    {
+                        let mut text = e.body.get_untracked().to_string();
+                        if e.crlf.get_untracked() {
+                            text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                        }
+                        e.saving.set(true);
+                        e.notice.set(String::new());
+                        submit(Operation::SaveLocal { id, original, text });
+                    }
+                },
+            ))
+        });
+    let conflict = e.conflict.get();
+    let compare = e.compare.get();
+    let save_as_new = ed.save_as_new;
+    let mut conflict_card = view()
+        .flex_col()
+        .gap_2()
+        .child(warning(ed.source_changed))
         .child(
             view()
                 .flex_row()
-                .items_center()
-                .gap_3()
-                .child(icon_badge(Page::Files, accent(), 36.))
-                .child(heading_block),
-        )
-        .when(!loading, |v| {
-            v.child(toolbar_tray(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(ghost_button(ed.fold_all, !saving, move || {
-                        fold(EditorCommand::FoldAll)
-                    }))
-                    .child(ghost_button(ed.unfold_all, !saving, move || {
-                        fold(EditorCommand::UnfoldAll)
-                    })),
-            ))
-        })
-        .child(view().flex_1())
-        .child(button_group(
-            [
-                Some(ghost_button(t().common.cancel, !saving, close).into_element()),
-                (!loading).then(|| {
-                    primary_action(
-                        if saving { ed.checking } else { ed.save },
-                        ready && !saving,
-                        move || {
-                            if let (Some(id), Some(original)) =
-                                (e.id.get_untracked(), e.hash.get_untracked())
-                            {
-                                let mut text = e.body.get_untracked().to_string();
-                                if e.crlf.get_untracked() {
-                                    text = text.replace("\r\n", "\n").replace('\n', "\r\n");
-                                }
-                                e.saving.set(true);
-                                e.notice.set(String::new());
-                                submit(Operation::SaveLocal { id, original, text });
+                .flex_wrap()
+                .gap_2()
+                .child(compact(
+                    if compare.is_some() {
+                        ed.compare_hide
+                    } else {
+                        ed.compare
+                    },
+                    true,
+                    move || e.compare(),
+                ))
+                .child(
+                    compact(save_as_new, ready && !saving, move || {
+                        // The document becomes a card of its own; the one it came from stays.
+                        if let (Some(id), Some(_)) = (e.id.get_untracked(), e.hash.get_untracked())
+                        {
+                            let mut text = e.body.get_untracked().to_string();
+                            if e.crlf.get_untracked() {
+                                text = text.replace("\r\n", "\n").replace('\n', "\r\n");
                             }
-                        },
-                    )
-                    .into_element()
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        ));
+                            let name: String = e.name.get_untracked().chars().take(56).collect();
+                            e.saving.set(true);
+                            e.notice.set(String::new());
+                            submit(Operation::SaveDraftAs {
+                                id,
+                                text,
+                                name: t().files.editor.save_as_name(&name),
+                            });
+                        }
+                    })
+                    .test_id("document-save-as"),
+                ),
+        );
+    conflict_card = match compare {
+        Some(Ok(lines)) if lines.is_empty() => conflict_card.child(subtle(ed.compare_none)),
+        Some(Ok(lines)) => conflict_card.child(
+            scroll()
+                .max_h(px(220.))
+                .flex_col()
+                .gap_1()
+                .children(lines.into_iter().map(subtle)),
+        ),
+        Some(Err(())) => conflict_card.child(subtle(ed.compare_unreadable)),
+        None => conflict_card,
+    };
     let body = if loading {
         view()
             .flex_1()
             .gap_3()
             .child(header)
-            .child(divider())
-            .child(metric_well(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .py(px(40.))
-                    .child(
-                        svg(nsh_core::element::ImageSrc::svg_markup(include_str!(
-                            "../../../../assets/ui/loader-circle.svg"
-                        )))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .text_color(rgb(accent()))
-                        .animate_spin(),
-                    )
-                    .child(subtle(ed.reading)),
-            ))
+            .child(subtle(ed.reading))
     } else {
         view()
             .flex_1()
             .gap_3()
             .child(header)
-            .child(divider())
             .child(
                 view()
                     .test_id("document-text")
                     .flex_1()
                     .min_h(px(100.))
-                    .rounded(px(SUBCARD_RADIUS))
-                    .border_curve(BorderCurve::Continuous)
+                    .rounded(px(CONTROL_RADIUS))
                     .border_1()
-                    .border_color(tone_rgba(alpha(0xffffff, 0x10), alpha(0x0f172a, 0x14)))
+                    .border_color(edge())
                     .overflow_hidden()
-                    .bg(rgb(tone(0x101216, 0xf8f9fb)))
+                    .bg(control())
                     .child(
                         nsh_base::editor()
                             .component_ref(&code)
@@ -269,10 +324,14 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
                             .folding(true)
                             .indent_guides(true)
                             .fold_ranges(move || ranges.get())
+                            .diagnostics(e.check.marks)
                             .auto_focus(true)
                             .read_only(saving)
                             .default_value(e.body.get_untracked())
-                            .on_change(move |v: &SharedString| e.body.set(v.clone()))
+                            .on_change(move |v: &nsh_base::editor::EditorChange| {
+                                e.body.set(v.value.clone());
+                                e.check.edited();
+                            })
                             .on_selection_change(move |all: &Vec<EditorSelection>| {
                                 if let Some(sel) = all.last() {
                                     e.cursor.set(sel.head);
@@ -281,35 +340,53 @@ pub(super) fn document(e: Editor, ready: bool) -> impl IntoElement {
                             .size_full(),
                     ),
             )
-            .when(!e.notice.get().is_empty(), |v| {
-                v.child(danger_banner(e.notice.get()))
+            .child(dynamic(move || {
+                let cursor = e.cursor.get();
+                subtle(e.body.with(|s| line_hint(s, cursor)))
+            }))
+            // A changed document is closed only after the user answered this.
+            .when(e.discard.get(), |v| {
+                v.child(card(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .test_id("document-discard-question")
+                        .child(warning(ed.discard_hint))
+                        .child(view().flex_1())
+                        .child(action(ed.keep_editing, true, move || e.discard.set(false)))
+                        .child(
+                            danger_action(ed.discard, true, move || e.close())
+                                .test_id("document-discard"),
+                        ),
+                ))
             })
-            .child(metric_well(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(view().flex_1().min_w(px(0.)).child(dynamic(move || {
-                        let cursor = e.cursor.get();
-                        text(e.body.with(|s| line_hint(s, cursor)))
-                            .tabular_nums()
-                            .number_of_lines(1)
-                            .truncate()
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(muted()))
-                    })))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(kbd_chip("Tab 2"))
-                            .child(semantic_badge(language.to_uppercase(), muted())),
-                    ),
-            ))
+            .when(conflict, |v| v.child(card(conflict_card)))
+            // The check of the draft shows its result here, not in a second dialog.
+            .when(e.check.target.get().is_some(), |v| {
+                v.child(card(
+                    view()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            text(ed.check_result)
+                                .font_weight(crate::ui::components::weight_semibold()),
+                        )
+                        .child(e.check.body()),
+                ))
+            })
+            .when(!e.notice.get().is_empty(), |v| {
+                v.child(warning(e.notice.get()))
+            })
     };
-    modal_shell(1040., Some(0.90), !saving, close, body)
+    modal_shell(
+        1040.,
+        Some(0.90),
+        !saving && !e.discard.get_untracked(),
+        close,
+        body,
+    )
 }
 #[cfg(test)]
 mod fold_tests {
@@ -336,5 +413,109 @@ mod fold_tests {
         app.wait_for("text:5").unwrap();
         app.press(t().files.editor.unfold_all).unwrap();
         app.wait_for("text:3").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_lists_changed_paths_and_leaves_secrets_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.yaml");
+        let disk = "mode: rule\nproxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 443, password: old}\n\
+            rules: ['MATCH,DIRECT']\n";
+        std::fs::write(&source, disk).unwrap();
+        let draft = "mode: global\nproxies:\n  - {name: a, type: ss, server: 1.1.1.1, port: 443, password: new}\n";
+        let lines = compare_lines(&source, draft).unwrap();
+        let line = |needle: &str| {
+            lines
+                .iter()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} missing from {lines:?}"))
+                .clone()
+        };
+        let mode = line("mode");
+        assert!(mode.contains("rule") && mode.contains("global"), "{mode}");
+        // The value of a secret field never reaches the list, on either side.
+        let secret = line("password");
+        assert!(
+            secret.contains(clashlite::features::compat::redact::REDACTED),
+            "{secret}"
+        );
+        assert!(
+            !secret.contains("old") && !secret.contains("new"),
+            "{secret}"
+        );
+        assert!(
+            line("rules").contains("MATCH,DIRECT"),
+            "a removed rule is listed"
+        );
+        assert_eq!(compare_lines(&source, disk).unwrap(), Vec::<String>::new());
+        // Nothing is guessed when a side cannot be read or parsed.
+        assert!(compare_lines(&dir.path().join("missing.yaml"), "mode: rule\n").is_err());
+        assert!(compare_lines(&source, "\tmode: [rule, {]\n").is_err());
+    }
+
+    #[test]
+    fn a_changed_document_is_closed_only_after_its_question_is_answered() {
+        #[component]
+        fn DirtyDocument() -> impl IntoElement {
+            let e = Editor::new();
+            e.id.set(Some(4));
+            e.name.set("demo".into());
+            e.hash
+                .set(Some(clashlite::subscriptions::file_hash("mode: rule\n")));
+            e.body.set(SharedString::from("mode: global\n"));
+            assert!(e.dirty());
+            // As on the page: built inside a dynamic view, shown while a document is open.
+            dynamic(move || view().when(e.hash.get().is_some(), |v| v.child(document(e, true))))
+        }
+        let config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<DirtyDocument>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("document-text").unwrap();
+        let ed = &t().files.editor;
+        app.press(t().common.cancel).unwrap();
+        app.wait_for("document-discard-question").unwrap();
+        // Keeping the document closes the question only.
+        app.press(ed.keep_editing).unwrap();
+        app.wait_for_gone(
+            "document-discard-question",
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        app.wait_for("document-text").unwrap();
+        app.press(t().common.cancel).unwrap();
+        app.wait_for("document-discard-question").unwrap();
+        app.press(ed.discard).unwrap();
+        app.wait_for_gone("document-text", std::time::Duration::from_secs(2))
+            .unwrap();
+    }
+
+    #[test]
+    fn editing_a_checked_draft_makes_its_result_stale() {
+        #[component]
+        fn StaleCheck() -> impl IntoElement {
+            let e = Editor::new();
+            // A check of a card is about the card, not the text; editing does not age it.
+            e.check.open_card(7, "demo");
+            e.check.edited();
+            assert!(!e.check.stale.get_untracked());
+            e.check
+                .open_draft(Some(7), "demo", "mode: rule\n".to_owned());
+            assert!(!e.check.stale.get_untracked());
+            e.check.marks.set(Vec::new());
+            // What the user agreed to belongs to that text; it is not carried to the next.
+            e.check.acknowledge("proxy-groups[0].interface-name");
+            assert_eq!(e.check.agreed(), ["proxy-groups[0].interface-name"]);
+            e.check.edited();
+            assert!(e.check.stale.get_untracked());
+            assert!(e.check.agreed().is_empty());
+            text("stale")
+        }
+        let config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<StaleCheck>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("stale").unwrap();
     }
 }

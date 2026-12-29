@@ -1,8 +1,8 @@
 use super::*;
 mod custom;
 mod home;
-mod library;
-mod links;
+pub(in crate::ui) mod library;
+pub(in crate::ui) mod links;
 pub(crate) mod logs;
 mod probes;
 mod rules;
@@ -12,9 +12,8 @@ pub(super) use custom::CustomForm;
 pub(super) use home::home;
 #[cfg(test)]
 pub(super) use home::system_proxy_status;
-pub(super) use library::{Editor, age, card_nodes_summary, files, profile_columns, usage_line};
+pub(super) use library::{Editor, age, files, profile_columns, usage_line};
 pub(super) use links::links;
-pub(super) use logs::logs;
 pub(super) use probes::{Checks, SITES, site_columns, tests};
 pub(super) use rules::rules;
 pub(super) use settings::settings;
@@ -37,51 +36,63 @@ impl Filter {
     fn search(self, hint: &'static str) -> impl IntoElement {
         search_field(self.query, self.page, hint)
     }
+    pub(in crate::ui) fn clear(self) {
+        self.query.set(String::new());
+    }
 }
 pub(super) fn title(t: impl Into<String>) -> impl IntoElement {
     text(t.into())
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(crate::ui::components::weight_semibold())
         .text_size(px(TEXT_TITLE))
-        .letter_spacing(px(-0.2))
-        .text_color(rgb(ink()))
 }
 pub(super) fn subtle(t: impl Into<String>) -> impl IntoElement {
-    text(t.into())
-        .text_color(rgb(muted()))
-        .text_size(px(TEXT_SMALL))
+    text(t.into()).text_color(muted()).text_size(px(TEXT_SMALL))
 }
 fn warning(t: impl Into<String>) -> impl IntoElement {
-    text(t.into()).text_color(rgb(danger_color()))
+    text(t.into()).text_color(danger_color())
 }
 fn empty(page: Signal<Page>, msg: &'static str) -> impl IntoElement {
     let missing = session::status().yaml.is_empty();
-    let label = if missing {
-        t().common.import_subscription
-    } else {
-        t().common.back_home
-    };
-    let press = move || navigate(page, if missing { Page::Files } else { Page::Home });
-    let btn = if missing {
-        primary_action(label, true, press)
-    } else {
-        action(label, true, press)
-    };
-    hero_card(
-        Some(accent()),
+    card(
         view()
             .flex_row()
             .gap_3()
             .items_center()
-            .child(icon_badge(
-                if missing { Page::Files } else { Page::Home },
-                accent(),
-                ICON_BADGE_SIZE,
-            ))
+            .child(view().text_color(muted()).child(glyph(if missing {
+                Page::Files
+            } else {
+                Page::Home
+            })))
             .child(view().flex_1().child(subtle(msg)))
-            .child(btn),
+            .child(action(
+                if missing {
+                    t().common.import_subscription
+                } else {
+                    t().common.back_home
+                },
+                true,
+                move || navigate(page, if missing { Page::Files } else { Page::Home }),
+            )),
     )
 }
-pub(super) fn latency(ms: u64) -> u32 {
+/// A centered icon and message for a list or table with nothing in it.
+fn blank_state(icon: Page, msg: impl Into<String>) -> View {
+    view()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .py(px(40.))
+        .px_4()
+        .child(view().text_color(muted()).child(glyph(icon)))
+        .child(
+            text(msg.into())
+                .text_center()
+                .max_w(px(360.))
+                .text_size(px(TEXT_SMALL))
+                .text_color(muted()),
+        )
+}
+pub(super) fn latency(ms: u64) -> AdaptiveColor {
     match ms {
         1..=99 => mint(),
         100..=299 => accent(),
@@ -97,21 +108,18 @@ pub(super) fn bytes(n: u64) -> String {
         _ => format!("{:.2} GiB", n as f64 / 1073741824.),
     }
 }
-mod groups;
+pub(in crate::ui) mod groups;
 use groups::options_bar;
-pub(super) use groups::{mode_bar_wide, proxies};
+pub(super) use groups::{mode_bar_wide, node_columns, node_rows, proxies};
 
 fn popup(content: impl IntoElement, close: impl Fn() + Copy + 'static) -> impl IntoElement {
-    modal_shell(
-        580.,
-        None,
-        true,
-        close,
-        view()
-            .gap_3()
-            .child(scroll().child(content))
-            .child(dialog_footer(vec![
-                action(t().common.close, true, close).into_element(),
-            ])),
-    )
+    popup_sized(580., content, close)
+}
+
+fn popup_sized(
+    max_width: f32,
+    content: impl IntoElement,
+    close: impl Fn() + Copy + 'static,
+) -> impl IntoElement {
+    modal_shell(max_width, None, true, close, scroll().child(content))
 }

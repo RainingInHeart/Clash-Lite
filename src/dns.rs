@@ -7,13 +7,26 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 const MAX_SERVERS: usize = 8;
 const MAX_POLICIES: usize = 64;
-const FAKE_IP_FILTER: [&str; 6] = [
+pub(crate) const FAKE_IP_FILTER: [&str; 19] = [
     "*.lan",
+    "*.local",
     "+.local",
     "+.home.arpa",
     "+.msftconnecttest.com",
     "+.msftncsi.com",
+    "captive.apple.com",
+    "connectivitycheck.gstatic.com",
+    "+.push.apple.com",
     "time.*.com",
+    "time.*.gov",
+    "time.*.edu.cn",
+    "time.apple.com",
+    "ntp.*.com",
+    "+.pool.ntp.org",
+    "localhost.ptlogin2.qq.com",
+    "+.weixin.qq.com",
+    "stun.*.*",
+    "stun.*.*.*",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,11 +37,14 @@ pub struct Settings {
     pub fallback: Vec<String>,
     pub policy: Vec<(String, Vec<String>)>,
     pub fake_ip: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fake_ip_filter: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<serde_json::Value>,
 }
 
-/// Fake-IP is only offered where it has been verified together with TUN. A value
-/// restored from another platform's backup must not take effect without a switch.
-pub(crate) const FAKE_IP_SUPPORTED: bool = cfg!(windows);
+/// Fake-IP is supported alongside TUN across Windows, macOS, and Linux.
+pub const FAKE_IP_SUPPORTED: bool = true;
 
 impl Settings {
     /// The part of the settings that reaches the core configuration.
@@ -126,10 +142,150 @@ pub fn format_policy(policy: &[(String, Vec<String>)]) -> String {
         .join("; ")
 }
 
+/// Splits Fake-IP filter patterns on commas, semicolons and whitespace.
+pub fn parse_filter(text: &str) -> Result<Vec<String>> {
+    let items: Vec<String> = text
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if items.len() > MAX_POLICIES || !items.iter().all(|s| valid_pattern(s)) {
+        return Err(t().dns.invalid_filter);
+    }
+    Ok(items)
+}
+
+pub fn format_filter(items: &[String]) -> String {
+    items.join(", ")
+}
+
+fn json_string_list(value: &serde_json::Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Converts a JSON subtree into the equivalent YAML value without going
+/// through serde's serializer/deserializer machinery or cloning the source.
+fn json_to_yaml(value: &serde_json::Value) -> Value {
+    match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        // Stored representation decides the YAML number kind, mirroring what
+        // serializing the JSON number into a YAML value would produce.
+        serde_json::Value::Number(n) => {
+            if n.is_f64() {
+                Value::from(n.as_f64().unwrap_or(0.0))
+            } else if n.is_u64() {
+                Value::from(n.as_u64().unwrap_or(0))
+            } else {
+                Value::from(n.as_i64().unwrap_or(0))
+            }
+        }
+        serde_json::Value::String(s) => Value::String(s.clone()),
+        serde_json::Value::Array(items) => {
+            Value::Sequence(items.iter().map(json_to_yaml).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_yaml::Mapping::new();
+            for (key, field) in map {
+                out.insert(key.clone().into(), json_to_yaml(field));
+            }
+            Value::Mapping(out)
+        }
+    }
+}
+
 impl Settings {
+    // Ordinary DNS edits must invalidate the corresponding advanced preview
+    // while retaining unrelated routing settings.
+    pub(crate) fn sync_advanced(&mut self) {
+        let Some(settings) = self.advanced.as_mut() else {
+            return;
+        };
+        let strings = |items: &[String]| {
+            serde_json::Value::Array(
+                items
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            )
+        };
+        let dns = &mut settings["dns"];
+        dns["nameserver"] = strings(&self.nameserver);
+        dns["fallback"] = strings(&self.fallback);
+        dns["policy"] = serde_json::Value::Array(
+            self.policy
+                .iter()
+                .map(|(pattern, servers)| {
+                    let mut row = serde_json::Map::new();
+                    row.insert(
+                        "pattern".to_owned(),
+                        serde_json::Value::String(pattern.clone()),
+                    );
+                    row.insert("servers".to_owned(), strings(servers));
+                    serde_json::Value::Object(row)
+                })
+                .collect(),
+        );
+        dns["enhanced_mode"] = if self.fake_ip {
+            "fake-ip"
+        } else {
+            "redir-host"
+        }
+        .into();
+        dns["fake_ip_filter"] = if self.fake_ip_filter.is_empty() {
+            serde_json::Value::Array(
+                FAKE_IP_FILTER
+                    .iter()
+                    .map(|s| serde_json::Value::String((*s).to_owned()))
+                    .collect(),
+            )
+        } else {
+            strings(&self.fake_ip_filter)
+        };
+    }
+
+    pub(crate) fn from_advanced(settings: serde_json::Value) -> Option<Self> {
+        crate::features::network::native_tree(&settings)?;
+        let dns = &settings["dns"];
+        let policy = dns["policy"]
+            .as_array()?
+            .iter()
+            .map(|row| {
+                Some((
+                    row["pattern"].as_str()?.to_owned(),
+                    json_string_list(&row["servers"])?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let fake_ip_filter: Vec<String> =
+            json_string_list(&dns["fake_ip_filter"]).unwrap_or_default();
+        let value = Self {
+            custom: true,
+            nameserver: json_string_list(&dns["nameserver"])?,
+            fallback: json_string_list(&dns["fallback"])?,
+            policy,
+            fake_ip: dns["enhanced_mode"] == "fake-ip",
+            fake_ip_filter,
+            advanced: Some(settings),
+        };
+        value.validate().ok()?;
+        Some(value)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.custom {
             return Ok(());
+        }
+        if self
+            .advanced
+            .as_ref()
+            .is_some_and(|s| crate::features::network::native_tree(s).is_none())
+        {
+            return Err(t().dns.invalid_server);
         }
         if self.nameserver.is_empty() {
             return Err(t().dns.needs_nameserver);
@@ -149,6 +305,11 @@ impl Settings {
         {
             return Err(t().dns.invalid_policy);
         }
+        if self.fake_ip_filter.len() > MAX_POLICIES
+            || !self.fake_ip_filter.iter().all(|p| valid_pattern(p))
+        {
+            return Err(t().dns.invalid_filter);
+        }
         Ok(())
     }
 
@@ -158,11 +319,16 @@ impl Settings {
         if !self.custom {
             return;
         }
+        // Moved out of the profile DNS section, which is replaced wholesale
+        // by the built mapping at the end of this function.
         let mut policy = v
-            .get("dns")
-            .and_then(|d| d.get("nameserver-policy"))
-            .and_then(Value::as_mapping)
-            .cloned()
+            .get_mut("dns")
+            .and_then(Value::as_mapping_mut)
+            .and_then(|m| m.remove("nameserver-policy"))
+            .and_then(|p| match p {
+                Value::Mapping(m) => Some(m),
+                _ => None,
+            })
             .unwrap_or_default();
         for (pattern, servers) in &self.policy {
             policy.insert(
@@ -185,7 +351,7 @@ impl Settings {
                 .chain(self.policy.iter().flat_map(|(_, s)| s))
         };
         if all().any(|s| needs_bootstrap(s)) {
-            dns["default-nameserver"] = list(&["system".to_owned()]);
+            dns["default-nameserver"] = Value::Sequence(vec!["system".into()]);
         }
         if !policy.is_empty() {
             dns["nameserver-policy"] = Value::Mapping(policy);
@@ -193,10 +359,51 @@ impl Settings {
         if self.fake_ip && FAKE_IP_SUPPORTED {
             dns["enhanced-mode"] = "fake-ip".into();
             dns["fake-ip-range"] = "198.18.0.1/16".into();
-            dns["fake-ip-filter"] = Value::Sequence(FAKE_IP_FILTER.map(Into::into).into());
+            dns["fake-ip-filter"] = if self.fake_ip_filter.is_empty() {
+                Value::Sequence(FAKE_IP_FILTER.map(Into::into).into())
+            } else {
+                list(&self.fake_ip_filter)
+            };
+        } else if !self.fake_ip
+            && self
+                .advanced
+                .as_ref()
+                .and_then(|s| s["dns"]["enhanced_mode"].as_str())
+                == Some("redir-host")
+        {
+            dns["enhanced-mode"] = "redir-host".into();
+        }
+        v["tun"]["dns-hijack"] = Value::Sequence(vec!["any:53".into()]);
+        if let Some(tree) = self
+            .advanced
+            .as_ref()
+            .and_then(crate::features::network::native_tree)
+        {
+            for key in [
+                "default-nameserver",
+                "proxy-server-nameserver",
+                "direct-nameserver",
+                "respect-rules",
+                "fallback-filter",
+                "fake-ip-filter",
+                "fake-ip-range",
+            ] {
+                if !(self.fake_ip && FAKE_IP_SUPPORTED) && key.starts_with("fake-ip") {
+                    continue;
+                }
+                let field = &tree["dns"][key];
+                if !field.is_null() && !field.as_array().is_some_and(Vec::is_empty) {
+                    dns[key] = json_to_yaml(field);
+                }
+            }
+            v["tun"] = json_to_yaml(&tree["tun"]);
+            v["tun"]["enable"] = false.into();
+            if let Some(ipv6) = tree["ipv6"].as_bool() {
+                v["ipv6"] = ipv6.into();
+                dns["ipv6"] = ipv6.into();
+            }
         }
         v["dns"] = dns;
-        v["tun"]["dns-hijack"] = Value::Sequence(vec!["any:53".into()]);
     }
 }
 
@@ -246,6 +453,8 @@ mod tests {
             fallback: vec!["1.0.0.1".into()],
             policy: vec![("+.corp.test".into(), vec!["192.0.2.5".into()])],
             fake_ip: true,
+            fake_ip_filter: Vec::new(),
+            advanced: None,
         };
         s.validate().unwrap();
         s.apply(&mut v);
@@ -268,5 +477,54 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn advanced_dns_writes_redir_host_and_explicit_ipv6_true() {
+        let mut v: Value = serde_yaml::from_str(
+            "ipv6: false\ndns: {enable: true, enhanced-mode: fake-ip, ipv6: false, nameserver: [system]}",
+        )
+        .unwrap();
+        let advanced = serde_json::json!({
+            "ipv6": true,
+            "dns": {
+                "enhanced_mode": "redir-host",
+                "nameserver": ["223.5.5.5"],
+                "fallback": ["1.1.1.1"],
+                "default_nameserver": ["223.5.5.5"],
+                "proxy_server_nameserver": [],
+                "direct_nameserver": [],
+                "respect_rules": false,
+                "policy": [],
+                "fallback_filter": {
+                    "geoip": true,
+                    "geoip_code": "CN",
+                    "ipcidr": [],
+                    "domain": []
+                },
+                "fake_ip_range": "198.18.0.1/16",
+                "fake_ip_filter": ["*.lan"]
+            },
+            "tun": {
+                "stack": "mixed",
+                "mtu": 1500,
+                "auto_route": true,
+                "auto_detect_interface": true,
+                "interface": "auto",
+                "strict_route": true,
+                "dns_hijack": ["any:53"],
+                "route_exclude_address": [],
+                "ipv6_route": false,
+                "device": "ClashLite"
+            }
+        });
+        let s = Settings::from_advanced(advanced).expect("valid advanced settings");
+        assert!(!s.fake_ip);
+        s.apply(&mut v);
+        assert_eq!(v["dns"]["enhanced-mode"], "redir-host");
+        assert_eq!(v["ipv6"], true);
+        assert_eq!(v["dns"]["ipv6"], true);
+        assert!(v["dns"].get("fake-ip-range").is_none());
+        assert!(v["dns"].get("fake-ip-filter").is_none());
     }
 }

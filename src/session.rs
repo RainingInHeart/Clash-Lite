@@ -6,10 +6,55 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
     },
 };
+
+#[derive(Default)]
+pub struct RuleList {
+    pub items: Vec<crate::routing::Rule>,
+    pub processes: std::collections::HashSet<String>,
+}
+
+impl RuleList {
+    pub fn new(items: Vec<crate::routing::Rule>) -> Self {
+        let processes = items
+            .iter()
+            .filter_map(|rule| rule.process())
+            .map(str::to_lowercase)
+            .collect();
+        Self { items, processes }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[repr(u8)]
+pub enum ToastLevel {
+    Working = 0,
+    Info = 1,
+    Success = 2,
+    Warn = 3,
+    Error = 4,
+}
+
+impl ToastLevel {
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Working,
+            2 => Self::Success,
+            3 => Self::Warn,
+            4 => Self::Error,
+            _ => Self::Info,
+        }
+    }
+}
 
 struct State {
     page: crate::preferences::Page,
@@ -18,14 +63,18 @@ struct State {
     // UI readers share these snapshots. Updates mutate only while no reader
     // holds a clone, or copy once per update rather than once per read.
     status: Arc<Status>,
+    toast: Option<(ToastLevel, String)>,
+    // Counts the manual library operations the service finished, seen before the UI
+    // coalesces their snapshots. A caller compares it with what it saw when submitting.
+    library_results: u64,
     groups: Option<Arc<Snapshot>>,
     providers: Option<Arc<Vec<crate::proxy::Provider>>>,
     providers_requested: bool,
     provider_busy: Option<String>,
-    rules: Arc<Vec<crate::routing::Rule>>,
+    rules: Arc<RuleList>,
     route_targets: Arc<Vec<(String, bool)>>,
     error: Option<String>,
-    events: Arc<std::collections::VecDeque<(u64, &'static str, String)>>,
+    events: Arc<std::collections::VecDeque<(u64, String, String)>>,
     core_logs: Arc<std::collections::VecDeque<crate::logs::Entry>>,
     quiet: u8,
     last: Option<std::time::Instant>,
@@ -46,6 +95,8 @@ fn state() -> &'static Mutex<State> {
             tx: None,
             pending: Vec::new(),
             status: Arc::default(),
+            toast: None,
+            library_results: 0,
             groups: None,
             providers: None,
             providers_requested: false,
@@ -71,10 +122,98 @@ fn state() -> &'static Mutex<State> {
 static SHOW: AtomicBool = AtomicBool::new(false);
 static START_OPEN: AtomicBool = AtomicBool::new(true);
 static QUIT: AtomicBool = AtomicBool::new(false);
+static LOCAL_QUIT: AtomicBool = AtomicBool::new(false);
+static RUN_CHECKS: AtomicBool = AtomicBool::new(false);
+static HELPER: AtomicBool = AtomicBool::new(false);
+// Per-channel revisions for the macOS agent IPC. Each bump site is the
+// mutation that owns the channel, so the agent sends only what changed
+// (traffic-only samples bump just RATE, never the full status).
+static CH_STATUS: AtomicU64 = AtomicU64::new(0);
+static CH_RATE: AtomicU64 = AtomicU64::new(0);
+static CH_GROUPS: AtomicU64 = AtomicU64::new(0);
+static CH_PROVIDERS: AtomicU64 = AtomicU64::new(0);
+static CH_RULES: AtomicU64 = AtomicU64::new(0);
+static CH_LOGS: AtomicU64 = AtomicU64::new(0);
+static CH_FLOWS: AtomicU64 = AtomicU64::new(0);
+static CH_FEATURES: AtomicU64 = AtomicU64::new(0);
+
+/// Per-channel revision for the macOS agent IPC. The payload stays
+/// private so only `from_atomic`, `Default` (the counters' initial
+/// value), and `NEVER_SENT` mint one; a bare `u64` cannot be passed
+/// where a channel revision is expected, or vice versa.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChannelRev(u64);
+
+#[cfg(target_os = "macos")]
+impl ChannelRev {
+    /// Sentinel initial state differing from every counter value a
+    /// fresh connection can observe, so the first sync always sends.
+    pub(crate) const NEVER_SENT: Self = Self(u64::MAX);
+
+    pub(crate) fn from_atomic(counter: &AtomicU64) -> Self {
+        Self(counter.load(Ordering::Acquire))
+    }
+
+    pub(crate) const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChannelRevs {
+    pub status: ChannelRev,
+    pub rate: ChannelRev,
+    pub groups: ChannelRev,
+    pub providers: ChannelRev,
+    pub rules: ChannelRev,
+    pub logs: ChannelRev,
+    pub flows: ChannelRev,
+    pub features: ChannelRev,
+}
+
+#[cfg(target_os = "macos")]
+impl ChannelRevs {
+    /// Sentinel initial state: every channel differs, so a fresh
+    /// connection receives a full first sync.
+    pub(crate) fn never_sent() -> Self {
+        Self {
+            status: ChannelRev::NEVER_SENT,
+            rate: ChannelRev::NEVER_SENT,
+            groups: ChannelRev::NEVER_SENT,
+            providers: ChannelRev::NEVER_SENT,
+            rules: ChannelRev::NEVER_SENT,
+            logs: ChannelRev::NEVER_SENT,
+            flows: ChannelRev::NEVER_SENT,
+            features: ChannelRev::NEVER_SENT,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn channel_revisions() -> ChannelRevs {
+    ChannelRevs {
+        status: ChannelRev::from_atomic(&CH_STATUS),
+        rate: ChannelRev::from_atomic(&CH_RATE),
+        groups: ChannelRev::from_atomic(&CH_GROUPS),
+        providers: ChannelRev::from_atomic(&CH_PROVIDERS),
+        rules: ChannelRev::from_atomic(&CH_RULES),
+        logs: ChannelRev::from_atomic(&CH_LOGS),
+        flows: ChannelRev::from_atomic(&CH_FLOWS),
+        features: ChannelRev::from_atomic(&CH_FEATURES),
+    }
+}
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::AcqRel);
+}
+static SHOW_PAGE: Mutex<Option<crate::preferences::Page>> = Mutex::new(None);
 static WAKE: OnceLock<async_channel::Sender<()>> = OnceLock::new();
 static WAKE_RX: Mutex<Option<async_channel::Receiver<()>>> = Mutex::new(None);
 
-pub(crate) fn install(dir: PathBuf, local_once: bool, open_window: bool) {
+pub fn install(dir: PathBuf, local_once: bool, open_window: bool) {
+    HELPER.store(false, Ordering::Release);
     let (tx, rx) = async_channel::bounded(32);
     WAKE.set(tx).expect("session wake");
     let mut state = state().lock().expect("session");
@@ -84,15 +223,41 @@ pub(crate) fn install(dir: PathBuf, local_once: bool, open_window: bool) {
     *WAKE_RX.lock().expect("wake") = Some(rx);
 }
 
-pub(crate) fn start_open() -> bool {
+#[cfg(target_os = "macos")]
+pub fn install_helper(
+    dir: PathBuf,
+    local_once: bool,
+    open_window: bool,
+    page: crate::preferences::Page,
+) {
+    install(dir, local_once, open_window);
+    HELPER.store(true, Ordering::Release);
+    *SHOW_PAGE.lock().expect("show page") = Some(page);
+}
+
+pub fn is_helper() -> bool {
+    HELPER.load(Ordering::Acquire)
+}
+
+/// The visibility the agent reports to the service layer: whether a
+/// window is attached and which page it shows.
+#[cfg(target_os = "macos")]
+pub(crate) fn remote_visible_page() -> (bool, crate::preferences::Page) {
+    (
+        VISIBLE.load(Ordering::Relaxed),
+        state().lock().expect("session").page,
+    )
+}
+
+pub fn start_open() -> bool {
     START_OPEN.load(Ordering::Relaxed)
 }
 
-pub(crate) fn take_wake() -> async_channel::Receiver<()> {
+pub fn take_wake() -> async_channel::Receiver<()> {
     WAKE_RX.lock().expect("wake").take().expect("session wake")
 }
 
-pub(crate) fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     state().lock().expect("session").dir.clone()
 }
 
@@ -100,44 +265,54 @@ fn wake_sender() -> &'static async_channel::Sender<()> {
     WAKE.get().expect("session wake")
 }
 
+pub type TrafficSamples = Arc<std::collections::VecDeque<(u64, u64)>>;
+
 static FLOWS_DIRTY: AtomicBool = AtomicBool::new(false);
-pub(crate) fn take_flow_change() -> bool {
+pub fn take_flow_change() -> bool {
     FLOWS_DIRTY.swap(false, Ordering::AcqRel)
 }
-pub(crate) fn rate() -> Option<crate::core::Rate> {
+pub fn rate() -> Option<crate::core::Rate> {
     state().lock().unwrap().status.rate
 }
 // Keep subscription cards, settings and update notes out of the per-second UI path.
-pub(crate) struct HomeTraffic {
+pub struct HomeTraffic {
     pub rate: Option<crate::core::Rate>,
-    pub samples: std::collections::VecDeque<(u64, u64)>,
+    pub samples: TrafficSamples,
     pub traffic: Arc<crate::traffic::Summary>,
 }
 
-pub(crate) fn home_traffic() -> HomeTraffic {
+pub fn home_traffic() -> HomeTraffic {
     let state = state().lock().expect("session");
     let s = &state.status;
     HomeTraffic {
         rate: s.rate,
-        samples: s.samples.clone(),
+        samples: Arc::clone(&s.samples),
         traffic: s.traffic.clone(),
     }
 }
 
 static HOME_DIRTY: AtomicBool = AtomicBool::new(false);
-pub(crate) fn take_home_sample() -> bool {
+pub fn take_home_sample() -> bool {
     HOME_DIRTY.swap(false, Ordering::AcqRel)
 }
 static SHELL_DIRTY: AtomicBool = AtomicBool::new(true);
-pub(crate) fn take_shell_change() -> bool {
+pub fn take_shell_change() -> bool {
     SHELL_DIRTY.swap(false, Ordering::AcqRel)
 }
-pub(crate) fn poke() {
+pub fn poke() {
     SHELL_DIRTY.store(true, Ordering::Release);
-    let _ = wake_sender().try_send(());
+    // Any non-traffic mutation may carry feature-state changes, so the
+    // features channel resyncs with it. Traffic-only updates bypass
+    // poke() and bump just the rate channel.
+    bump(&CH_FEATURES);
+    // Mutation helpers are also exercised by isolated feature tests before a runtime is
+    // bound; waking is best-effort and must not turn a successful save into a panic.
+    if let Some(sender) = WAKE.get() {
+        let _ = sender.try_send(());
+    }
 }
 
-pub(crate) fn bind_commands(tx: Sender<Message>) {
+pub fn bind_commands(tx: Sender<Message>) {
     let mut state = state().lock().expect("session");
     let pending = std::mem::take(&mut state.pending);
     state.tx = Some(tx.clone());
@@ -147,8 +322,16 @@ pub(crate) fn bind_commands(tx: Sender<Message>) {
     }
 }
 
-pub(crate) fn send(msg: Message) {
+pub fn send(msg: Message) {
     let mut state = state().lock().expect("session");
+    if HELPER.load(Ordering::Acquire) {
+        drop(state);
+        // HELPER is only set by the macOS helper process; the module does
+        // not exist on other platforms.
+        #[cfg(target_os = "macos")]
+        crate::mac_lite::client_message(msg);
+        return;
+    }
     if let Some(tx) = state.tx.clone() {
         drop(state);
         let _ = tx.send(msg);
@@ -157,11 +340,143 @@ pub(crate) fn send(msg: Message) {
     }
 }
 
-pub(crate) fn set_page(page: crate::preferences::Page) {
-    state().lock().expect("session").page = page;
+pub fn set_page(page: crate::preferences::Page) {
+    use crate::preferences::Page;
+    let mut state = state().lock().expect("session");
+    state.page = page;
+    // Helper-only: page-scoped snapshots mirror agent state and resync on
+    // re-entry (see set_remote_visibility), so holding them on other pages
+    // only keeps their heap alive. The agent process keeps its copies for
+    // the tray and service decisions.
+    if !HELPER.load(Ordering::Acquire) {
+        return;
+    }
+    if page != Page::Links {
+        state.flows = Arc::default();
+        state.flow_error = None;
+        state.last = None;
+    }
+    if !matches!(page, Page::Logs | Page::Test) {
+        state.events = Arc::default();
+        state.core_logs = Arc::default();
+    }
+    // Only flows and logs are dropped on page switch; rules stay cached
+    // until the window closes (see release_ui_caches) so switching back
+    // to Rules or Files does not trigger a full IPC resync.
+    if page != Page::Proxy {
+        state.providers = None;
+        state.providers_requested = false;
+    }
 }
-pub(crate) static INITIALIZED: AtomicBool = AtomicBool::new(false);
-pub(crate) fn note_status(status: Status) {
+
+impl State {
+    fn release_ui_caches(&mut self) {
+        PAUSED.store(false, Ordering::Relaxed);
+        self.flows = Arc::default();
+        self.flow_error = None;
+        self.last = None;
+        self.quiet = 0;
+        self.rules = Arc::default();
+        self.route_targets = Arc::default();
+        self.providers = None;
+        self.providers_requested = false;
+    }
+}
+
+/// Drops UI-only snapshots once the window closes so idle/tray mode does not
+/// retain connection lists, parsed rules, or provider lists.
+pub fn release_ui_caches() {
+    state().lock().expect("session").release_ui_caches();
+}
+pub static INITIALIZED: AtomicBool = AtomicBool::new(false);
+pub fn take_toast() -> Option<String> {
+    state()
+        .lock()
+        .expect("session")
+        .toast
+        .take()
+        .map(|(_, s)| s)
+}
+
+pub fn take_toast_event() -> Option<(ToastLevel, String)> {
+    state().lock().expect("session").toast.take()
+}
+
+/// How many manual library operations have finished so far.
+pub fn library_results() -> u64 {
+    state().lock().expect("session").library_results
+}
+
+// Capture completions before the UI coalesces busy and finished snapshots.
+fn completion_event<'a>(old: &Status, new: &'a Status) -> Option<(ToastLevel, &'a str)> {
+    if let Some(msg) = new.notice.as_deref() {
+        return Some((ToastLevel::Info, msg));
+    }
+    if !new.library.busy
+        && !new.library.automatic
+        && (old.library.busy || old.library.result != new.library.result)
+        && let Some(result) = &new.library.result
+    {
+        return Some(match result {
+            Ok(msg) => {
+                let partial = new
+                    .library
+                    .updates
+                    .as_ref()
+                    .is_some_and(|u| !u.failed.is_empty());
+                let level = if partial {
+                    ToastLevel::Warn
+                } else {
+                    ToastLevel::Success
+                };
+                (level, msg.as_str())
+            }
+            Err(msg) => (ToastLevel::Error, msg.as_str()),
+        });
+    }
+    if !new.geo.busy
+        && new.geo.result != old.geo.result
+        && let Some(result) = &new.geo.result
+    {
+        return Some(match result {
+            Ok(msg) => (ToastLevel::Success, msg.as_str()),
+            Err(msg) => (ToastLevel::Error, msg.as_str()),
+        });
+    }
+    // Global errors are events on transition, not page content. Explicit
+    // operation notices above take priority over accompanying error fields.
+    if new.network_error != old.network_error
+        && let Some(msg) = new.network_error.as_deref()
+    {
+        return Some((ToastLevel::Error, msg));
+    }
+    if new.error != old.error
+        && let Some(msg) = new.error.as_deref()
+    {
+        return Some((ToastLevel::Error, msg));
+    }
+    let report = &new.bandwidth;
+    (!report.running
+        && !report.message.is_empty()
+        && (old.bandwidth.running || old.bandwidth.message != report.message))
+        .then_some((ToastLevel::Info, report.message.as_str()))
+}
+
+#[cfg(test)]
+fn completion<'a>(old: &Status, new: &'a Status) -> Option<&'a str> {
+    completion_event(old, new).map(|(_, msg)| msg)
+}
+
+/// Whether a published status finishes a library operation. Unlike `completion` this
+/// also counts automatic results and results nobody is shown, so a caller can tell
+/// its own operation's answer from an older one.
+fn finished_library_operation(old: &Status, new: &Status) -> bool {
+    !new.library.busy
+        && new.library.result.is_some()
+        && (old.library.busy || old.library.result != new.library.result)
+}
+
+pub fn note_status(mut status: Status) {
     let mut state = state().lock().expect("session");
     use crate::preferences::Page;
     let changed =
@@ -177,9 +492,13 @@ pub(crate) fn note_status(status: Status) {
         state.quiet = 0;
         state.flow_error = None;
         state.error = None;
+        bump(&CH_GROUPS);
+        bump(&CH_PROVIDERS);
+        bump(&CH_FLOWS);
         if changed {
             state.rules = Arc::default();
             state.route_targets = Arc::default();
+            bump(&CH_RULES);
         }
     }
     if state.status.phase != status.phase || status.network != state.status.network {
@@ -195,10 +514,16 @@ pub(crate) fn note_status(status: Status) {
     {
         state.log("WARN", e.clone());
     }
-    if status.notice != state.status.notice
-        && let Some(n) = &status.notice
-    {
-        state.log("INFO", n.clone());
+    let toast = completion_event(&state.status, &status).map(|(lvl, msg)| (lvl, msg.to_owned()));
+    let notify = toast.is_some() && VISIBLE.load(Ordering::Relaxed);
+    if notify {
+        state.toast = toast;
+    }
+    if finished_library_operation(&state.status, &status) {
+        state.library_results = state.library_results.wrapping_add(1);
+    }
+    if let Some(n) = status.notice.take() {
+        state.log("INFO", n);
     }
     if status.save_failed && !state.status.save_failed {
         state.log("ERROR", crate::i18n::t().common.save_failed.into());
@@ -215,6 +540,21 @@ pub(crate) fn note_status(status: Status) {
         && !status.bandwidth.message.is_empty()
     {
         state.log("INFO", status.bandwidth.message.clone());
+    }
+    // Each failed repair step is logged on its own so the record outlives the toast.
+    if status.repair != state.status.repair
+        && let Some(report) = &status.repair
+    {
+        for step in report.steps.iter().filter(|s| s.result.is_err()) {
+            state.log(
+                "ERROR",
+                format!(
+                    "{}: {}",
+                    step.step.label(),
+                    step.result.as_ref().err().map_or("", String::as_str)
+                ),
+            );
+        }
     }
     if VISIBLE.load(Ordering::Relaxed)
         && let Some(tx) = &state.tx
@@ -235,7 +575,10 @@ pub(crate) fn note_status(status: Status) {
             let _ = tx.send(Message::Connections(0));
         }
     }
-    if state.awaiting_profile && !status.yaml.is_empty() {
+    if state.awaiting_profile
+        && !status.yaml.is_empty()
+        && (status.available || !status.prefs.startup_running || status.phase != Phase::Idle)
+    {
         state.awaiting_profile = false;
         if status.phase == Phase::Idle && status.available && status.prefs.startup_running {
             let action = if state.local_once {
@@ -272,70 +615,70 @@ pub(crate) fn note_status(status: Status) {
     }
     // A sample updates the live widgets without rebuilding the page or its editors.
     let initial = !INITIALIZED.swap(true, Ordering::Release);
-    if !initial && !SHOW.load(Ordering::Relaxed) {
+    if !initial && !notify && !SHOW.load(Ordering::Relaxed) {
         let rate_changed = status.rate != state.status.rate;
         if state.status.same_without_live_samples(&status) {
             let visible = VISIBLE.load(Ordering::Relaxed);
-            let home = visible && state.page == Page::Home;
+            let live = visible && (state.page == Page::Home || rate_changed);
             state.status = Arc::new(status);
-            if home {
+            if live {
                 HOME_DIRTY.store(true, Ordering::Release);
             }
-            let links = visible && state.page == Page::Links && !PAUSED.load(Ordering::Relaxed);
-            if home || (rate_changed && (links || TRAY_SPEED.load(Ordering::Relaxed))) {
+            if live || (rate_changed && TRAY_SPEED.load(Ordering::Relaxed)) {
                 let _ = wake_sender().try_send(());
             }
+            bump(&CH_RATE);
             return;
         }
     }
     state.status = Arc::new(status);
+    bump(&CH_STATUS);
     poke();
 }
 
-pub(crate) static TRAY_SPEED: AtomicBool = AtomicBool::new(false);
-pub(crate) static PAUSED: AtomicBool = AtomicBool::new(false);
-pub(crate) static VISIBLE: AtomicBool = AtomicBool::new(false);
+pub static TRAY_SPEED: AtomicBool = AtomicBool::new(false);
+pub static PAUSED: AtomicBool = AtomicBool::new(false);
+pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 impl State {
     fn log(&mut self, level: &'static str, msg: String) {
         let events = Arc::make_mut(&mut self.events);
         events.truncate(299);
-        events.push_front((crate::subscriptions::now(), level, msg));
+        events.push_front((crate::subscriptions::now(), level.to_owned(), msg));
+        bump(&CH_LOGS);
     }
 
     fn push_core_logs(&mut self, entries: impl IntoIterator<Item = crate::logs::Entry>) {
         let logs = Arc::make_mut(&mut self.core_logs);
+        let mut pushed = false;
         for entry in entries {
             if logs.len() == CORE_LOG_LIMIT {
                 logs.pop_back();
             }
             logs.push_front(entry);
+            pushed = true;
+        }
+        if pushed {
+            bump(&CH_LOGS);
         }
     }
 }
-pub(crate) fn events() -> Arc<std::collections::VecDeque<(u64, &'static str, String)>> {
+pub fn events() -> Arc<std::collections::VecDeque<(u64, String, String)>> {
     Arc::clone(&state().lock().unwrap().events)
 }
-pub(crate) fn clear_events() {
-    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
-    state.events = Arc::default();
-    drop(state);
-    poke();
-}
-pub(crate) fn clear_core_logs() {
-    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
-    state.core_logs = Arc::default();
-    drop(state);
-    poke();
-}
-pub(crate) fn clear() {
-    let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+pub fn clear() {
+    #[cfg(target_os = "macos")]
+    if HELPER.load(Ordering::Acquire) {
+        crate::mac_lite::client_clear_logs();
+    }
+    let mut state = state().lock().unwrap();
     state.events = Arc::default();
     state.core_logs = Arc::default();
     drop(state);
+    bump(&CH_LOGS);
     poke();
 }
 const CORE_LOG_LIMIT: usize = 1000;
-pub(crate) fn note_core_logs(entries: Vec<crate::logs::Entry>) {
+pub fn note_core_logs(entries: Vec<crate::logs::Entry>) {
     let mut state = state().lock().unwrap();
     state.push_core_logs(entries);
     let shown = state.page == crate::preferences::Page::Logs && VISIBLE.load(Ordering::Relaxed);
@@ -344,19 +687,19 @@ pub(crate) fn note_core_logs(entries: Vec<crate::logs::Entry>) {
         poke();
     }
 }
-pub(crate) fn core_logs() -> Arc<std::collections::VecDeque<crate::logs::Entry>> {
+pub fn core_logs() -> Arc<std::collections::VecDeque<crate::logs::Entry>> {
     Arc::clone(&state().lock().unwrap().core_logs)
 }
-pub(crate) fn route_targets() -> Arc<Vec<(String, bool)>> {
+pub fn route_targets() -> Arc<Vec<(String, bool)>> {
     Arc::clone(&state().lock().unwrap().route_targets)
 }
-pub(crate) fn rules() -> Arc<Vec<crate::routing::Rule>> {
+pub fn rules() -> Arc<RuleList> {
     Arc::clone(&state().lock().unwrap().rules)
 }
-pub(crate) fn error() -> Option<String> {
+pub fn error() -> Option<String> {
     state().lock().unwrap().error.clone()
 }
-pub(crate) fn groups_stale() -> bool {
+pub fn groups_stale() -> bool {
     let s = state().lock().unwrap();
     s.error.is_some() && s.groups.is_some()
 }
@@ -368,73 +711,135 @@ impl State {
                 if let Some(providers) = snap.providers.take() {
                     self.providers = Some(Arc::new(providers));
                     self.provider_busy = None;
-                } else if let Some(rules) = snap.rules.take() {
-                    self.rules = Arc::new(rules);
-                    // Only names declared in the profile pass routing::check_target.
-                    let groups: std::collections::HashSet<_> =
-                        snap.groups.into_iter().map(|g| g.name).collect();
-                    let mut targets: Vec<_> = snap
-                        .nodes
-                        .into_keys()
-                        .filter(|n| n != "DIRECT" && crate::routing::valid_field(n))
-                        .map(|n| {
-                            let group = groups.contains(&n);
-                            (n, group)
-                        })
-                        .collect();
-                    targets.sort_by_key(|(_, group)| !group);
-                    self.route_targets = Arc::new(targets);
+                    bump(&CH_PROVIDERS);
                 } else {
+                    // The delay cache is synced by `note_groups` before the
+                    // session lock is taken, so lock-held code never serializes
+                    // or waits on filesystem I/O here.
                     self.groups = Some(Arc::new(snap));
+                    bump(&CH_GROUPS);
                 }
             }
             Err(e) => {
                 self.log("WARN", e.clone());
                 self.error = Some(e);
                 self.provider_busy = None;
+                bump(&CH_GROUPS);
+                bump(&CH_PROVIDERS);
             }
         }
     }
 }
 
-pub(crate) fn note_groups(reply: crate::proxy::Reply) {
-    state().lock().unwrap().apply_groups(reply);
-    poke();
+pub fn groups_rev() -> u64 {
+    CH_GROUPS.load(Ordering::Acquire)
+}
+
+pub fn note_groups(reply: crate::proxy::Reply) {
+    // Build the index before taking the session lock shared with UI readers.
+    let notify = match reply {
+        Ok(Snapshot {
+            providers: None,
+            rules: Some(items),
+            groups,
+            nodes,
+            ..
+        }) => {
+            let rules = Arc::new(RuleList::new(items));
+            // Only names declared in the profile pass routing::check_target.
+            let groups: std::collections::HashSet<_> = groups.into_iter().map(|g| g.name).collect();
+            let mut targets: Vec<_> = nodes
+                .into_keys()
+                .filter(|n| n != "DIRECT" && crate::routing::valid_field(n))
+                .map(|n| {
+                    let group = groups.contains(&n);
+                    (n, group)
+                })
+                .collect();
+            targets.sort_by_key(|(_, group)| !group);
+
+            let mut state = state().lock().unwrap();
+            let error_changed = state.error.take().is_some();
+            let rules_changed = state.rules.items != rules.items || *state.route_targets != targets;
+            if rules_changed {
+                state.rules = rules;
+                state.route_targets = Arc::new(targets);
+                bump(&CH_RULES);
+            }
+            error_changed || rules_changed
+        }
+        reply => {
+            // Sync the delay cache before taking the session lock: hydration
+            // and throttled serialization must not stall UI readers behind
+            // the state mutex, and the disk write runs unlocked (see
+            // `delay_cache::sync`).
+            let mut reply = reply;
+            if let Ok(snap) = &mut reply
+                && snap.providers.is_none()
+            {
+                let cur = status();
+                if let Some(active_id) = cur.library.cards.iter().find(|c| c.active).map(|c| c.id) {
+                    // Never backfill cached delays while a probe is in flight, or
+                    // freshly cleared `None` nodes lose their loading spinners.
+                    let hydrate = cur.delay_group.is_none() && cur.delay_node.is_none();
+                    crate::delay_cache::sync(active_id, snap, crate::subscriptions::now(), hydrate);
+                }
+            }
+            state().lock().unwrap().apply_groups(reply);
+            true
+        }
+    };
+    if notify {
+        poke();
+    }
 }
 /// The list is read once per running core; returns `None` until it arrives.
-pub(crate) fn providers() -> Option<Arc<Vec<crate::proxy::Provider>>> {
+pub fn providers() -> Option<Arc<Vec<crate::proxy::Provider>>> {
     let mut s = state().lock().unwrap();
+    let mut request = false;
     if s.providers.is_none() && !s.providers_requested && s.status.phase == Phase::Running {
         s.providers_requested = true;
-        if let Some(tx) = s.tx.clone() {
-            let _ = tx.send(Message::Proxy(crate::proxy::Request::Providers));
-        }
+        bump(&CH_PROVIDERS);
+        request = true;
     }
-    s.providers.clone()
+    let result = s.providers.clone();
+    drop(s);
+    if request {
+        send(Message::Proxy(crate::proxy::Request::Providers));
+    }
+    result
 }
-pub(crate) fn reload_providers() {
+pub fn reload_providers() {
     let mut s = state().lock().unwrap();
     s.providers = None;
     s.providers_requested = false;
     drop(s);
+    bump(&CH_PROVIDERS);
     poke();
 }
-pub(crate) fn provider_busy() -> Option<String> {
+pub fn provider_busy() -> Option<String> {
     state().lock().unwrap().provider_busy.clone()
 }
-pub(crate) fn update_provider(kind: crate::proxy::ProviderKind, name: String) {
+/// Identity of the providers snapshot for change detection without cloning it.
+pub fn providers_ptr() -> usize {
+    state()
+        .lock()
+        .unwrap()
+        .providers
+        .as_ref()
+        .map_or(0, |p| std::sync::Arc::as_ptr(p) as usize)
+}
+pub fn update_provider(kind: crate::proxy::ProviderKind, name: String) {
     let mut s = state().lock().unwrap();
     if s.provider_busy.is_some() {
         return;
     }
     s.provider_busy = Some(name.clone());
-    let tx = s.tx.clone();
     drop(s);
-    if let Some(tx) = tx {
-        let _ = tx.send(Message::Proxy(crate::proxy::Request::UpdateProvider(
-            kind, name,
-        )));
-    }
+    bump(&CH_PROVIDERS);
+    send(Message::Proxy(crate::proxy::Request::UpdateProvider(
+        kind, name,
+    )));
     poke();
 }
 fn merge_flows(old: &[Arc<Flow>], new: Vec<Flow>, secs: f64) -> Vec<Arc<Flow>> {
@@ -472,7 +877,7 @@ fn merge_flows(old: &[Arc<Flow>], new: Vec<Flow>, secs: f64) -> Vec<Arc<Flow>> {
         })
         .collect()
 }
-pub(crate) fn note_flows(reply: crate::connections::Response) {
+pub fn note_flows(reply: crate::connections::Response) {
     let mut s = state().lock().unwrap();
     if s.status.phase != Phase::Running || PAUSED.load(Ordering::Relaxed) {
         return;
@@ -498,8 +903,106 @@ pub(crate) fn note_flows(reply: crate::connections::Response) {
     }
     s.last = Some(now);
     FLOWS_DIRTY.store(true, Ordering::Release);
+    bump(&CH_FLOWS);
     let _ = wake_sender().try_send(());
 }
+#[test]
+fn completion_only_reports_manual_results_once_per_action() {
+    let mut busy = Status::default();
+    busy.library.busy = true;
+    let mut done = Status::default();
+    done.library.result = Some(Ok("fresh".into()));
+    assert_eq!(completion(&busy, &done), Some("fresh"));
+    assert_eq!(completion(&done, &done), None);
+    assert_eq!(completion(&done, &busy), None);
+    assert_eq!(completion(&busy, &done), Some("fresh"));
+    done.library.automatic = true;
+    assert_eq!(completion(&busy, &done), None);
+    done.library.automatic = false;
+    done.library.result = Some(Err("failed".into()));
+    assert_eq!(completion(&busy, &done), Some("failed"));
+}
+
+#[test]
+fn every_finished_library_operation_counts_once_including_repeats() {
+    let idle = Status::default();
+    let mut busy = Status::default();
+    busy.library.busy = true;
+    let mut done = Status::default();
+    done.library.result = Some(Err("same".into()));
+    assert!(!finished_library_operation(&idle, &idle));
+    assert!(!finished_library_operation(&idle, &busy));
+    assert!(finished_library_operation(&busy, &done));
+    // The same answer to a repeated request is a new completion.
+    assert!(!finished_library_operation(&done, &done));
+    assert!(finished_library_operation(&busy, &done));
+    // A background result counts too; the caller decides what it waits for.
+    done.library.automatic = true;
+    assert!(finished_library_operation(&busy, &done));
+}
+
+#[test]
+fn repair_result_is_the_only_completion_of_its_publish() {
+    let text = crate::i18n::t()
+        .service
+        .repair_failed(crate::i18n::t().diagnose.repair_step_core);
+    let failed = Status {
+        notice: Some(text.clone()),
+        error: Some("kernel rejected the configuration".into()),
+        repair: Some(crate::service::RepairReport {
+            blocked: None,
+            steps: Vec::new(),
+        }),
+        ..Status::default()
+    };
+    // A failed run names the failed step; the error beside it never becomes a second toast.
+    assert_eq!(completion(&Status::default(), &failed), Some(text.as_str()));
+    assert_ne!(
+        Some(text.as_str()),
+        Some(crate::i18n::t().service.quick_repair_done)
+    );
+    // The service clears the notice after publishing, so later ticks stay silent.
+    let mut silent = failed.clone();
+    silent.notice = None;
+    assert_eq!(completion(&failed, &silent), None);
+}
+
+#[test]
+fn global_errors_toast_once_per_attempt() {
+    let clean = Status::default();
+    let message = crate::i18n::t().network.existing;
+    let mut failed = Status {
+        network_error: Some(message.into()),
+        ..Status::default()
+    };
+    assert_eq!(completion(&clean, &failed), Some(message));
+    assert_eq!(completion(&failed, &failed), None);
+    assert_eq!(completion(&failed, &clean), None);
+    let previous = failed.clone();
+    failed.notice = Some(message.into());
+    assert_eq!(completion(&previous, &failed), Some(message));
+    assert_eq!(completion(&failed, &previous), None);
+    let app_error = Status {
+        error: Some("offline".into()),
+        ..Status::default()
+    };
+    assert_eq!(completion(&clean, &app_error), Some("offline"));
+    assert_eq!(completion(&app_error, &app_error), None);
+}
+
+#[test]
+fn completion_keeps_speed_progress_inline() {
+    let mut progress = Status::default();
+    progress.bandwidth.running = true;
+    progress.bandwidth.message = "testing".into();
+    assert_eq!(completion(&Status::default(), &progress), None);
+    let mut done = progress.clone();
+    done.bandwidth.running = false;
+    done.bandwidth.message = "finished".into();
+    assert_eq!(completion(&progress, &done), Some("finished"));
+    assert_eq!(completion(&done, &done), None);
+}
+
 #[test]
 fn group_failure_preserves_previous_snapshot_as_stale_and_clears_on_recovery() {
     let mut s = State {
@@ -507,6 +1010,8 @@ fn group_failure_preserves_previous_snapshot_as_stale_and_clears_on_recovery() {
         tx: None,
         pending: Vec::new(),
         status: Arc::default(),
+        toast: None,
+        library_results: 0,
         groups: None,
         providers: None,
         providers_requested: false,
@@ -562,6 +1067,8 @@ fn shared_snapshots_are_unchanged_by_later_updates() {
         tx: None,
         pending: Vec::new(),
         status: Arc::default(),
+        toast: None,
+        library_results: 0,
         groups: None,
         providers: None,
         providers_requested: false,
@@ -625,6 +1132,70 @@ fn shared_snapshots_are_unchanged_by_later_updates() {
 }
 
 #[test]
+fn release_ui_caches_drops_page_only_snapshots_and_keeps_tray_state() {
+    let mut s = State {
+        toast: None,
+        library_results: 0,
+        page: Default::default(),
+        tx: None,
+        pending: Vec::new(),
+        status: Arc::new(Status {
+            yaml: "demo.yaml".into(),
+            ..Default::default()
+        }),
+        groups: Some(Arc::new(Snapshot::default())),
+        providers: Some(Arc::new(vec![crate::proxy::Provider {
+            name: "p".into(),
+            kind: crate::proxy::ProviderKind::Proxy,
+            vehicle: "HTTP".into(),
+            count: 1,
+            updated: String::new(),
+        }])),
+        providers_requested: true,
+        provider_busy: None,
+        rules: Arc::new(RuleList::new(vec![crate::routing::Rule {
+            scope: String::new(),
+            index: 1,
+            line: "DOMAIN,example.com,DIRECT".into(),
+            category: 0,
+        }])),
+        route_targets: Arc::new(vec![("Auto".into(), true)]),
+        error: None,
+        events: Arc::new(std::collections::VecDeque::from([(
+            1,
+            "INFO".to_owned(),
+            "kept".into(),
+        )])),
+        core_logs: Arc::default(),
+        quiet: 3,
+        last: Some(std::time::Instant::now()),
+        flows: Arc::new(vec![Arc::new(Flow {
+            id: "f1".into(),
+            ..Default::default()
+        })]),
+        flow_error: Some("stale".into()),
+        awaiting_profile: false,
+        saw_running: false,
+        saw_prompt: false,
+        local_once: false,
+        dir: PathBuf::new(),
+    };
+    s.release_ui_caches();
+    assert!(s.flows.is_empty());
+    assert!(s.flow_error.is_none());
+    assert!(s.last.is_none());
+    assert_eq!(s.quiet, 0);
+    assert!(s.rules.items.is_empty());
+    assert!(s.route_targets.is_empty());
+    assert!(s.providers.is_none());
+    assert!(!s.providers_requested);
+    // Tray menu and recent events stay intact.
+    assert_eq!(s.status.yaml, "demo.yaml");
+    assert!(s.groups.is_some());
+    assert_eq!(s.events.len(), 1);
+}
+
+#[test]
 fn rate_by_connection() {
     let old = Flow {
         id: "a".into(),
@@ -667,17 +1238,168 @@ fn unchanged_connection_reuses_row_after_reordering() {
     );
     assert!(Arc::ptr_eq(&merged[1], &row));
 }
-pub(crate) fn note_quit() {
+
+#[test]
+fn note_groups_skips_rules_channel_bump_when_unchanged() {
+    let sample_rule = crate::routing::Rule {
+        scope: String::new(),
+        index: 1,
+        line: "DOMAIN,example.com,DIRECT".into(),
+        category: 0,
+    };
+    let make_snapshot = |line: &str| {
+        let mut nodes = std::collections::BTreeMap::new();
+        nodes.insert("Auto".to_owned(), crate::proxy::Node::default());
+        Ok(Snapshot {
+            providers: None,
+            rules: Some(vec![crate::routing::Rule {
+                line: line.into(),
+                ..sample_rule.clone()
+            }]),
+            groups: vec![crate::proxy::Group {
+                name: "Auto".into(),
+                ..Default::default()
+            }],
+            nodes,
+            ..Default::default()
+        })
+    };
+
+    note_groups(make_snapshot("DOMAIN,example.com,DIRECT"));
+    let rev_after_first = CH_RULES.load(Ordering::Acquire);
+    let ptr_after_first = rules();
+
+    note_groups(make_snapshot("DOMAIN,example.com,DIRECT"));
+    assert_eq!(CH_RULES.load(Ordering::Acquire), rev_after_first);
+    assert!(Arc::ptr_eq(&rules(), &ptr_after_first));
+
+    note_groups(make_snapshot("DOMAIN,changed.example.com,DIRECT"));
+    assert!(CH_RULES.load(Ordering::Acquire) > rev_after_first);
+    assert!(!Arc::ptr_eq(&rules(), &ptr_after_first));
+
+    release_ui_caches();
+    assert!(rules().items.is_empty());
+    assert!(route_targets().is_empty());
+}
+
+#[test]
+fn groups_rev_increments_even_when_previous_arc_drops() {
+    let make_groups = |delay: Option<u64>| {
+        let mut nodes = std::collections::BTreeMap::new();
+        nodes.insert(
+            "Node A".to_owned(),
+            crate::proxy::Node {
+                delay,
+                ..Default::default()
+            },
+        );
+        Ok(Snapshot {
+            providers: None,
+            groups: vec![crate::proxy::Group {
+                name: "Auto".to_owned(),
+                members: vec!["Node A".to_owned()],
+                ..Default::default()
+            }],
+            nodes,
+            ..Default::default()
+        })
+    };
+
+    note_groups(make_groups(None));
+    let rev1 = groups_rev();
+    note_groups(make_groups(Some(88)));
+    let rev2 = groups_rev();
+    assert!(
+        rev2 > rev1,
+        "expected groups_rev to advance on delay update"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        apply_remote_groups(GroupsMsg {
+            groups: make_groups(Some(120)).ok(),
+            error: None,
+        });
+        let rev3 = groups_rev();
+        assert!(
+            rev3 > rev2,
+            "expected apply_remote_groups to advance groups_rev"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn remote_visibility_keeps_rules_channel_revision() {
+    let rev_before = CH_RULES.load(Ordering::Acquire);
+    set_remote_visibility(true, Some(crate::preferences::Page::Rules));
+    assert_eq!(CH_RULES.load(Ordering::Acquire), rev_before);
+    set_remote_visibility(true, Some(crate::preferences::Page::Files));
+    assert_eq!(CH_RULES.load(Ordering::Acquire), rev_before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn channel_rev_never_sent_differs_from_normal_revisions() {
+    assert_ne!(ChannelRev::default(), ChannelRev::NEVER_SENT);
+    for raw in [0, 1, 2, 41] {
+        let counter = AtomicU64::new(raw);
+        assert_ne!(
+            ChannelRev::from_atomic(&counter),
+            ChannelRev::NEVER_SENT,
+            "initial revision {raw}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn channel_rev_bump_changes_revision_and_reads_are_stable() {
+    let counter = AtomicU64::new(0);
+    let before = ChannelRev::from_atomic(&counter);
+    bump(&counter);
+    let after = ChannelRev::from_atomic(&counter);
+    assert_eq!(before.as_u64(), 0);
+    assert_eq!(after.as_u64(), before.as_u64() + 1);
+    assert_ne!(before, after);
+    assert_eq!(after, ChannelRev::from_atomic(&counter));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn channel_revs_never_sent_triggers_first_send_on_every_channel() {
+    let sent = ChannelRevs::never_sent();
+    assert_eq!(sent.status, ChannelRev::NEVER_SENT);
+    assert_eq!(sent.rate, ChannelRev::NEVER_SENT);
+    assert_eq!(sent.groups, ChannelRev::NEVER_SENT);
+    assert_eq!(sent.providers, ChannelRev::NEVER_SENT);
+    assert_eq!(sent.rules, ChannelRev::NEVER_SENT);
+    assert_eq!(sent.logs, ChannelRev::NEVER_SENT);
+    assert_eq!(sent.flows, ChannelRev::NEVER_SENT);
+    assert_eq!(sent.features, ChannelRev::NEVER_SENT);
+
+    let current = channel_revisions();
+    assert_ne!(current.status, sent.status);
+    assert_ne!(current.rate, sent.rate);
+    assert_ne!(current.groups, sent.groups);
+    assert_ne!(current.providers, sent.providers);
+    assert_ne!(current.rules, sent.rules);
+    assert_ne!(current.logs, sent.logs);
+    assert_ne!(current.flows, sent.flows);
+    assert_ne!(current.features, sent.features);
+}
+
+pub fn note_quit() {
     QUIT.store(true, Ordering::Relaxed);
     poke();
 }
 
-pub(crate) fn quit_requested() -> bool {
+pub fn quit_requested() -> bool {
     QUIT.load(Ordering::Relaxed)
 }
 
 /// Waits for the service thread to finish its teardown. Returns false on timeout.
-pub(crate) fn wait_quit(limit: std::time::Duration) -> bool {
+pub fn wait_quit(limit: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + limit;
     while !quit_requested() {
         if std::time::Instant::now() >= deadline {
@@ -688,21 +1410,84 @@ pub(crate) fn wait_quit(limit: std::time::Duration) -> bool {
     true
 }
 
-pub(crate) fn take_show() -> bool {
+pub fn take_show() -> bool {
     SHOW.swap(false, Ordering::Relaxed)
 }
 
-pub(crate) fn ask_show() {
+pub fn take_show_page() -> Option<crate::preferences::Page> {
+    SHOW_PAGE.lock().expect("show page").take()
+}
+
+pub fn initial_page(default: crate::preferences::Page) -> crate::preferences::Page {
+    SHOW_PAGE
+        .lock()
+        .expect("show page")
+        .take()
+        .unwrap_or(default)
+}
+
+pub fn ask_show() {
     SHOW.store(true, Ordering::Relaxed);
     poke();
 }
 
-pub(crate) fn status() -> Arc<Status> {
+#[cfg(target_os = "macos")]
+pub(crate) fn show_page(page: crate::preferences::Page) {
+    *SHOW_PAGE.lock().expect("show page") = Some(page);
+    SHOW.store(true, Ordering::Relaxed);
+    poke();
+}
+
+pub fn request_local_quit() {
+    LOCAL_QUIT.store(true, Ordering::Release);
+    poke();
+}
+
+pub fn take_local_quit() -> bool {
+    LOCAL_QUIT.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_checks() {
+    RUN_CHECKS.store(true, Ordering::Release);
+}
+
+pub fn take_run_checks() -> bool {
+    RUN_CHECKS.swap(false, Ordering::AcqRel)
+}
+
+/// The agent keeps only the page identity of its attached helper. The helper
+/// owns the actual window and local inputs.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_remote_visibility(visible: bool, page: Option<crate::preferences::Page>) {
+    use crate::preferences::Page;
+    VISIBLE.store(visible, Ordering::Relaxed);
+    let mut state = state().lock().expect("session");
+    if let Some(page) = page {
+        state.page = page;
+    }
+    if !visible {
+        state.release_ui_caches();
+    }
+    drop(state);
+    // Flows and logs are dropped on page switch, so re-entering them must
+    // resync. Rules remain cached until the window closes, so only real
+    // content changes bump CH_RULES.
+    if visible {
+        match page {
+            Some(Page::Links) => bump(&CH_FLOWS),
+            Some(Page::Logs | Page::Test) => bump(&CH_LOGS),
+            _ => {}
+        }
+    }
+}
+
+pub fn status() -> Arc<Status> {
     Arc::clone(&state().lock().expect("session").status)
 }
 
 // The dashboard repaints on every traffic sample. Only copy the visible labels.
-pub(crate) fn group_preview() -> Vec<(String, String)> {
+pub fn group_preview() -> Vec<(String, String)> {
     let state = state().lock().expect("session");
     state
         .groups
@@ -714,13 +1499,367 @@ pub(crate) fn group_preview() -> Vec<(String, String)> {
         .collect()
 }
 
-pub(crate) fn groups() -> Option<Arc<Snapshot>> {
+pub fn groups() -> Option<Arc<Snapshot>> {
     state().lock().expect("session").groups.clone()
 }
 
-pub(crate) fn flows() -> (Arc<Vec<Arc<Flow>>>, Option<String>) {
+pub fn flows() -> (Arc<Vec<Arc<Flow>>>, Option<String>) {
     let state = state().lock().expect("session");
     (Arc::clone(&state.flows), state.flow_error.clone())
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WireFlow {
+    flow: Flow,
+    // `Flow` marks per-second rates `#[serde(skip)]`; carry them explicitly so
+    // the IPC wire format stays strongly typed without intermediate JSON Values.
+    download_rate: Option<u64>,
+    upload_rate: Option<u64>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct StatusMsg {
+    status: Status,
+    // `Status` skips live sample buffers on its own serde impl; carry them
+    // explicitly here without going through an intermediate `serde_json::Value`.
+    samples: std::collections::VecDeque<(u64, u64)>,
+    totals: (u64, u64),
+    traffic: crate::traffic::Summary,
+    toast: Option<String>,
+    #[serde(default)]
+    toast_level: Option<u8>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RateMsg {
+    rate: Option<crate::core::Rate>,
+    // Wire copy of the shared deque; `apply_remote_rate` re-wraps it in
+    // an Arc. (serde has no Arc impl without its `rc` feature.)
+    samples: std::collections::VecDeque<(u64, u64)>,
+    totals: (u64, u64),
+    traffic: crate::traffic::Summary,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct GroupsMsg {
+    groups: Option<crate::proxy::Snapshot>,
+    error: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ProvidersMsg {
+    providers: Option<Vec<crate::proxy::Provider>>,
+    requested: bool,
+    busy: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RulesMsg {
+    rules: Vec<crate::routing::Rule>,
+    targets: Vec<(String, bool)>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct LogsMsg {
+    events: std::collections::VecDeque<(u64, String, String)>,
+    core_logs: std::collections::VecDeque<crate::logs::Entry>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FlowsMsg {
+    flows: Vec<WireFlow>,
+    flow_error: Option<String>,
+    quiet: u8,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FeaturesMsg {
+    features: serde_json::Value,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn status_channel() -> StatusMsg {
+    let mut state = state().lock().expect("session");
+    let status = (*state.status).clone();
+    let samples = (*state.status.samples).clone();
+    let totals = state.status.totals;
+    let traffic = (*state.status.traffic).clone();
+    let (toast, toast_level) = match state.toast.take() {
+        Some((level, text)) => (Some(text), Some(level.as_u8())),
+        None => (None, None),
+    };
+    StatusMsg {
+        status,
+        samples,
+        totals,
+        traffic,
+        // Toasts are one-shot: whichever send takes one must not repeat it.
+        toast,
+        toast_level,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn rate_channel() -> RateMsg {
+    let state = state().lock().expect("session");
+    let status = &state.status;
+    RateMsg {
+        rate: status.rate,
+        samples: (*status.samples).clone(),
+        totals: status.totals,
+        traffic: (*status.traffic).clone(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn groups_channel() -> GroupsMsg {
+    let state = state().lock().expect("session");
+    GroupsMsg {
+        groups: state.groups.as_deref().cloned(),
+        error: state.error.clone(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn providers_channel() -> ProvidersMsg {
+    let state = state().lock().expect("session");
+    ProvidersMsg {
+        providers: state.providers.as_deref().cloned(),
+        requested: state.providers_requested,
+        busy: state.provider_busy.clone(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn rules_channel() -> RulesMsg {
+    let state = state().lock().expect("session");
+    RulesMsg {
+        rules: state.rules.items.clone(),
+        targets: (*state.route_targets).clone(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn logs_channel() -> LogsMsg {
+    let state = state().lock().expect("session");
+    LogsMsg {
+        events: (*state.events).clone(),
+        core_logs: (*state.core_logs).clone(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn flows_channel() -> FlowsMsg {
+    let state = state().lock().expect("session");
+    FlowsMsg {
+        flows: state
+            .flows
+            .iter()
+            .map(|flow| WireFlow {
+                flow: (**flow).clone(),
+                download_rate: flow.download_rate,
+                upload_rate: flow.upload_rate,
+            })
+            .collect(),
+        flow_error: state.flow_error.clone(),
+        quiet: state.quiet,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn features_channel() -> FeaturesMsg {
+    FeaturesMsg {
+        features: crate::features::remote_wire(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wake_ui() {
+    SHELL_DIRTY.store(true, Ordering::Release);
+    if let Some(sender) = WAKE.get() {
+        let _ = sender.try_send(());
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_status(mut msg: StatusMsg) {
+    msg.status.samples = Arc::new(msg.samples);
+    msg.status.totals = msg.totals;
+    msg.status.traffic = Arc::new(msg.traffic);
+    let mut state = state().lock().expect("session");
+    state.status = Arc::new(msg.status);
+    if let Some(toast) = msg.toast {
+        let level = msg
+            .toast_level
+            .map_or(ToastLevel::Info, ToastLevel::from_u8);
+        state.toast = Some((level, toast));
+    }
+    drop(state);
+    INITIALIZED.store(true, Ordering::Release);
+    HOME_DIRTY.store(true, Ordering::Release);
+    wake_ui();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_rate(msg: RateMsg) {
+    let mut state = state().lock().expect("session");
+    let status = Arc::make_mut(&mut state.status);
+    status.rate = msg.rate;
+    status.samples = Arc::new(msg.samples);
+    status.totals = msg.totals;
+    status.traffic = Arc::new(msg.traffic);
+    drop(state);
+    INITIALIZED.store(true, Ordering::Release);
+    HOME_DIRTY.store(true, Ordering::Release);
+    if let Some(sender) = WAKE.get() {
+        let _ = sender.try_send(());
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_groups(msg: GroupsMsg) {
+    let mut state = state().lock().expect("session");
+    state.groups = msg.groups.map(Arc::new);
+    state.error = msg.error;
+    drop(state);
+    bump(&CH_GROUPS);
+    HOME_DIRTY.store(true, Ordering::Release);
+    wake_ui();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_providers(msg: ProvidersMsg) {
+    let mut state = state().lock().expect("session");
+    state.providers = msg.providers.map(Arc::new);
+    state.providers_requested = msg.requested;
+    state.provider_busy = msg.busy;
+    drop(state);
+    wake_ui();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_rules(msg: RulesMsg) {
+    let rules = Arc::new(RuleList::new(msg.rules));
+    let mut state = state().lock().expect("session");
+    state.rules = rules;
+    state.route_targets = Arc::new(msg.targets);
+    drop(state);
+    wake_ui();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_logs(msg: LogsMsg) {
+    let mut state = state().lock().expect("session");
+    state.events = Arc::new(msg.events);
+    state.core_logs = Arc::new(msg.core_logs);
+    drop(state);
+    wake_ui();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_flows(msg: FlowsMsg) {
+    let flows: Vec<Arc<Flow>> = msg
+        .flows
+        .into_iter()
+        .map(|mut wire| {
+            wire.flow.download_rate = wire.download_rate;
+            wire.flow.upload_rate = wire.upload_rate;
+            Arc::new(wire.flow)
+        })
+        .collect();
+    let mut state = state().lock().expect("session");
+    state.flows = Arc::new(flows);
+    state.flow_error = msg.flow_error;
+    state.quiet = msg.quiet;
+    state.last = None;
+    drop(state);
+    FLOWS_DIRTY.store(true, Ordering::Release);
+    wake_ui();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_remote_features(msg: FeaturesMsg) {
+    crate::features::apply_remote_wire(msg.features);
+    HOME_DIRTY.store(true, Ordering::Release);
+    wake_ui();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn remote_rate_updates_only_live_fields() {
+    let yaml_before = status().yaml.clone();
+    apply_remote_rate(RateMsg {
+        rate: Some(crate::core::Rate { down: 10, up: 20 }),
+        samples: std::collections::VecDeque::new(),
+        totals: (1, 2),
+        traffic: crate::traffic::Summary::default(),
+    });
+    let rate = rate().expect("rate applied");
+    assert_eq!((rate.down, rate.up), (10, 20));
+    assert_eq!(status().totals, (1, 2));
+    assert_eq!(status().yaml, yaml_before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn remote_status_and_flows_roundtrip_skipped_fields() {
+    let mut samples = std::collections::VecDeque::new();
+    samples.push_back((128, 256));
+    let status_msg = StatusMsg {
+        status: Status {
+            yaml: "demo.yaml".into(),
+            ..Status::default()
+        },
+        samples: samples.clone(),
+        totals: (1024, 2048),
+        traffic: crate::traffic::Summary {
+            today: (11, 22),
+            month: (33, 44),
+            days: vec![(1, 2, 3)],
+        },
+        toast: Some("ok".into()),
+        toast_level: Some(ToastLevel::Success.as_u8()),
+    };
+    let wire_status = serde_json::to_string(&status_msg).expect("encode status");
+    let decoded_status: StatusMsg = serde_json::from_str(&wire_status).expect("decode status");
+    assert_eq!(decoded_status.status.yaml, "demo.yaml");
+    assert_eq!(decoded_status.samples, samples);
+    assert_eq!(decoded_status.totals, (1024, 2048));
+    assert_eq!(decoded_status.traffic.today, (11, 22));
+    assert_eq!(decoded_status.traffic.month, (33, 44));
+    assert_eq!(decoded_status.traffic.days, vec![(1, 2, 3)]);
+    assert_eq!(decoded_status.toast.as_deref(), Some("ok"));
+
+    let flows_msg = FlowsMsg {
+        flows: vec![WireFlow {
+            flow: Flow {
+                id: "f1".into(),
+                host: "example.com".into(),
+                down: 500,
+                up: 100,
+                ..Flow::default()
+            },
+            download_rate: Some(42),
+            upload_rate: Some(7),
+        }],
+        flow_error: None,
+        quiet: 2,
+    };
+    let wire_flows = serde_json::to_string(&flows_msg).expect("encode flows");
+    let decoded_flows: FlowsMsg = serde_json::from_str(&wire_flows).expect("decode flows");
+    assert_eq!(decoded_flows.flows.len(), 1);
+    assert_eq!(decoded_flows.flows[0].flow.id, "f1");
+    assert_eq!(decoded_flows.flows[0].download_rate, Some(42));
+    assert_eq!(decoded_flows.flows[0].upload_rate, Some(7));
 }
 
 #[cfg(test)]

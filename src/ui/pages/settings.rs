@@ -1,1424 +1,1042 @@
 use super::*;
-pub(in crate::ui) fn settings(i: Inputs, page: Signal<Page>) -> impl IntoElement {
-    dynamic(move || settings_content(i, page))
+use crate::ui::features::Tab;
+pub(super) use crate::ui::icons::{ICON_ARROW_UP_RIGHT, ICON_CHEVRON, ICON_EXPORT as ICON_BACKUP};
+
+mod network;
+mod system;
+
+const SETTINGS_MAX_W: f32 = 750.;
+const LEFT_COL_W: f32 = 156.;
+const SETTINGS_HEADER_H: f32 = 64.;
+const SETTINGS_TITLE_FADE_PX: f32 = 32.;
+const SETTINGS_FADE_SOLID_H: f32 = 56.;
+const SETTINGS_FADE_TAIL_H: f32 = 40.;
+
+/// Opacity for the main Settings title: fades linearly from 1 to 0 over 0–32px
+/// of scroll so the category pills and search button remain anchored in place.
+fn header_title_opacity(scroll_y: f32) -> f32 {
+    1. - (scroll_y / SETTINGS_TITLE_FADE_PX).clamp(0., 1.)
 }
-type Build = Box<dyn FnOnce() -> AnyElement>;
-struct Section {
-    label: &'static str,
-    icon: &'static str,
-    shown: bool,
-    build: Build,
+
+/// Opacity for the soft gradient tail below the floating header: stays hidden
+/// at rest so the first section heading is untouched, and fades in over 0–32px.
+fn header_veil_opacity(scroll_y: f32) -> f32 {
+    (scroll_y / SETTINGS_TITLE_FADE_PX).clamp(0., 1.)
 }
-fn hint(text: &str) -> Option<String> {
-    Some(text.to_owned())
-}
-fn settings_content(i: Inputs, page: Signal<Page>) -> impl IntoElement {
-    let s = session::status();
-    let query = i.settings_query.get().trim().to_lowercase();
-    let show = |words: &[&str]| words.join(" ").to_lowercase().contains(&query);
-    let st = &t().settings;
-    let state = |f: fn(Inputs, &crate::service::Status) -> AnyElement| -> Build {
-        let s = s.clone();
-        Box::new(move || f(i, &s))
-    };
-    let sections = [
-        Section {
-            label: st.basic.title,
-            icon: ICON_GENERAL,
-            shown: show(&[
-                st.basic.title,
-                st.basic.keywords,
-                st.basic.start_page,
-                st.basic.theme,
-                st.basic.light,
-                st.basic.dark,
-                st.basic.system,
-                t().language.title,
-                t().language.follow_system,
-                st.basic.shortcuts,
-                st.basic.dock_icon,
-                st.basic.dock_icon_hint,
-            ]),
-            build: state(general),
-        },
-        Section {
-            label: st.startup.title,
-            icon: ICON_STARTUP,
-            shown: show(&[
-                st.startup.title,
-                st.startup.keywords,
-                st.system.login,
-                st.system.startup_proxy,
-                st.system.auto_restart,
-            ]),
-            build: state(startup),
-        },
-        Section {
-            label: st.network.title,
-            icon: ICON_NETWORK,
-            shown: show(&[
-                st.network.title,
-                st.network.keywords,
-                st.network.port,
-                st.network.follow_profile,
-                st.network.fallback,
-                st.network.allow_lan,
-                st.network.bypass,
-                st.system.tun,
-                t().common.system_proxy,
-                t().common.tun_mode,
-                st.system.keywords,
-            ]),
-            build: {
-                let s = s.clone();
-                Box::new(move || network(i, page, &s))
-            },
-        },
-        Section {
-            label: st.security.title,
-            icon: ICON_SECURITY,
-            shown: show(&[
-                st.security.title,
-                st.security.keywords,
-                st.system.fail_closed,
-                st.system.secure_dns,
-                st.system.vault,
-            ]),
-            build: state(security),
-        },
-        Section {
-            label: st.dns.title,
-            icon: ICON_DNS,
-            shown: show(&[
-                "dns",
-                st.dns.keywords,
-                st.dns.custom,
-                st.dns.main,
-                st.dns.fallback,
-                st.dns.policy,
-                st.dns.flush,
-            ]),
-            build: state(|i, s| view().pt_3().pb_4().child(dns_card(i, s)).into_element()),
-        },
-        Section {
-            label: t().geo.title,
-            icon: ICON_GEO,
-            shown: show(&[
-                t().geo.title,
-                "geoip geosite mmdb",
-                t().geo.update,
-                t().geo.reset,
-            ]),
-            build: state(|i, s| view().pt_3().pb_4().child(geo_card(i, s)).into_element()),
-        },
-        Section {
-            label: st.advanced.title,
-            icon: ICON_ADVANCED,
-            shown: show(&[
-                st.advanced.title,
-                st.advanced.keywords,
-                t().logs.record_level,
-                t().groups.probe_target,
-                t().groups.timeout,
-            ]),
-            build: state(advanced),
-        },
-        Section {
-            label: st.folders.title,
-            icon: ICON_STORAGE,
-            shown: show(&[
-                st.folders.title,
-                st.folders.backup_hint,
-                t().tray.data_folder,
-                t().tray.profiles_folder,
-                t().tray.app_folder,
-                t().files.backup.title,
-                t().files.backup.export,
-                t().files.backup.restore,
-            ]),
-            build: state(|i, s| storage(i, s).into_element()),
-        },
-        Section {
-            label: t().update.title,
-            icon: ICON_UPDATE,
-            shown: show(&[
-                t().update.title,
-                t().update.keywords,
-                t().update.auto_check,
-                t().update.channel,
-                t().update.stable,
-                t().update.beta,
-            ]),
-            build: Box::new(|| view().pt_3().pb_4().child(update_controls()).into_element()),
-        },
-        Section {
-            label: st.about.title,
-            icon: ICON_ABOUT,
-            shown: show(&[
-                st.about.title,
-                st.about.keywords,
-                st.about.license,
-                st.about.notices,
-                st.about.community,
-            ]),
-            build: {
-                let core = s.version.clone();
-                Box::new(move || about_card(&core).into_element())
-            },
-        },
-    ];
-    let any = sections.iter().any(|section| section.shown);
-    let searching = !query.is_empty();
-    let open_mask = i.settings_open.get();
-    // Render each settings section as its own collapsible card inside a centered reading column.
-    let mut panel = view().w_full().gap_3();
-    let mut marked_card = false;
-    let mut marked_divider = false;
-    for (k, section) in sections.into_iter().enumerate() {
-        if !section.shown {
-            continue;
+
+const ICON_SEARCH: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>"#;
+const ICON_CLOSE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>"#;
+
+pub(super) const ICON_APPEARANCE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>"#;
+pub(super) const ICON_STARTUP: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>"#;
+pub(super) const ICON_KEYBOARD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8"/></svg>"#;
+pub(super) const ICON_GLOBE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>"#;
+pub(super) const ICON_LINK: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6H8a6 6 0 1 0 0 12h2M14 6h2a6 6 0 1 1 0 12h-2"/><path d="M8 12h8"/></svg>"#;
+pub(super) const ICON_SHIELD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3.5 5v6q0 7 8.5 11 8.5-4 8.5-11V5Z"/></svg>"#;
+pub(super) const ICON_DNS: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.75 6.5a2.75 2.75 0 1 0 5.5 0 2.75 2.75 0 1 0-5.5 0M2.75 17.5a2.75 2.75 0 1 0 5.5 0 2.75 2.75 0 1 0-5.5 0"/><path d="M13.5 6.5h7.75M13.5 17.5h7.75"/></svg>"#;
+pub(super) const ICON_FOLDER: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 7q0-3 3-3h5l2 3h7q3 0 3 3v7q0 3-3 3H5q-3 0-3-3ZM2 10h20"/></svg>"#;
+pub(super) const ICON_ACTIVITY: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12H6q1 0 1.4-1l2-5q.75-1.8 1.35.1l3 11.8q.6 1.9 1.35.1l2-5q.4-1 1.4-1h3"/></svg>"#;
+pub(super) const ICON_CODE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></svg>"#;
+pub(super) const ICON_REFRESH: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11a9 9 0 0 1 16-5L21 8M21 3v5h-5M21 13a9 9 0 0 1-16 5l-2-2M3 21v-5h5"/></svg>"#;
+pub(super) const ICON_INFO: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5M12 7v.5"/></svg>"#;
+
+pub(in crate::ui) fn settings(
+    i: Inputs,
+    rev: Signal<u64>,
+    selected: Signal<Option<Tab>>,
+) -> impl IntoElement {
+    let stacked = signal(false);
+    let scroll_y = signal(0f32);
+    let scroll_ref = element_ref();
+    let prev_searching = stored(false);
+    effect(move || {
+        let searching = i.settings_search_open.get() || !i.settings_query.get().is_empty();
+        let was = prev_searching.replace(searching);
+        if searching && !was {
+            scroll_y.set(0.);
+            scroll_ref.scroll_to_offset(px(0.), false);
         }
-        let expanded = searching || (open_mask & (1 << k)) != 0;
-        let toggle = move || {
-            animate_next(false);
-            let current = i.settings_open.get_untracked();
-            i.settings_open.set(current ^ (1 << k));
-        };
-        let badge_bg = if expanded {
-            tone_rgba(alpha(accent(), 0x1c), alpha(accent(), 0x12))
-        } else {
-            inset_bg()
-        };
-        let badge_edge = if expanded {
-            tone_rgba(alpha(accent(), 0x30), alpha(accent(), 0x24))
-        } else {
-            well_edge()
-        };
-        let header = button()
-            .on_press(toggle)
-            .accessibility_label(section.label)
-            .cursor_pointer()
+    });
+    let save_banner = dynamic(move || {
+        if !i.save_failed.get() {
+            return view().into_element();
+        }
+        view()
+            .mb_3()
+            .px_4()
+            .py_3()
+            .rounded(px(CONTROL_RADIUS))
+            .bg(with_alpha(danger_color(), 24))
+            .border_1()
+            .border_color(danger_color())
+            .child(text(t().shell.save_failed).text_color(danger_color()))
+            .into_element()
+    });
+    let scroll_body = scroll()
+        .element_ref(&scroll_ref)
+        .test_id("settings-scroll")
+        .flex_1()
+        .scrollbar(true)
+        .event_throttle(16.)
+        .on_scroll(move |e: &nsh_core::element::ScrollEvent| {
+            let y = e.offset.y.0.max(0.);
+            if (y - scroll_y.get_untracked()).abs() > 0.25 {
+                scroll_y.set(y);
+            }
+        })
+        .child(
+            view()
+                .px_5()
+                .pt(px(SETTINGS_HEADER_H))
+                .pb_5()
+                .items_center()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(SETTINGS_MAX_W))
+                        .child(save_banner)
+                        .child(update_banners(rev))
+                        .child(dynamic(move || {
+                            let _ = i.locale_rev.get();
+                            let query = i.settings_query.get();
+                            let trimmed = query.trim().to_lowercase();
+                            if !trimmed.is_empty() {
+                                return search_results_view(i, &trimmed).into_element();
+                            }
+                            let tab = i.settings_tab.get();
+                            let narrow = stacked.get();
+                            tab_page(i, tab, narrow, selected)
+                        })),
+                ),
+        );
+    // Solid backing hides scrolled content behind the anchored pills/search
+    // button; the soft tail fades in only after scrolling starts so the first
+    // heading stays crisp at rest.
+    let top_fade = view()
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .right(px(0.))
+        .pointer_events(PointerEvents::None)
+        .child(view().h(px(SETTINGS_FADE_SOLID_H)).w_full().bg(backdrop()))
+        .child(
+            view()
+                .test_id("settings-header-veil")
+                .h(px(SETTINGS_FADE_TAIL_H))
+                .w_full()
+                .opacity(move || header_veil_opacity(scroll_y.get()))
+                .bg_linear_to_b()
+                .gradient_from(backdrop())
+                .gradient_to(with_alpha(backdrop(), 0)),
+        );
+    let floating_header = view()
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .right(px(0.))
+        .pointer_events(PointerEvents::BoxNone)
+        .px_5()
+        .items_center()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(SETTINGS_MAX_W))
+                .pointer_events(PointerEvents::BoxNone)
+                .child(settings_header(i, scroll_y, scroll_ref)),
+        );
+    view()
+        .flex_1()
+        // Discrete <520px breakpoint only; guarded set keeps drags from
+        // rebuilding the settings tree per pixel (no shell signal covers it).
+        .on_layout(move |frame: &nsh_core::Bounds<nsh_core::Points>| {
+            let next = frame.size.width.0 > 0. && frame.size.width.0 < 520.;
+            if next != stacked.get_untracked() {
+                stacked.set(next);
+            }
+        })
+        .child(scroll_body)
+        .child(top_fade)
+        .child(floating_header)
+}
+
+fn tab_labels() -> [&'static str; 6] {
+    let st = &t().settings;
+    [
+        st.tab_general,
+        st.tab_network,
+        st.tab_security,
+        st.tab_data,
+        st.tab_advanced,
+        st.tab_about,
+    ]
+}
+
+fn settings_header(i: Inputs, scroll_y: Signal<f32>, scroll_ref: ElementRef) -> impl IntoElement {
+    dynamic(move || {
+        let _ = i.locale_rev.get();
+        let active_tab = i.settings_tab.get();
+        let searching = i.settings_search_open.get() || !i.settings_query.get().is_empty();
+        let labels = tab_labels();
+        let search_btn_bg = tone(0x2e3034, 0xf0f1f3);
+        let search_hover_bg = selected_fill();
+
+        view()
             .flex_row()
             .items_center()
             .gap_3()
-            .h(px(52.))
-            .px_4()
-            .text_color(rgb(ink()))
-            .transition()
-            .duration(MOTION_FAST)
-            .hover(|v| v.bg(rgb(hover_fill())))
-            .active(|v| v.opacity(PRESSED_OPACITY))
+            .pt_4()
+            .pb_3()
+            .min_h(px(SETTINGS_HEADER_H))
+            .pointer_events(PointerEvents::BoxNone)
             .child(
-                view()
-                    .w(px(28.))
-                    .h(px(28.))
-                    .rounded(px(8.))
-                    .border_curve(BorderCurve::Continuous)
-                    .bg(badge_bg)
-                    .border_1()
-                    .border_color(badge_edge)
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(if expanded { accent() } else { muted() }))
-                    .child(section_icon(section.icon)),
-            )
-            .child(
-                text(section.label)
-                    .flex_1()
+                text(t().pages.settings)
+                    .test_id("settings-title")
+                    .font_weight(crate::ui::components::weight_semibold())
+                    .text_size(px(TEXT_PAGE))
+                    .text_color(ink())
                     .number_of_lines(1)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(TEXT_TITLE)),
+                    .pointer_events(PointerEvents::None)
+                    .opacity(move || header_title_opacity(scroll_y.get())),
             )
-            .child(chevron(expanded));
-        let mut section_card = view()
-            .rounded(px(CARD_RADIUS))
-            .border_curve(BorderCurve::Continuous)
-            .border_1()
-            .border_color(card_edge())
-            .border_t_color(card_top_edge())
-            .bg(rgb(surface()))
-            .shadow(card_shadow())
-            .overflow_hidden()
-            .child(header);
-        if expanded {
-            let line = view()
-                .when(!marked_divider, |v| v.test_id("settings-header-divider"))
-                .child(divider());
-            if !marked_card {
-                section_card = section_card.test_id("settings-section-card");
-                marked_card = true;
-            }
-            marked_divider = true;
-            section_card = section_card
-                .child(line)
-                .child(view().px_4().child((section.build)()));
+            .when(!searching, |row| {
+                row.child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .items_center()
+                        .pointer_events(PointerEvents::BoxNone)
+                        .child(sliding_segmented(
+                            "settings-tabs",
+                            labels
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, label)| {
+                                    SegmentSpec::new(label, idx == active_tab, true, move || {
+                                        i.settings_tab.set(idx);
+                                        scroll_y.set(0.);
+                                        scroll_ref.scroll_to_offset(px(0.), false);
+                                    })
+                                })
+                                .collect(),
+                        )),
+                )
+                .child(
+                    button()
+                        .test_id("settings-search-open")
+                        .accessibility_label(t().shell.search_settings)
+                        .w(px(34.))
+                        .h(px(34.))
+                        .rounded(px(CARD_RADIUS))
+                        .bg(search_btn_bg)
+                        .text_color(muted())
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .tooltip(icon_tooltip(t().shell.search_settings))
+                        .transition()
+                        .duration(MOTION_FAST)
+                        .hover(move |s| s.bg(search_hover_bg).text_color(accent()))
+                        .on_press(move || {
+                            i.settings_search_open.set(true);
+                            scroll_y.set(0.);
+                            scroll_ref.scroll_to_offset(px(0.), false);
+                        })
+                        .child(symbol(ICON_SEARCH, 16., muted())),
+                )
+            })
+            .when(searching, |row| {
+                row.child(
+                    view()
+                        .test_id("settings-search")
+                        .flex_1()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            view()
+                                .flex_1()
+                                .child(field(i.settings_query, t().shell.search_settings)),
+                        )
+                        .child(
+                            icon_button(
+                                ICON_CLOSE,
+                                30.,
+                                15.,
+                                true,
+                                false,
+                                false,
+                                t().common.close,
+                                move || {
+                                    i.settings_query.set(String::new());
+                                    i.settings_search_open.set(false);
+                                },
+                            )
+                            .test_id("settings-search-close"),
+                        ),
+                )
+            })
+    })
+}
+
+fn update_banners(rev: Signal<u64>) -> impl IntoElement {
+    view().gap_3().child(dynamic(move || {
+        let _ = rev.get();
+        let s = session::status();
+        let u = &t().update;
+        match s.update.as_ref() {
+            clashlite::updater::State::Available(pkg) => Some(
+                view()
+                    .mb_3()
+                    .p_4()
+                    .rounded(px(CARD_RADIUS))
+                    .bg(selected_fill())
+                    .border_1()
+                    .border_color(selected_edge())
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .gap(px(2.))
+                            .child(
+                                text(u.available(&pkg.version, bytes(pkg.size)))
+                                    .font_weight(crate::ui::components::weight_semibold())
+                                    .text_size(px(TEXT_BODY)),
+                            )
+                            .child(subtle(u.title)),
+                    )
+                    .child(primary_action(u.download, true, || {
+                        session::send(Message::Update(clashlite::updater::Action::Download))
+                    }))
+                    .into_element(),
+            ),
+            clashlite::updater::State::Ready(pkg) => Some(
+                view()
+                    .mb_3()
+                    .p_4()
+                    .rounded(px(CARD_RADIUS))
+                    .bg(selected_fill())
+                    .border_1()
+                    .border_color(selected_edge())
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .gap(px(2.))
+                            .child(
+                                text(format!("v{}", pkg.version))
+                                    .font_weight(crate::ui::components::weight_semibold())
+                                    .text_size(px(TEXT_BODY)),
+                            )
+                            .child(subtle(u.title)),
+                    )
+                    .child(action(u.open_folder, true, || {
+                        session::send(Message::Update(clashlite::updater::Action::Open))
+                    }))
+                    .into_element(),
+            ),
+            _ => None,
         }
-        panel = panel.child(section_card);
+    }))
+}
+
+fn section_region(
+    i: Inputs,
+    section_idx: usize,
+    build: impl Fn(Inputs) -> AnyElement + 'static,
+) -> AnyElement {
+    dynamic(move || {
+        let _ = i.settings_section_rev[section_idx].get();
+        build(i)
+    })
+    .into_element()
+}
+
+fn tab_page(i: Inputs, tab: usize, narrow: bool, selected: Signal<Option<Tab>>) -> AnyElement {
+    match tab {
+        0 => view()
+            .test_id("settings-page-general")
+            .pb_6()
+            .child(section_region(i, 0, move |i| {
+                system::appearance_section(i, &session::status(), narrow)
+            }))
+            .child(section_region(i, 1, move |i| {
+                system::startup_section(i, &session::status(), narrow)
+            }))
+            .child(section_region(i, 0, move |i| {
+                system::shortcuts_section(i, &session::status(), narrow)
+            }))
+            .into_element(),
+        1 => view()
+            .test_id("settings-page-network")
+            .pb_6()
+            .child(section_region(i, 2, move |i| {
+                network::network_tab(i, &session::status(), selected, narrow)
+            }))
+            .into_element(),
+        2 => view()
+            .test_id("settings-page-security")
+            .pb_6()
+            .child(section_region(i, 3, move |i| {
+                system::security_section(i, &session::status(), narrow)
+            }))
+            .child(section_region(i, 4, move |i| {
+                network::dns_section(i, &session::status(), narrow)
+            }))
+            .into_element(),
+        3 => view()
+            .test_id("settings-page-data")
+            .pb_6()
+            .child(section_region(i, 7, move |i| {
+                system::data_sections(selected, i, narrow)
+            }))
+            .child(section_region(i, 5, move |i| {
+                network::geo_section(i, &session::status(), narrow)
+            }))
+            .into_element(),
+        4 => view()
+            .test_id("settings-page-advanced")
+            .pb_6()
+            .child(section_region(i, 6, move |i| {
+                system::advanced_sections(i, &session::status(), narrow)
+            }))
+            .into_element(),
+        _ => view()
+            .test_id("settings-page-about")
+            .pb_6()
+            .child(system::about_hero(i))
+            .child(section_region(i, 8, move |_| {
+                split_section(
+                    ICON_REFRESH,
+                    t().update.title,
+                    false,
+                    false,
+                    narrow,
+                    update_controls().into_element(),
+                )
+                .into_element()
+            }))
+            .child(section_region(i, 9, move |_| {
+                system::about_info_sections(&session::status().version, narrow)
+            }))
+            .into_element(),
     }
-    // The header badge is replaced by search here, so restart and rollback failures need their own line.
-    let failure = s.error.clone().or_else(|| s.network_error.clone());
-    let column = view()
-        .w_full()
-        .max_w(px(840.))
-        .gap_4()
-        .when_some(failure, |v, e| v.child(super::library::danger_banner(e)))
-        .when(any, |v| v.child(panel))
-        .when(!any, |v| {
-            v.child(card(empty_state_panel(
-                include_str!("../../../assets/ui/settings.svg"),
-                st.no_match,
-                "",
-            )))
-        });
-    view().w_full().items_center().child(column)
 }
-fn rows_body(rows: Vec<AnyElement>) -> View {
-    let mut body = view().py_1();
-    for (n, row) in rows.into_iter().enumerate() {
-        if n > 0 {
-            body = body.child(divider());
-        }
-        body = body.child(row);
-    }
-    body
-}
-fn sub_group(heading: &'static str, rows: Vec<AnyElement>) -> View {
-    view()
-        .pt_4()
-        .gap_1()
-        .child(eyebrow_label(heading))
-        .child(rows_body(rows))
-}
-/// Splits localized hotkey prose like `"Ctrl+Alt+C open, Ctrl+Alt+P toggle. Linux note."`
-/// into keycap pairs and an optional trailing note, falling back cleanly if format differs.
-fn shortcut_items(raw: &str) -> (Vec<(String, String)>, Option<String>) {
-    let (main, note) = raw
-        .split_once('。')
-        .or_else(|| raw.split_once(". "))
-        .map_or((raw, None), |(head, tail)| {
-            let trimmed = tail.trim();
-            (head, (!trimmed.is_empty()).then(|| trimmed.to_owned()))
-        });
-    let sep = if main.contains('，') { '，' } else { ',' };
-    let mut pairs = Vec::new();
-    for part in main.split(sep) {
-        let part = part.trim();
-        let Some((combo, desc)) = part.split_once(' ') else {
-            return (Vec::new(), Some(raw.to_owned()));
-        };
-        if !combo.contains('+') || desc.trim().is_empty() {
-            return (Vec::new(), Some(raw.to_owned()));
-        }
-        pairs.push((combo.to_owned(), desc.trim().to_owned()));
-    }
-    (pairs, note)
-}
-fn shortcuts_toggle(
+
+struct SearchEntry {
+    tab: usize,
+    section: &'static str,
     label: &'static str,
-    raw_hint: &'static str,
-    active: bool,
-    press: impl Fn() + 'static,
+    keywords: &'static str,
+}
+
+fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
+    let st = &t().settings;
+    let labels = tab_labels();
+    let entries = [
+        SearchEntry {
+            tab: 0,
+            section: st.section_appearance,
+            label: st.basic.theme,
+            keywords: st.basic.keywords,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.section_appearance,
+            label: st.basic.accent,
+            keywords: st.basic.accent_keywords,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.section_appearance,
+            label: t().language.title,
+            keywords: t().language.follow_system,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.startup.title,
+            label: st.startup.window_display,
+            keywords: st.startup.keywords,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.startup.title,
+            label: st.system.login,
+            keywords: st.startup.keywords,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.startup.title,
+            label: st.system.startup_proxy,
+            keywords: st.startup.keywords,
+        },
+        #[cfg(target_os = "macos")]
+        SearchEntry {
+            tab: 0,
+            section: st.startup.title,
+            label: st.basic.dock_icon,
+            keywords: st.basic.dock_icon_hint,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.startup.title,
+            label: st.system.auto_restart,
+            keywords: st.system.auto_restart_hint,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.section_shortcuts,
+            label: st.basic.shortcuts,
+            keywords: st.basic.shortcuts_hint,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.section_shortcuts,
+            label: st.shortcuts.show,
+            keywords: st.basic.shortcuts,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.section_shortcuts,
+            label: st.shortcuts.system,
+            keywords: st.basic.shortcuts,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.section_shortcuts,
+            label: st.shortcuts.tun,
+            keywords: st.basic.shortcuts,
+        },
+        SearchEntry {
+            tab: 0,
+            section: st.section_shortcuts,
+            label: st.shortcuts.next_mode,
+            keywords: st.basic.shortcuts,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.takeover,
+            label: st.network.bypass,
+            keywords: st.network.keywords,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.takeover,
+            label: t().studio.network,
+            keywords: "dns tun",
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.port,
+            keywords: st.network.keywords,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.fallback,
+            keywords: st.network.fallback_hint,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.allow_lan,
+            keywords: st.network.allow_lan_keywords,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.ipv6,
+            keywords: "ipv6",
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.sniffer,
+            keywords: st.network.sniffer_keywords,
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.security.title,
+            label: st.system.fail_closed,
+            keywords: st.security.keywords,
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.security.title,
+            label: st.system.vault,
+            keywords: st.system.keywords,
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.dns.title,
+            label: st.system.secure_dns,
+            keywords: "doh dot dns",
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.dns.title,
+            label: st.dns.custom,
+            keywords: st.dns.keywords,
+        },
+        SearchEntry {
+            tab: 3,
+            section: t().files.backup.title,
+            label: t().studio.migration,
+            keywords: t().studio.migration_keywords,
+        },
+        SearchEntry {
+            tab: 3,
+            section: st.folders.title,
+            label: t().tray.data_folder,
+            keywords: "data profiles bin",
+        },
+        SearchEntry {
+            tab: 3,
+            section: t().geo.title,
+            label: t().geo.title,
+            keywords: "geoip geosite mmdb",
+        },
+        SearchEntry {
+            tab: 4,
+            section: t().groups.probe_settings,
+            label: t().groups.probe_target,
+            keywords: st.advanced.keywords,
+        },
+        SearchEntry {
+            tab: 4,
+            section: st.advanced.view_config,
+            label: st.advanced.view_config,
+            keywords: "yaml config",
+        },
+        SearchEntry {
+            tab: 4,
+            section: st.section_reset,
+            label: st.advanced.reset,
+            keywords: st.advanced.reset_keywords,
+        },
+        SearchEntry {
+            tab: 5,
+            section: t().update.title,
+            label: t().update.auto_check,
+            keywords: t().update.keywords,
+        },
+        SearchEntry {
+            tab: 5,
+            section: st.about.title,
+            label: st.about.license,
+            keywords: st.about.keywords,
+        },
+    ];
+
+    let mut list = view().pt_2().pb_6().gap_1().child(
+        text(st.search_results)
+            .text_size(px(TEXT_BODY))
+            .font_weight(crate::ui::components::weight_semibold())
+            .text_color(ink())
+            .pb_2(),
+    );
+    let mut hits = 0usize;
+    for entry in entries {
+        let tab_name = labels[entry.tab];
+        let hay = format!(
+            "{} {} {} {}",
+            tab_name, entry.section, entry.label, entry.keywords
+        )
+        .to_lowercase();
+        if !hay.contains(query) {
+            continue;
+        }
+        hits += 1;
+        let target_tab = entry.tab;
+        list = list.child(
+            button()
+                .w_full()
+                .min_h(px(44.))
+                .px(px(12.))
+                .mx(px(-10.))
+                .rounded(px(CONTROL_RADIUS))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|s| s.bg(hover_fill()))
+                .on_press(move || {
+                    i.settings_tab.set(target_tab);
+                    i.settings_query.set(String::new());
+                    i.settings_search_open.set(false);
+                })
+                .child(
+                    text(entry.label)
+                        .text_size(px(TEXT_BODY))
+                        .text_color(ink())
+                        .number_of_lines(1),
+                )
+                .child(
+                    text(format!("{tab_name} › {}", entry.section))
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(muted())
+                        .number_of_lines(1),
+                ),
+        );
+    }
+    if hits == 0 {
+        list = list.child(view().py_6().child(subtle(st.no_match)));
+    }
+    list
+}
+
+/// B4 two-column split section: ~22% left column with linear icon + title,
+/// ~78% right column with a single cardless column of settings. Consecutive
+/// groups are separated by one faint hairline; nothing divides a group inside.
+pub(super) fn split_section(
+    icon: &'static str,
+    heading: &'static str,
+    first: bool,
+    align_top: bool,
+    narrow: bool,
+    body: AnyElement,
 ) -> impl IntoElement {
-    let (pairs, note) = shortcut_items(raw_hint);
-    let empty_pairs = pairs.is_empty();
-    let hover = hover_fill();
-    button()
+    let left = view()
         .flex_row()
         .items_center()
-        .gap_4()
-        .py(px(12.))
-        .mx(px(-10.))
-        .px(px(10.))
+        .gap(px(8.))
+        .when(!narrow, |v| {
+            // Keep left-aligned so icons across groups of varying title widths
+            // share a single vertical axis aligned with the page title and logo.
+            v.w(px(LEFT_COL_W))
+                .flex_shrink(0.)
+                .pt(px(if align_top { 10. } else { 16. }))
+        })
+        .when(narrow, |v| v.pb_2())
+        .child(
+            view()
+                .test_id(&format!("settings-group-icon-{heading}"))
+                .w(px(17.))
+                .h(px(17.))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .child(symbol(icon, 17., muted())),
+        )
+        .child(
+            text(heading)
+                .text_size(px(TEXT_BODY))
+                .font_weight(crate::ui::components::weight_semibold())
+                .text_color(ink())
+                .number_of_lines(1),
+        );
+
+    let outer = view().test_id("settings-group").w_full();
+    // A hairline belongs to the group that follows it and spans both columns.
+    let outer = if first {
+        outer.pt(px(12.))
+    } else {
+        outer
+            .mt(px(16.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(group_rule())
+    };
+    if narrow {
+        outer.child(left).child(view().w_full().child(body))
+    } else {
+        outer
+            .flex_row()
+            .items_start()
+            .gap(px(16.))
+            .child(left)
+            .child(view().flex_1().min_w(px(0.)).child(body))
+    }
+}
+
+/// Cardless, dividerless 44px toggle row with right-aligned tactile switch.
+pub(super) fn b4_toggle(
+    label: &'static str,
+    subtitle: Option<String>,
+    active: bool,
+    enabled: bool,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let hover = hover_fill();
+    let has_sub = subtitle.as_ref().is_some_and(|s| !s.is_empty());
+    button()
+        .accessibility_label(label)
+        .w_full()
+        .min_h(px(if has_sub { 54. } else { 44. }))
+        .py(px(if has_sub { 8. } else { 5. }))
         .rounded(px(CONTROL_RADIUS))
-        .cursor_pointer()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .disabled(!enabled)
         .transition()
         .duration(MOTION_FAST)
-        .hover(move |s| s.bg(rgb(hover)))
-        .active(|s| s.opacity(PRESSED_OPACITY))
+        .when(enabled, move |b| {
+            b.cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .active(|s| s.opacity(PRESSED_OPACITY))
+        })
+        .when(!enabled, |b| b.opacity(DISABLED_OPACITY))
         .on_press(press)
         .child(
             view()
                 .flex_1()
-                .gap(px(6.))
-                .child(text(label).text_color(rgb(ink())))
-                .when(!empty_pairs, |v| {
-                    let mut strip = view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_x(px(14.))
-                        .gap_y(px(6.));
-                    for (combo, desc) in pairs {
-                        strip = strip.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(kbd_chip(combo))
-                                .child(
-                                    text(desc)
-                                        .text_size(px(TEXT_CAPTION))
-                                        .text_color(rgb(muted())),
-                                ),
-                        );
-                    }
-                    v.child(strip)
-                })
-                .when_some(note, |v, n| {
-                    v.child(
-                        text(n)
-                            .text_size(px(if empty_pairs { TEXT_CAPTION } else { 11.5 }))
-                            .text_color(rgb(if empty_pairs { muted() } else { faint() })),
-                    )
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(
+                    text(label)
+                        .text_size(px(TEXT_BODY))
+                        .text_color(ink())
+                        .number_of_lines(1),
+                )
+                .when_some(subtitle.filter(|s| !s.is_empty()), |v, sub| {
+                    v.child(text(sub).text_size(px(TEXT_SMALL)).text_color(muted()))
                 }),
         )
         .child(toggle_track(active))
 }
-fn takeover_indicator(label: &'static str, on: bool) -> View {
-    let dot_color = if on { mint() } else { faint() };
+
+/// Cardless, dividerless 44px setting row with right-aligned control.
+pub(super) fn b4_row(
+    label: &'static str,
+    subtitle: Option<String>,
+    control: impl IntoElement,
+) -> impl IntoElement {
+    let has_sub = subtitle.as_ref().is_some_and(|s| !s.is_empty());
     view()
-        .flex_row()
-        .items_center()
-        .gap(px(6.))
-        .px(px(9.))
-        .py(px(4.))
-        .rounded(px(PILL_RADIUS))
-        .bg(if on {
-            tone_rgba(alpha(mint(), 0x1a), alpha(mint(), 0x12))
-        } else {
-            inset_bg()
-        })
-        .border_1()
-        .border_color(if on {
-            tone_rgba(alpha(mint(), 0x32), alpha(mint(), 0x26))
-        } else {
-            well_edge()
-        })
-        .child(status_dot(dot_color, 6.))
-        .child(
-            text(format!(
-                "{label} · {}",
-                if on { t().common.on } else { t().common.off }
-            ))
-            .number_of_lines(1)
-            .text_size(px(TEXT_CAPTION))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if on { mint() } else { muted() })),
-        )
-}
-fn general(_: Inputs, s: &crate::service::Status) -> AnyElement {
-    let st = &t().settings;
-    let page = s.prefs.page;
-    let current = move || {
-        pages()
-            .iter()
-            .find(|(id, _)| *id == page)
-            .map_or("", |(_, label)| *label)
-    };
-    let mut rows = Vec::new();
-    #[cfg(target_os = "macos")]
-    rows.push(
-        setting_toggle(
-            st.basic.dock_icon,
-            hint(st.basic.dock_icon_hint),
-            s.prefs.keep_in_dock,
-            true,
-            || {
-                session::send(Message::Set(Change::KeepInDock(
-                    !session::status().prefs.keep_in_dock,
-                )))
-            },
-        )
-        .into_element(),
-    );
-    rows.extend([
-        setting_row(t().language.title, None, language_control(s.prefs.language)).into_element(),
-        setting_row(
-            st.basic.theme,
-            None,
-            segmented_bar(vec![
-                theme_button(st.basic.light, Some(false), s.prefs.dark).into_element(),
-                theme_button(st.basic.dark, Some(true), s.prefs.dark).into_element(),
-                theme_button(st.basic.system, None, s.prefs.dark).into_element(),
-            ]),
-        )
-        .into_element(),
-        setting_row(
-            st.basic.start_page,
-            None,
-            dropdown(move || current().to_owned())
-                .items(
-                    pages()
-                        .iter()
-                        .map(|(_, label)| nsh_base::SelectItem::new(*label, *label))
-                        .collect::<Vec<_>>(),
-                )
-                .value(Some(SharedString::from(current())))
-                .on_change(|value: &Option<SharedString>| {
-                    if let Some((id, _)) = pages()
-                        .iter()
-                        .find(|(_, name)| value.as_deref() == Some(*name))
-                    {
-                        session::send(Message::Set(Change::Open(*id)));
-                    }
-                })
-                .w(px(SETTING_CHOICE_WIDTH)),
-        )
-        .into_element(),
-        shortcuts_toggle(
-            st.basic.shortcuts,
-            st.basic.shortcuts_hint,
-            s.prefs.global_shortcuts,
-            || {
-                session::send(Message::Set(Change::GlobalShortcuts(
-                    !session::status().prefs.global_shortcuts,
-                )))
-            },
-        )
-        .into_element(),
-    ]);
-    rows_body(rows).into_element()
-}
-fn startup(i: Inputs, s: &crate::service::Status) -> AnyElement {
-    let st = &t().settings.system;
-    let login = i.login.get();
-    rows_body(vec![
-        setting_toggle(
-            st.login,
-            hint(st.login_hint),
-            login.unwrap_or(false),
-            login.is_some(),
-            move || i.toggle_login(),
-        )
-        .into_element(),
-        setting_toggle(
-            t().settings.startup.silent,
-            hint(if cfg!(target_os = "linux") {
-                t().settings.startup.silent_hint_linux
-            } else {
-                t().settings.startup.silent_hint
-            }),
-            s.prefs.silent_start,
-            true,
-            || {
-                session::send(Message::Set(Change::SilentStart(
-                    !session::status().prefs.silent_start,
-                )))
-            },
-        )
-        .into_element(),
-        setting_toggle(
-            st.startup_proxy,
-            hint(st.startup_proxy_hint),
-            s.prefs.startup_proxy,
-            crate::network::supported(),
-            || {
-                session::send(Message::Set(Change::StartupProxy(
-                    !session::status().prefs.startup_proxy,
-                )))
-            },
-        )
-        .into_element(),
-        setting_toggle(
-            st.auto_restart,
-            hint(st.auto_restart_hint),
-            s.prefs.auto_restart,
-            true,
-            || {
-                session::send(Message::Set(Change::AutoRestart(
-                    !session::status().prefs.auto_restart,
-                )))
-            },
-        )
-        .into_element(),
-    ])
-    .into_element()
-}
-fn network(i: Inputs, page: Signal<Page>, s: &crate::service::Status) -> AnyElement {
-    let st = &t().settings;
-    let sys_on = s.network.system();
-    let tun_on = s.network.tun();
-    let takeover_badges = view()
+        .w_full()
+        .min_h(px(if has_sub { 54. } else { 44. }))
+        .py(px(if has_sub { 8. } else { 5. }))
+        .rounded(px(CONTROL_RADIUS))
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_2()
-        .child(takeover_indicator(t().common.system_proxy, sys_on))
-        .when(crate::network::tun_supported(), |v| {
-            v.child(takeover_indicator(t().common.tun_mode, tun_on))
-        })
-        .child(ghost_button(st.network.go_home, true, move || {
-            navigate(page, Page::Home)
-        }));
-    let mut takeover = vec![
-        setting_row(
-            st.network.takeover,
-            hint(st.network.takeover_on_home),
-            takeover_badges,
-        )
-        .into_element(),
-    ];
-    if cfg!(not(target_os = "macos")) && crate::network::supported() {
-        takeover.push(bypass_row(i, s));
-    }
-    let port = i.port;
-    let saved = s
-        .prefs
-        .mixed_port
-        .map(|p| p.to_string())
-        .unwrap_or_default();
-    let settled = s.phase != Phase::Starting;
-    let listening = (s.phase == Phase::Running)
-        .then(|| st.network.listening(s.endpoint.replace("127.0.0.1:", "")));
-    let port_row = view()
-        .child(setting_row(
-            st.network.port,
-            listening,
-            view()
-                .w(px(150.))
-                .flex_row()
-                .child(field(port, st.network.follow_profile)),
-        ))
-        .child(dynamic(move || {
-            view().gap_2().when(port.get() != saved, |v| {
-                v.pb_2()
-                    .child(subtle(t().settings.network.port_hint))
-                    .child(
-                        view()
-                            .flex_row()
-                            .gap_2()
-                            .justify_end()
-                            .child(action(t().common.cancel, true, {
-                                let original = saved.clone();
-                                move || {
-                                    port.set(original.clone());
-                                    i.port_error.set(false);
-                                }
-                            }))
-                            .child(primary_action(
-                                t().settings.network.save_port,
-                                settled,
-                                move || {
-                                    let raw = port.get_untracked();
-                                    let raw = raw.trim();
-                                    let parsed = (raw.len() <= 5
-                                        && raw.bytes().all(|c| c.is_ascii_digit()))
-                                    .then(|| raw.parse().ok())
-                                    .flatten();
-                                    let err = !raw.is_empty() && parsed.is_none();
-                                    i.port_error.set(err);
-                                    if !err {
-                                        session::send(Message::Set(Change::MixedPort(parsed)));
-                                    }
-                                },
-                            )),
-                    )
-            })
-        }))
-        .when(i.port_error.get(), |v| {
-            v.child(
-                view()
-                    .pb_2()
-                    .child(super::library::danger_banner(st.network.port_invalid)),
-            )
-        });
-    view()
-        .pb_1()
-        .child(rows_body(takeover))
-        .child(divider())
-        .child(sub_group(
-            st.network.ports,
-            vec![
-                port_row.into_element(),
-                setting_toggle(
-                    st.network.fallback,
-                    hint(st.network.fallback_hint),
-                    s.prefs.fallback,
-                    true,
-                    || {
-                        session::send(Message::Set(Change::Fallback(
-                            !session::status().prefs.fallback,
-                        )))
-                    },
-                )
-                .into_element(),
-                setting_toggle(
-                    st.network.allow_lan,
-                    Some(lan_hint(s)),
-                    s.prefs.allow_lan,
-                    cfg!(not(target_os = "macos")) && !s.library.busy && s.phase != Phase::Starting,
-                    || {
-                        session::send(Message::Set(Change::AllowLan(
-                            !session::status().prefs.allow_lan,
-                        )))
-                    },
-                )
-                .into_element(),
-                setting_toggle(
-                    st.network.ipv6,
-                    hint(st.network.ipv6_hint),
-                    s.prefs.ipv6,
-                    !s.library.busy && s.phase != Phase::Starting,
-                    || session::send(Message::Set(Change::Ipv6(!session::status().prefs.ipv6))),
-                )
-                .into_element(),
-            ],
-        ))
-        .into_element()
-}
-/// Hosts that skip the system proxy; saving re-applies a system proxy that is on.
-fn bypass_row(i: Inputs, s: &crate::service::Status) -> AnyElement {
-    let n = &t().settings.network;
-    let value = i.bypass;
-    let saved = s.bypass.join(", ");
-    let ready =
-        s.phase != Phase::Starting && !s.proxy_authorizing && !s.tun_authorizing && !s.recovery;
-    view()
-        .child(setting_row(
-            n.bypass,
-            hint(if cfg!(windows) {
-                n.bypass_hint_windows
-            } else {
-                n.bypass_hint_linux
-            }),
-            view()
-                .w(px(240.))
-                .flex_row()
-                .child(field(value, n.bypass_placeholder)),
-        ))
-        .child(dynamic(move || {
-            view().when(value.get() != saved, |v| {
-                v.pb_2().child(
-                    view()
-                        .flex_row()
-                        .gap_2()
-                        .justify_end()
-                        .child(action(t().common.cancel, true, {
-                            let original = saved.clone();
-                            move || {
-                                value.set(original.clone());
-                                i.bypass_error.set(false);
-                            }
-                        }))
-                        .child(primary_action(t().common.save, ready, move || {
-                            match crate::network::parse_bypass(&value.get_untracked()) {
-                                Ok(list) => {
-                                    i.bypass_error.set(false);
-                                    session::send(Message::Bypass(list));
-                                }
-                                Err(_) => i.bypass_error.set(true),
-                            }
-                        })),
-                )
-            })
-        }))
-        .when(i.bypass_error.get(), |v| {
-            v.child(
-                view()
-                    .pb_2()
-                    .child(super::library::danger_banner(n.bypass_invalid)),
-            )
-        })
-        .into_element()
-}
-/// A destructive change waits under its row for a second, explicit press.
-fn confirm(
-    message: &'static str,
-    apply: &'static str,
-    cancel: impl Fn() + 'static,
-    ok: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .mb_2()
-        .p_3()
-        .gap_2()
-        .rounded(px(SUBCARD_RADIUS))
-        .border_curve(BorderCurve::Continuous)
-        .bg(rgb(warn_soft()))
-        .border_1()
-        .border_color(rgb(warn_edge()))
-        .child(
-            text(message)
-                .text_size(px(TEXT_CAPTION))
-                .text_color(rgb(warn_color())),
-        )
+        .justify_between()
+        .gap(px(12.))
         .child(
             view()
-                .flex_row()
-                .gap_2()
-                .justify_end()
-                .child(action(t().common.cancel, true, cancel))
-                .child(danger_action(apply, true, ok)),
+                .flex_1()
+                .min_w(px(120.))
+                .gap(px(2.))
+                .child(
+                    text(label)
+                        .text_size(px(TEXT_BODY))
+                        .text_color(ink())
+                        .number_of_lines(1),
+                )
+                .when_some(subtitle.filter(|s| !s.is_empty()), |v, sub| {
+                    v.child(text(sub).text_size(px(TEXT_SMALL)).text_color(muted()))
+                }),
         )
+        .child(control)
 }
-fn security(i: Inputs, s: &crate::service::Status) -> AnyElement {
-    let st = &t().settings.system;
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut rows = vec![
-        view()
-            .child(setting_toggle(
-                st.fail_closed,
-                hint(st.fail_closed_hint),
-                s.prefs.fail_closed,
-                crate::network::supported(),
-                move || {
-                    if session::status().prefs.fail_closed {
-                        i.confirm_fail_open.set(true);
-                    } else {
-                        session::send(Message::Set(Change::FailClosed(true)));
-                    }
-                },
-            ))
-            .when(s.prefs.fail_closed && i.confirm_fail_open.get(), |v| {
-                v.child(confirm(
-                    st.fail_closed_confirm,
-                    st.fail_closed_disable,
-                    move || i.confirm_fail_open.set(false),
-                    move || {
-                        i.confirm_fail_open.set(false);
-                        session::send(Message::Set(Change::FailClosed(false)));
-                    },
-                ))
-            })
-            .into_element(),
-        setting_toggle(
-            st.secure_dns,
-            hint(if s.dns.custom {
-                st.secure_dns_overridden
-            } else {
-                st.secure_dns_hint
-            }),
-            s.prefs.secure_dns && !s.dns.custom,
-            !s.library.busy && s.phase != Phase::Starting && !s.dns.custom,
-            || {
-                session::send(Message::Set(Change::SecureDns(
-                    !session::status().prefs.secure_dns,
-                )))
-            },
-        )
-        .into_element(),
-    ];
-    #[cfg(unix)]
-    {
-        let enabled = s.prefs.vault.is_some();
-        let previous = s.prefs.previous_vault;
-        let busy = s.library.busy;
-        rows.push(
-            view()
-                .child(setting_toggle(
-                    st.vault,
-                    hint(if cfg!(target_os = "macos") {
-                        st.vault_mac
-                    } else {
-                        st.vault_linux
-                    }),
-                    enabled,
-                    !busy && !i.vault_busy.get(),
-                    move || {
-                        if enabled {
-                            i.vault_off.set(true);
-                            return;
-                        }
-                        i.vault_busy.set(true);
-                        let (tx, rx) = async_channel::bounded(1);
-                        std::thread::spawn(move || {
-                            let _ = tx.send_blocking(crate::subscriptions::vault::create(previous));
-                        });
-                        run_task(i.owner, async move {
-                            let created = rx.recv().await;
-                            i.vault_busy.set(false);
-                            match created {
-                                Ok(Ok(id)) => session::send(Message::Set(Change::Vault(Some(id)))),
-                                _ => i.notify(t().settings.system.vault_unavailable),
-                            }
-                        });
-                    },
-                ))
-                .when(enabled && i.vault_off.get() && !busy, |v| {
-                    v.child(confirm(
-                        st.vault_off_confirm,
-                        st.vault_off_apply,
-                        move || i.vault_off.set(false),
-                        move || {
-                            i.vault_off.set(false);
-                            session::send(Message::Set(Change::Vault(None)));
-                        },
-                    ))
-                })
-                .into_element(),
-        );
-    }
-    rows_body(rows).into_element()
-}
-fn advanced(i: Inputs, s: &crate::service::Status) -> AnyElement {
-    let gt = &t().groups;
-    let at = &t().settings.advanced;
-    let prefs = s.prefs;
-    let idle = !s.testing();
-    let settled = !s.library.busy && s.phase != Phase::Starting;
-    let reset = view()
-        .child(setting_row(
-            at.reset,
-            hint(at.reset_hint),
-            danger_action(at.reset_action, settled, move || i.confirm_reset.set(true)),
-        ))
-        .when(i.confirm_reset.get() && settled, |v| {
-            v.child(confirm(
-                at.reset_confirm,
-                at.reset_action,
-                move || i.confirm_reset.set(false),
-                move || {
-                    i.confirm_reset.set(false);
-                    i.port.set(String::new());
-                    session::send(Message::Set(Change::Reset));
-                    session::send(Message::Bypass(Vec::new()));
-                    i.notify(t().settings.advanced.reset_done);
-                },
-            ))
-        });
-    let mut rows = vec![
-        setting_row(
-            t().logs.record_level,
-            hint(t().settings.advanced.core_log_hint),
-            options_bar(
-                crate::logs::Level::ALL.map(|level| (level.label().to_owned(), level)),
-                prefs.core_log,
-                true,
-                |level| session::send(Message::Set(Change::CoreLog(level))),
-            ),
-        )
-        .into_element(),
-        setting_row(
-            gt.probe_target,
-            hint(t().settings.advanced.probe_hint),
-            options_bar(
-                crate::proxy::ProbeTarget::ALL.map(|t| (t.label().to_owned(), t)),
-                prefs.probe_target,
-                idle,
-                |target| {
-                    let ms = session::status().prefs.probe_timeout_ms;
-                    session::send(Message::Set(Change::Probe(target, ms)))
-                },
-            ),
-        )
-        .into_element(),
-        setting_row(
-            gt.timeout,
-            None,
-            options_bar(
-                crate::proxy::PROBE_TIMEOUTS.map(|ms| (format!("{} s", f32::from(ms) / 1000.), ms)),
-                prefs.probe_timeout_ms,
-                idle,
-                |ms| {
-                    let target = session::status().prefs.probe_target;
-                    session::send(Message::Set(Change::Probe(target, ms)))
-                },
-            ),
-        )
-        .into_element(),
-    ];
-    #[cfg(windows)]
-    rows.push(
-        setting_row(
-            at.uwp,
-            hint(at.uwp_hint),
-            action(at.uwp_action, !i.loopback_busy.get(), move || {
-                i.loopback_busy.set(true);
-                let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let _ = tx.send_blocking(crate::platform::exempt_loopback());
-                });
-                run_task(i.owner, async move {
-                    let result = rx.recv().await;
-                    i.loopback_busy.set(false);
-                    let at = &t().settings.advanced;
-                    use crate::platform::Loopback;
-                    let msg = match result {
-                        Ok(Ok(Loopback::Exempted)) => at.uwp_done,
-                        Ok(Ok(Loopback::NoApps)) => at.uwp_none,
-                        Ok(Ok(Loopback::Cancelled)) => at.uwp_cancelled,
-                        Ok(Ok(Loopback::Partial)) => at.uwp_partial,
-                        Ok(Err(e)) => e,
-                        Err(_) => at.uwp_failed,
-                    };
-                    i.notify(msg);
-                });
-            }),
-        )
-        .into_element(),
-    );
-    rows.push(reset.into_element());
-    rows_body(rows).into_element()
-}
-fn storage(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
-    let ready = !s.library.busy && s.phase != Phase::Starting;
-    let rows = [
-        (t().tray.data_folder, "data"),
-        (t().tray.profiles_folder, "profiles"),
-        (t().tray.app_folder, "bin"),
-    ]
-    .into_iter()
-    .map(|(label, key)| setting_nav(label, move || reveal(key)).into_element())
-    .collect();
-    view().pb_4().child(rows_body(rows)).child(divider()).child(
-        view()
-            .pt_4()
-            .gap_3()
-            .child(
-                view()
-                    .gap(px(3.))
-                    .child(eyebrow_label(t().files.backup.title))
-                    .child(
-                        text(t().settings.folders.backup_hint)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(muted())),
-                    ),
-            )
-            .child(metric_well(super::library::backup_controls(i, ready))),
-    )
-}
-const ICON_GENERAL: &str =
-    "M4 21V14M4 10V3M12 21V12M12 8V3M20 21V16M20 12V3M1 14H7M9 8H15M17 16H23";
-const ICON_STARTUP: &str = "M12 2V12M18.4 6.6A9 9 0 1 1 5.6 6.6";
-const ICON_NETWORK: &str =
-    "M12 2A10 10 0 1 0 12 22A10 10 0 1 0 12 2ZM2 12H22M12 2A15 15 0 0 1 12 22A15 15 0 0 1 12 2Z";
-const ICON_SECURITY: &str = "M12 22S20 18 20 12V5L12 2L4 5V12C4 18 12 22 12 22Z";
-const ICON_DNS: &str = "M3 4H21V10H3ZM3 14H21V20H3ZM7 7H7.01M7 17H7.01";
-const ICON_GEO: &str = "M12 22S19 15 19 9A7 7 0 0 0 5 9C5 15 12 22 12 22ZM12 11.5A2.5 2.5 0 1 0 12 6.5A2.5 2.5 0 1 0 12 11.5Z";
-const ICON_ADVANCED: &str = "M16 18L22 12L16 6M8 6L2 12L8 18";
-const ICON_STORAGE: &str = "M12 8C16.97 8 21 6.66 21 5S16.97 2 12 2S3 3.34 3 5S7.03 8 12 8ZM3 5V19C3 20.66 7.03 22 12 22S21 20.66 21 19V5M3 12C3 13.66 7.03 15 12 15S21 13.66 21 12";
-const ICON_UPDATE: &str =
-    "M21 12A9 9 0 0 1 5.6 18.4L3 16M3 12A9 9 0 0 1 18.4 5.6L21 8M21 3V8H16M3 21V16H8";
-const ICON_ABOUT: &str = "M12 22A10 10 0 1 0 12 2A10 10 0 1 0 12 22ZM12 16V12M12 8H12.01";
-fn section_icon(path: &str) -> impl IntoElement {
-    svg(nsh_core::element::ImageSrc::svg_markup(&format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
-    )))
-    .w(px(16.))
-    .h(px(16.))
-}
-/// Wide enough for the longest page and language names in every locale.
-const SETTING_CHOICE_WIDTH: f32 = 168.;
-const SOURCE_URL: &str = env!("CARGO_PKG_REPOSITORY");
-const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
-const WEBSITE_URL: &str = "https://clashlite.github.io/ClashLite-web/";
-const COMMUNITY_URL: &str = "https://t.me/+aDylVteIMMJhZGU1";
-/// Bundled programs and assets whose licenses ask to be credited where users can see them.
-const NOTICES: [(&str, &str); 5] = [
-    ("Concord", "GPL-3.0-or-later"),
-    ("Lucide", "ISC"),
-    ("Twemoji", "CC-BY 4.0"),
-    ("Devicon", "MIT"),
-    ("Simple Icons", "CC0 1.0"),
-];
-fn about_card(core_version: &str) -> impl IntoElement {
-    let a = &t().settings.about;
-    let link = |label: &'static str, url: &'static str| {
-        ghost_button(label, true, move || commands::open_url(url))
-    };
-    let mut notice_rows = view().gap_2();
-    for (n, (name, license)) in NOTICES.into_iter().enumerate() {
-        notice_rows = notice_rows.child(info_row(name, license, n > 0));
-    }
-    let identity = metric_well(
-        view()
-            .gap_3()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        svg(nsh_core::element::ImageSrc::svg_markup(LOGO))
-                            .w(px(44.))
-                            .h(px(44.)),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .gap(px(2.))
-                            .child(
-                                text("Clash Lite")
-                                    .text_size(px(TEXT_TITLE))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(ink())),
-                            )
-                            .child(subtle(a.tagline)),
-                    )
-                    .child(semantic_badge(
-                        a.version(env!("CARGO_PKG_VERSION")),
-                        accent(),
-                    )),
-            )
-            .child(info_row(
-                a.core,
-                if core_version.is_empty() {
-                    "—".to_owned()
-                } else {
-                    format!("Concord {core_version}")
-                },
-                true,
-            ))
-            .child(info_row(a.license, "PolyForm Noncommercial 1.0.0", true))
-            .child(
-                text(a.license_note)
-                    .text_size(px(TEXT_CAPTION))
-                    .text_color(rgb(faint())),
-            ),
-    );
-    view()
-        .pt_3()
-        .pb_4()
-        .gap_3()
-        .child(identity)
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_1()
-                .child(link(a.source, SOURCE_URL))
-                .child(link(a.website, WEBSITE_URL))
-                .child(link(a.community, COMMUNITY_URL))
-                .child(link(t().update.releases, RELEASES_URL)),
-        )
-        .child(divider())
-        .child(
-            view()
-                .pt_1()
-                .gap_2()
-                .child(eyebrow_label(a.notices))
-                .child(metric_well(notice_rows)),
-        )
-}
-fn language_control(choice: crate::i18n::Language) -> impl IntoElement {
-    use crate::i18n::{Language, languages};
-    let mut options = vec![(Language::SYSTEM, t().language.follow_system)];
-    options.extend(languages().map(|(tag, name)| (Language::fixed(tag), name)));
-    let current = options
-        .iter()
-        .find(|(value, _)| *value == choice)
-        .map_or(t().language.follow_system, |(_, name)| *name);
-    view()
+
+pub(super) fn b4_nav(label: &'static str, press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .accessibility_label(label)
+        .w_full()
+        .min_h(px(44.))
+        .rounded(px(CONTROL_RADIUS))
         .flex_row()
         .items_center()
-        .gap_2()
-        .child(emoji(language_flag(choice.tag()), 18.))
+        .justify_between()
+        .gap_3()
+        .cursor_pointer()
+        .hover(|s| s.bg(hover_fill()))
+        .active(|s| s.opacity(PRESSED_OPACITY))
+        .on_press(press)
         .child(
-            dropdown(move || current.to_owned())
-                .items(
-                    options
-                        .iter()
-                        .map(|(_, name)| nsh_base::SelectItem::new(*name, *name))
-                        .collect::<Vec<_>>(),
-                )
-                .value(Some(SharedString::from(current)))
-                .on_change(move |value: &Option<SharedString>| {
-                    if let Some((lang, _)) = options
-                        .iter()
-                        .find(|(_, name)| value.as_deref() == Some(*name))
-                    {
-                        session::send(Message::Set(Change::Language(*lang)))
-                    }
-                })
-                .w(px(SETTING_CHOICE_WIDTH)),
+            text(label)
+                .text_size(px(TEXT_BODY))
+                .text_color(ink())
+                .number_of_lines(1),
         )
+        .child(symbol(ICON_CHEVRON, 15., muted()))
 }
-/// Flags are emoji text, kept out of the translations so every locale shows the same set.
-fn language_flag(tag: Option<&str>) -> &'static str {
-    match tag {
-        Some("zh-CN") => "🇨🇳",
-        Some("en") => "🇺🇸",
-        _ => "🌐",
-    }
-}
-fn lan_hint(s: &crate::service::Status) -> String {
-    let lan = &t().settings.lan;
-    if cfg!(target_os = "macos") {
-        return lan.mac.into();
-    }
-    if !s.prefs.allow_lan {
-        return lan.off.into();
-    }
-    let state = match (
-        s.phase == Phase::Running,
-        crate::core::lan_address(),
-        s.http_port,
-    ) {
-        (true, Some(ip), Some(port)) => lan.address(ip, port),
-        _ => lan.pending.into(),
-    };
-    format!("{state}{}", lan.private_only)
-}
-impl Inputs {
-    pub(in crate::ui) fn reset_dns(self, dns: &crate::dns::Settings) {
-        self.dns_main
-            .set(crate::dns::format_servers(&dns.nameserver));
-        self.dns_fallback
-            .set(crate::dns::format_servers(&dns.fallback));
-        self.dns_policy.set(crate::dns::format_policy(&dns.policy));
-        self.dns_error.set(String::new());
-    }
-    fn edited_dns(self, base: &crate::dns::Settings) -> Result<crate::dns::Settings, &'static str> {
-        let next = crate::dns::Settings {
-            custom: base.custom,
-            nameserver: crate::dns::parse_servers(&self.dns_main.get_untracked())?,
-            fallback: crate::dns::parse_servers(&self.dns_fallback.get_untracked())?,
-            policy: crate::dns::parse_policy(&self.dns_policy.get_untracked())?,
-            fake_ip: base.fake_ip,
-        };
-        next.validate()?;
-        Ok(next)
-    }
-}
-fn labeled_field(
-    label: &'static str,
-    value: Signal<String>,
-    hint: &'static str,
-) -> impl IntoElement {
+
+pub(super) fn b4_info_row(label: impl Into<String>, value: impl Into<String>) -> AnyElement {
     view()
-        .gap(px(6.))
-        .child(eyebrow_label(label))
-        .child(view().flex_row().child(field(value, hint)))
-}
-fn dns_card(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
-    let saved = s.dns.clone();
-    let running = s.phase == Phase::Running;
-    let ready = !s.library.busy && s.phase != Phase::Starting;
-    let d = &t().settings.dns;
-    let mut body = view().gap_3().child(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(eyebrow_label(d.title))
-            .child(semantic_badge(
-                if saved.custom {
-                    t().common.on
-                } else {
-                    t().common.off
-                },
-                if saved.custom { mint() } else { muted() },
-            )),
-    );
-    body = body.child(setting_toggle(
-        d.custom,
-        hint(if saved.custom {
-            d.custom_on
-        } else {
-            d.custom_off
-        }),
-        saved.custom,
-        ready,
-        {
-            let saved = saved.clone();
-            move || {
-                if saved.custom {
-                    session::send(Message::Dns(crate::dns::Settings {
-                        custom: false,
-                        ..saved.clone()
-                    }));
-                    return;
-                }
-                match i.edited_dns(&crate::dns::Settings {
-                    custom: true,
-                    ..saved.clone()
-                }) {
-                    Ok(next) => {
-                        i.dns_error.set(String::new());
-                        session::send(Message::Dns(next));
-                    }
-                    Err(e) => i.dns_error.set(e.into()),
-                }
-            }
-        },
-    ));
-    body = body.child(metric_well(
-        view()
-            .gap_3()
-            .child(labeled_field(
-                d.main,
-                i.dns_main,
-                "223.5.5.5, https://dns.example/dns-query",
-            ))
-            .child(labeled_field(d.fallback, i.dns_fallback, d.optional))
-            .child(labeled_field(
-                d.policy,
-                i.dns_policy,
-                "+.corp.example=192.0.2.1; geosite:cn=223.5.5.5",
-            )),
-    ));
-    if crate::dns::FAKE_IP_SUPPORTED {
-        let fake = saved.fake_ip;
-        let base = saved.clone();
-        body = body.child(setting_toggle(
-            d.fake_ip,
-            hint(d.fake_ip_hint),
-            fake,
-            ready && saved.custom,
-            move || {
-                session::send(Message::Dns(crate::dns::Settings {
-                    fake_ip: !fake,
-                    ..base.clone()
-                }))
-            },
-        ));
-    }
-    let edited = i.dns_main.get() != crate::dns::format_servers(&saved.nameserver)
-        || i.dns_fallback.get() != crate::dns::format_servers(&saved.fallback)
-        || i.dns_policy.get() != crate::dns::format_policy(&saved.policy);
-    let error = i.dns_error.get();
-    body.when(!error.is_empty(), |v| {
-        v.child(super::library::danger_banner(error))
-    })
-    .child(
-        view()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(action(d.flush, running, || {
-                session::send(Message::FlushDns)
-            }))
-            .child(view().flex_1())
-            .when(edited, |v| {
-                let original = saved.clone();
-                let base = saved.clone();
-                v.child(ghost_button(t().common.cancel, true, move || {
-                    i.reset_dns(&original)
-                }))
-                .child(primary_action(d.save, ready, move || {
-                    match i.edited_dns(&base) {
-                        Ok(next) => {
-                            i.dns_error.set(String::new());
-                            session::send(Message::Dns(next));
-                        }
-                        Err(e) => i.dns_error.set(e.into()),
-                    }
-                }))
-            }),
-    )
-    .when_some(s.notice.clone(), |v, n| v.child(subtle(n)))
-}
-#[test]
-fn shortcut_hint_splits_keycap_pairs_and_preserves_fallback() {
-    let (zh_pairs, zh_note) = shortcut_items(
-        "Ctrl+Alt+C 打开窗口，Ctrl+Alt+P 开关系统代理，Ctrl+Alt+M 切换代理模式。Linux 桌面可能会弹窗确认或让你改键。",
-    );
-    assert_eq!(zh_pairs.len(), 3);
-    assert_eq!(zh_pairs[0], ("Ctrl+Alt+C".into(), "打开窗口".into()));
-    assert!(zh_note.is_some());
-
-    let (en_pairs, en_note) = shortcut_items(
-        "Ctrl+Alt+C opens the window, Ctrl+Alt+P toggles the system proxy, Ctrl+Alt+M switches the proxy mode. Linux desktops may ask you to confirm or pick other keys.",
-    );
-    assert_eq!(en_pairs.len(), 3);
-    assert_eq!(
-        en_pairs[2],
-        ("Ctrl+Alt+M".into(), "switches the proxy mode".into())
-    );
-    assert!(en_note.is_some());
-
-    let (fb_pairs, fb_note) = shortcut_items("Plain fallback sentence");
-    assert!(fb_pairs.is_empty());
-    assert_eq!(fb_note.as_deref(), Some("Plain fallback sentence"));
-}
-#[test]
-fn every_language_flag_is_in_the_bundled_font() {
-    let kept: Vec<_> = include_str!("../../../assets/emoji/emoji.txt")
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or_default().trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let globe = language_flag(None);
-    assert!(kept.contains(&globe));
-    for (tag, _) in crate::i18n::languages() {
-        let flag = language_flag(Some(tag));
-        assert_ne!(flag, globe, "{tag} needs a flag");
-        assert!(kept.contains(&flag), "{tag}: {flag} is not in emoji.txt");
-    }
-}
-
-fn geo_card(i: Inputs, s: &crate::service::Status) -> impl IntoElement {
-    use crate::service::GeoRequest;
-    let g = &t().geo;
-    let state = s.geo.clone();
-    let meta = &state.meta;
-    let status = if meta.updated == 0 {
-        g.bundled.to_owned()
-    } else {
-        let (y, m, d) = crate::logs::civil((meta.updated / 86400) as i64);
-        g.updated(format!("{y}-{m:02}-{d:02}"))
-    };
-    let (site, mmdb) = (meta.site_url.clone(), meta.mmdb_url.clone());
-    let custom: Vec<String> = [&site, &mmdb]
-        .into_iter()
-        .filter(|u| !u.is_empty())
-        .cloned()
-        .collect();
-    // Blank fields keep the saved sources, so a later update needn't retype them.
-    let source = |typed: String, saved: &str| {
-        let typed = typed.trim().to_owned();
-        if typed.is_empty() {
-            saved.to_owned()
-        } else {
-            typed
-        }
-    };
-    view()
+        .w_full()
+        .min_h(px(40.))
+        .flex_row()
+        .items_center()
+        .justify_between()
         .gap_3()
         .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(view().flex_1().child(subtle(g.hint)))
-                .child(semantic_badge(
-                    status,
-                    if meta.updated == 0 { muted() } else { accent() },
-                )),
+            text(label.into())
+                .text_size(px(TEXT_BODY))
+                .text_color(ink()),
         )
-        .child(metric_well(
-            view()
-                .gap_3()
-                .child(labeled_field(g.site_url, i.geo_site, g.site_url))
-                .child(labeled_field(g.mmdb_url, i.geo_mmdb, g.mmdb_url))
-                .when(!custom.is_empty(), |v| {
-                    v.child(
-                        text(custom.join("  ·  "))
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(faint())),
-                    )
-                }),
-        ))
         .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(primary_action(
-                    if state.busy { g.updating } else { g.update },
-                    !state.busy,
-                    move || {
-                        session::send(Message::Geo(GeoRequest::Update {
-                            site: source(i.geo_site.get_untracked(), &site),
-                            mmdb: source(i.geo_mmdb.get_untracked(), &mmdb),
-                        }))
-                    },
-                ))
-                .child(ghost_button(
-                    g.reset,
-                    !state.busy && meta.updated != 0,
-                    || session::send(Message::Geo(GeoRequest::Reset)),
-                )),
+            text(value.into())
+                .text_size(px(TEXT_SMALL))
+                .text_color(muted())
+                .number_of_lines(1),
         )
-        .when_some(state.result, |v, r| {
-            v.child(match r {
-                Ok(text) => subtle(text).into_element(),
-                Err(e) => super::library::danger_banner(e).into_element(),
+        .into_element()
+}
+
+pub(super) fn b4_collapsible(
+    label: &'static str,
+    open: Signal<bool>,
+    body: impl Fn() -> AnyElement + 'static,
+) -> impl IntoElement {
+    let body_motion = motion();
+    let was_open = signal(open.get_untracked());
+    dynamic(move || {
+        let expanded = open.get();
+        if expanded && !was_open.get_untracked() {
+            body_motion.entering(expand_enter_spec());
+        }
+        was_open.set(expanded);
+        view()
+            .w_full()
+            .child(
+                button()
+                    .accessibility_label(label)
+                    .w_full()
+                    .min_h(px(44.))
+                    .rounded(px(CONTROL_RADIUS))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hover_fill()))
+                    .on_press(move || open.set(!open.get_untracked()))
+                    .child(
+                        text(label)
+                            .text_size(px(TEXT_BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink()),
+                    )
+                    .child(
+                        view()
+                            .rotate(nsh_core::geometry::deg(if expanded { 90. } else { 0. }))
+                            .transition_transform()
+                            .duration(140.)
+                            .child(symbol(ICON_CHEVRON, 15., muted())),
+                    ),
+            )
+            .when(expanded, |v| {
+                v.child(
+                    view()
+                        .pl(px(12.))
+                        .pt_1()
+                        .pb_2()
+                        .bind_motion(&body_motion)
+                        .child(body()),
+                )
             })
+    })
+}
+
+#[test]
+fn settings_header_fade_maps_scroll_range() {
+    assert_eq!(header_title_opacity(-10.), 1.);
+    assert_eq!(header_title_opacity(0.), 1.);
+    assert!((header_title_opacity(16.) - 0.5).abs() < 1e-6);
+    assert_eq!(header_title_opacity(32.), 0.);
+    assert_eq!(header_title_opacity(200.), 0.);
+
+    assert_eq!(header_veil_opacity(-10.), 0.);
+    assert_eq!(header_veil_opacity(0.), 0.);
+    assert!((header_veil_opacity(16.) - 0.5).abs() < 1e-6);
+    assert_eq!(header_veil_opacity(32.), 1.);
+    assert_eq!(header_veil_opacity(200.), 1.);
+}
+
+#[test]
+fn settings_b4_icons_parse_cleanly() {
+    for icon in [
+        ICON_SEARCH,
+        ICON_CLOSE,
+        ICON_CHEVRON,
+        ICON_APPEARANCE,
+        ICON_STARTUP,
+        ICON_KEYBOARD,
+        ICON_GLOBE,
+        ICON_LINK,
+        ICON_SHIELD,
+        ICON_DNS,
+        ICON_BACKUP,
+        ICON_FOLDER,
+        ICON_ACTIVITY,
+        ICON_CODE,
+        ICON_REFRESH,
+        ICON_INFO,
+        ICON_ARROW_UP_RIGHT,
+    ] {
+        assert!(nsh_core::svg::drawing(icon).is_ok());
+    }
+}
+
+#[test]
+fn settings_left_column_icons_share_vertical_axis() {
+    #[component]
+    fn Probe() -> impl IntoElement {
+        view()
+            .w(px(SETTINGS_MAX_W))
+            .child(split_section(
+                ICON_REFRESH,
+                "版本与更新",
+                true,
+                false,
+                false,
+                view().h(px(24.)).into_element(),
+            ))
+            .child(split_section(
+                ICON_INFO,
+                "软件信息",
+                false,
+                false,
+                false,
+                view().h(px(24.)).into_element(),
+            ))
+            .child(split_section(
+                ICON_LINK,
+                "项目链接",
+                false,
+                false,
+                false,
+                view().h(px(24.)).into_element(),
+            ))
+            .child(text("icons-aligned"))
+    }
+    let config = nsh_engine::EngineConfig {
+        ui_sets: vec![crate::ui::widget_registry()],
+        ..nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<Probe>())
+    };
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.set_viewport(nsh_core::Size::new(px(900.), px(600.)))
+        .unwrap();
+    app.wait_for("icons-aligned").unwrap();
+    let xs: Vec<f32> = ["版本与更新", "软件信息", "项目链接"]
+        .iter()
+        .map(|h| {
+            let sel = format!("id:settings-group-icon-{h}");
+            app.screen()
+                .layout(&sel)
+                .unwrap()
+                .unwrap()
+                .bounds
+                .origin
+                .x
+                .0
         })
+        .collect();
+    assert!(
+        (xs[0] - xs[1]).abs() < 0.01 && (xs[1] - xs[2]).abs() < 0.01,
+        "expected left-column icons on one vertical line, got x={xs:?}"
+    );
 }

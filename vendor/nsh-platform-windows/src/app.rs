@@ -13,6 +13,7 @@ use nsh_core::{
     desktop::{Backdrop, MainWindowOptions, WindowMode, WindowPlacement, WindowPosition},
     geometry::{Size, px},
     platform::{Appearance, Locale},
+    single_instance::SecondInstance,
 };
 use nsh_engine::{App, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Limits, Os, Root};
 use windows::{
@@ -252,6 +253,13 @@ pub struct AppOptions {
     /// it (the development host's `--background`); the test agent's input
     /// goes to the window directly. False by default.
     pub background: bool,
+    /// Runs [`run_app`]'s app with nothing of it on the screen: its windows
+    /// and what the system opens for it (message boxes, menus, file dialogs)
+    /// are drawn and answer input as shown ones do, but DWM keeps them off
+    /// the screen, the taskbar and Alt+Tab. Implies [`Self::background`].
+    /// `nsh test --target windows --headless` sets it (the development
+    /// host's `--headless`). False by default.
+    pub headless: bool,
 }
 
 impl Default for AppOptions {
@@ -279,6 +287,7 @@ impl Default for AppOptions {
             login_item: false,
             host: nsh_engine::HostChannel::default(),
             background: false,
+            headless: false,
         }
     }
 }
@@ -472,12 +481,7 @@ impl AppView {
 
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
-        let access = match &app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => nsh_engine::Policy::default().access(),
-        };
-        self.surface.native.set_access(Arc::new(access));
+        self.surface.native.set_access(Arc::new(app.access()));
         let options = self.options.borrow();
         let config = EngineConfig {
             app,
@@ -659,6 +663,9 @@ fn initial_environment() -> Environment {
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,
+        // UI Automation reports `accessibilityActiveDescendant` as the
+        // focused element while keyboard focus stays on the owning control.
+        reads_active_descendants: true,
         ..Environment::default()
     }
 }
@@ -691,6 +698,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // counts are never changed from two threads at once.
     unsafe impl Send for Job {}
     let job = Job(source, options);
+    // The app's own arguments, which a development host leaves on this
+    // thread (`nsh_engine::dev_launch`).
+    let launch = nsh_core::element::engine_context::<SecondInstance>();
     let (done, ended) = std::sync::mpsc::channel();
     let ui = std::thread::Builder::new()
         .name("nsh-ui".into())
@@ -698,6 +708,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         .stack_size(8 << 20)
         .spawn(move || {
             let job = job;
+            let _launch = launch.map(|launch| nsh_engine::dev_launch(launch.args.iter().cloned()));
             let code = run_on_this_thread(job.0, job.1);
             let _ = done.send(code);
             // The process ends while this thread waits (below).
@@ -744,11 +755,12 @@ pub(crate) fn request_restart() -> bool {
 }
 
 /// Gives the standalone app's memory back to Windows once none of its windows
-/// can be seen ([`crate::gfx::trim`]): the process heaps release their free
-/// blocks, and the working set is emptied, so a minimized or hidden app holds
-/// little physical memory. What the app touches again comes back from the
-/// standby list without disk reads. A view embedded in another app leaves the
-/// process to that app.
+/// can be seen ([`crate::gfx::trim`]) and again once the idle period dropped
+/// the graphics device: the process heaps release their free blocks, and the
+/// working set is emptied, so a minimized or hidden app holds little physical
+/// memory. What the app touches again comes back from the standby list
+/// without disk reads. A view embedded in another app leaves the process to
+/// that app.
 pub(crate) fn release_process_memory() {
     use windows::Win32::{
         Foundation::HANDLE,
@@ -757,6 +769,8 @@ pub(crate) fn release_process_memory() {
             Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
         },
     };
+    #[cfg(test)]
+    RELEASE_REQUESTS.with(|count| count.set(count.get() + 1));
     if !STANDALONE.get() {
         return;
     }
@@ -772,6 +786,17 @@ pub(crate) fn release_process_memory() {
             log::debug!("could not empty the working set: {error}");
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked for the process's memory back.
+    static RELEASE_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn release_requests_for_test() -> usize {
+    RELEASE_REQUESTS.with(std::cell::Cell::get)
 }
 
 /// Waits, at most [`nsh_core::restart::WAIT_LIMIT`], for the process this
@@ -803,8 +828,11 @@ fn wait_for_replaced_process() {
 /// [`run_app`] on the calling thread.
 fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::ExitCode {
     STANDALONE.set(true);
-    if options.background {
+    if options.background || options.headless {
         crate::window::run_in_background();
+    }
+    if options.headless {
+        crate::headless::enable();
     }
     // SAFETY: process setup before any window exists: per-monitor DPI
     // (points stay sharp on every monitor) and an OLE apartment for the
@@ -879,6 +907,20 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         view.surface.environment.set(env);
     }
     crate::linking::launch(view.surface());
+    // Place and size the main window (including hidden-title-bar frame and
+    // restored monitor placement/DPI) BEFORE starting the engine so frame 1
+    // lays out at the window's real logical size and DPI rather than the
+    // default 1200x800 size.
+    view.place_main_window(&launch, kept);
+    // A main window that will show maximized or full screen (its kept
+    // placement or nsh.json mode, held while it is hidden, or the process's
+    // start-up show state: a shortcut set to "Run: Maximized", `start /max`)
+    // is shown now, cloaked, so that it is already at that size when the
+    // engine starts.
+    if !held && launch.visible_at_launch() {
+        pre_show_large_main(view.surface(), view.hwnd());
+    }
+    crate::window::sync_size_now(view.surface(), view.hwnd());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),
         AppSource::Bundle(bundle) => {
@@ -904,7 +946,6 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     crate::system::environment_applied(view.surface());
     crate::linking::attach(view.surface());
     install_shortcuts(&view);
-    view.place_main_window(&launch, kept);
     // The host never shows: the app opens the windows it declares.
     if !held && launch.visible_at_launch() {
         view.show();
@@ -936,6 +977,51 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     }
 }
 
+/// Whether the process was started asking its first window to show
+/// maximized (`STARTUPINFO.wShowWindow`: a shortcut set to "Run: Maximized",
+/// `start /max`), which Windows applies to the first `ShowWindow`.
+fn started_maximized() -> bool {
+    use windows::Win32::{
+        System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW},
+        UI::WindowsAndMessaging::SW_SHOWMAXIMIZED,
+    };
+    if crate::headless::is_enabled() {
+        return false;
+    }
+    let mut info = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a query filling a local struct.
+    unsafe { GetStartupInfoW(&mut info) };
+    info.dwFlags.contains(STARTF_USESHOWWINDOW) && i32::from(info.wShowWindow) == SW_SHOWMAXIMIZED.0
+}
+
+/// Shows hidden main window `hwnd`, cloaked, when it will show larger than
+/// its normal size (maximized or full screen: held while hidden, or the
+/// start-up show state), so the engine starts at the size the window shows
+/// in ([`run_on_this_thread`]). [`show_main`] later paints and uncloaks it.
+fn pre_show_large_main(surface: &Rc<Surface>, hwnd: HWND) {
+    if !crate::window_state::top_level(hwnd) {
+        return;
+    }
+    match crate::window::held_mode(hwnd) {
+        Some(WindowMode::Maximized | WindowMode::FullScreen) => {}
+        // Asked for maximized at start-up and for no mode of its own: held
+        // maximized, so it maximizes whatever the show below does with the
+        // start-up state (Windows applies it only to some first shows; a
+        // background app's `SW_SHOWNOACTIVATE` never takes it).
+        None if started_maximized() => {
+            crate::window::hold_mode(hwnd, Some(WindowMode::Maximized));
+        }
+        _ => return,
+    }
+    crate::window::set_cloaked(hwnd, true);
+    crate::window::fill_background(surface, hwnd);
+    crate::window::show_as_it_is(hwnd);
+    crate::window_state::enter_held_mode(hwnd);
+}
+
 /// Shows `surface`'s top-level window `hwnd`, in the mode nsh.json
 /// `window` opens it in. DWM composites it only once its background is
 /// drawn: it otherwise shows and animates the default light client surface,
@@ -944,13 +1030,14 @@ pub(crate) fn show_main(surface: &Rc<Surface>, hwnd: HWND) {
     surface.main_unshown.set(false);
     crate::window::set_cloaked(hwnd, true);
     crate::window::fill_background(surface, hwnd);
-    surface.paint();
     crate::window::show_as_it_is(hwnd);
+    crate::window_state::enter_held_mode(hwnd);
+    crate::window::sync_size_now(surface, hwnd);
+    surface.paint();
     crate::window::set_cloaked(hwnd, false);
     // The show's own messages worked the state out while the window was
     // still cloaked, and uncloaking sends the window none.
     crate::system::lifecycle_changed(surface);
-    crate::window_state::enter_held_mode(hwnd);
 }
 
 /// The content size of `hwnd` in points.
@@ -1005,9 +1092,13 @@ pub fn debug_output(text: &str) {
     unsafe { OutputDebugStringW(&HSTRING::from(text)) };
 }
 
-/// Shows `message` in an error box (a windowed program has no console).
+/// Shows `message` in an error box (a windowed program has no console). A
+/// headless app only logs it: nobody would see the box it waits in.
 pub fn fatal_error(message: &str) {
     log::error!("{message}");
+    if crate::headless::is_enabled() {
+        return;
+    }
     // SAFETY: valid strings; no owner window.
     unsafe {
         MessageBoxW(
@@ -1045,7 +1136,12 @@ mod tests {
         use nsh_core::platform::ColorScheme;
         let view = AppView::new(None, AppOptions::default()).unwrap();
         let surface = view.surface().clone();
-        let scheme = || surface.environment.get().color_scheme;
+        let scheme = || {
+            let app = surface.appearance.get();
+            app.resolve(surface.environment.get().color_scheme)
+        };
+        // What the engine hears, which resolves the app's own itself.
+        let system = || surface.environment.get().color_scheme;
         view.set_appearance(Appearance::Dark);
         assert_eq!(scheme(), ColorScheme::Dark);
         view.set_appearance(Appearance::Light);
@@ -1053,8 +1149,12 @@ mod tests {
         // The app's own appearance wins over the host's.
         crate::system::set_appearance(&surface, Appearance::Dark);
         assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(system(), ColorScheme::Light);
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(system(), ColorScheme::Dark);
         view.set_appearance(Appearance::Light);
         assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(system(), ColorScheme::Light);
         // Under "system" the host's again.
         crate::system::set_appearance(&surface, Appearance::System);
         assert_eq!(scheme(), ColorScheme::Light);
@@ -1199,6 +1299,59 @@ mod tests {
         let _ = unsafe { DestroyWindow(hwnd) };
     }
 
+    /// A main window without a frame has a client area while minimized, its
+    /// icon's: the app keeps the size it had (#7294).
+    #[test]
+    fn a_minimized_main_window_keeps_the_apps_size() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+        let view = AppView::make(
+            None,
+            AppOptions {
+                size: (480, 320),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+        let (surface, hwnd) = (view.surface(), view.hwnd());
+        let mut attrs = nsh_core::desktop::WindowAttributes::default();
+        attrs.frame = Some(nsh_core::desktop::WindowFrameStyle::None);
+        crate::shell::apply(surface, hwnd, &attrs);
+        // SAFETY: the test's own window.
+        let show = |command| unsafe {
+            let _ = ShowWindow(hwnd, command);
+        };
+        show(SW_SHOWNOACTIVATE);
+        let size = || (surface.pixel_size(), surface.environment.get().window);
+        let shown = size();
+        let made = content_size(hwnd);
+
+        show(SW_MINIMIZE);
+        let icon = content_size(hwnd).expect("a client area");
+        assert!(
+            icon.width.0 > 0.0 && icon.height.0 > 0.0 && Some(icon) != made,
+            "a minimized client area of its own, not {icon:?}"
+        );
+        assert_eq!(size(), shown, "minimized");
+        assert!(
+            surface
+                .environment
+                .get()
+                .window_state
+                .is_some_and(|state| state.minimized),
+            "the app hears that it is minimized"
+        );
+
+        show(SW_RESTORE);
+        assert_eq!(content_size(hwnd), made);
+        assert_eq!(size(), shown, "restored");
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
     /// A window with its title bar hidden over a backdrop goes without
     /// DWM's non-client rendering while zoomed, whose own caption buttons
     /// would show beside the drawn ones, and has it again once restored.
@@ -1294,6 +1447,91 @@ mod tests {
         assert!(!unregistering(
             args(&["-ToastActivated", "--nsh-unregister=1"]).into_iter()
         ));
+    }
+
+    #[test]
+    fn a_main_window_in_the_normal_mode_waits_hidden_for_its_show() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        if started_maximized() {
+            return;
+        }
+        let view = AppView::new(
+            None,
+            AppOptions {
+                size: (640, 400),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(view.hwnd());
+        pre_show_large_main(view.surface(), view.hwnd());
+        // SAFETY: plain query on the test's own window.
+        assert!(!unsafe { IsWindowVisible(view.hwnd()) }.as_bool());
+    }
+
+    #[test]
+    fn a_maximized_main_window_pre_shows_cloaked_and_syncs_size() {
+        use windows::Win32::{
+            Graphics::Dwm::{DWM_CLOAKED_APP, DWMWA_CLOAKED, DwmGetWindowAttribute},
+            UI::WindowsAndMessaging::{IsWindowVisible, IsZoomed},
+        };
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own window even on panic.
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let view = AppView::new(
+            None,
+            AppOptions {
+                size: (320, 240),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _guard = DestroyOnDrop(view.hwnd());
+        // SAFETY: plain query on the test's own window.
+        assert!(!unsafe { IsWindowVisible(view.hwnd()) }.as_bool());
+        let initial_pixels = view.surface().pixel_size();
+        crate::window::hold_mode(view.hwnd(), Some(WindowMode::Maximized));
+        // `pre_show_large_main` cloaks before any `ShowWindow`, preventing a
+        // visible desktop flash while maximizing to measure its real size.
+        pre_show_large_main(view.surface(), view.hwnd());
+        crate::window::sync_size_now(view.surface(), view.hwnd());
+
+        let mut cloaked = 0u32;
+        // SAFETY: queries DWM cloak state into a local `u32` on the test's own window.
+        unsafe {
+            DwmGetWindowAttribute(
+                view.hwnd(),
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .unwrap();
+        assert_eq!(cloaked & DWM_CLOAKED_APP, DWM_CLOAKED_APP);
+        // SAFETY: plain queries on the test's own window.
+        unsafe {
+            assert!(IsWindowVisible(view.hwnd()).as_bool());
+            assert!(IsZoomed(view.hwnd()).as_bool());
+        }
+        assert!(crate::window::held_mode(view.hwnd()).is_none());
+        let synced_pixels = view.surface().pixel_size();
+        assert!(
+            synced_pixels.0 > initial_pixels.0 && synced_pixels.1 > initial_pixels.1,
+            "expected maximized pixel size {synced_pixels:?} to exceed initial {initial_pixels:?}"
+        );
     }
 
     #[test]

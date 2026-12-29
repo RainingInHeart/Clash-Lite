@@ -1,156 +1,315 @@
 use super::*;
 
-const COPY_ICON: &str = include_str!("../../../assets/ui/copy.svg");
-const GLOBE_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>"#;
-const SHIELD_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>"#;
-const ALERT_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>"#;
-
-fn tip(label: impl Into<String>) -> View {
-    view()
-        .px_2()
-        .py_1()
-        .rounded(px(CHIP_RADIUS))
-        .bg(rgb(surface_elevated()))
-        .border_1()
-        .border_color(card_edge())
-        .shadow(thumb_shadow())
-        .child(
-            text(label.into())
-                .text_size(px(TEXT_CAPTION))
-                .text_color(rgb(ink())),
-        )
+fn sleeping_cat_svg(is_dark: bool) -> String {
+    let (pen, wire, cat, shade, line) = if is_dark {
+        ("#9bb0cb", "#738aa9", "#303f54", "#3c506b", "#393e46")
+    } else {
+        ("#6783a6", "#849cba", "#f7faff", "#dce6f3", "#e3e6eb")
+    };
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 244 106" fill="none" stroke="{pen}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+<ellipse cx="145" cy="87" rx="85" ry="4" fill="{shade}" stroke="none"/>
+<path d="M232 85H101M86 85H20" stroke="{line}" stroke-width="1.2"/>
+<path d="M136 77C139 35 173 26 197 43C213 54 217 78 198 82H135Z" fill="{cat}"/>
+<path d="M194 68C218 74 222 52 215 43C209 35 219 28 225 36C241 57 228 85 195 85H151Q140 84 143 76C146 68 174 69 194 68Z" fill="{shade}"/>
+<path d="M220 56l10-1m-14 9 10 4m-20 0 6 10" stroke="{wire}" stroke-width="3"/>
+<path d="M105 57Q102 42 108 28Q110 24 114 27L130 39Q142 36 153 39L169 27Q173 25 174 30Q179 44 176 56C194 78 166 85 142 85C112 85 90 77 105 57Z" fill="{cat}"/>
+<path d="M111 43l1-9 8 7m42 0 8-7 1 9" fill="{shade}" stroke="none"/>
+<path d="M119 61q4 5 9 0m23 0q4 5 9 0" stroke-width="2.6"/>
+<path d="M137 67h5l-2.5 2.4Z" fill="{pen}"/>
+<path d="M110 66l-12-2m12 6-10 2m69-6 12-2m-12 6 10 2" stroke-width="1.3"/>
+<path d="M126 85H97C89 85 91 75 100 75h15m41 10h-11c-11 0-9-10 1-10h9" fill="{cat}"/>
+<path d="M100 81l-1 3m6-3-1 3m41-3-1 3m6-3-1 3" stroke-width="1.25"/>
+<path d="M98 84H56C27 84 29 59 44 61C57 63 51 81 32 81H17" stroke="{wire}" stroke-width="2.5"/>
+<g transform="translate(20 76) rotate(-12)"><rect x="-12" y="0" width="13" height="9" rx="2" fill="{pen}" stroke="none"/><path d="M-13 2h-4m4 5h-4" stroke="{wire}"/></g>
+<path d="M81 45h6l-6 7h6m-17-23h8l-8 9h8" stroke="{wire}" stroke-width="1.6"/>
+</svg>"##
+    )
 }
 
-fn copy_address(s: &crate::service::Status) -> Option<String> {
-    if let Some(port) = s.http_port {
-        return Some(format!("http://127.0.0.1:{port}"));
-    }
-    let addr = s
-        .endpoint
-        .split_whitespace()
-        .find(|part| part.starts_with("127.0.0.1:"))?;
-    Some(format!("socks5://{addr}"))
-}
-
-fn takeover_tile(
-    icon_svg: &'static str,
-    label: &'static str,
-    detail: &'static str,
-    tile_color: u32,
-    active: bool,
-    enabled: bool,
-    press: impl Fn() + 'static,
-) -> nsh_base::ButtonElement {
-    let bg = if active {
-        tone_rgba(alpha(tile_color, 0x12), alpha(tile_color, 0x09))
-    } else {
-        rgb(surface_alt())
-    };
-    let border = if active {
-        tone_rgba(alpha(tile_color, 0x38), alpha(tile_color, 0x28))
-    } else {
-        hairline()
-    };
-    let hover_bg = if active {
-        tone_rgba(alpha(tile_color, 0x1b), alpha(tile_color, 0x0f))
-    } else {
-        rgb(hover_fill())
-    };
-    let hover_border = if active {
-        tone_rgba(alpha(tile_color, 0x4c), alpha(tile_color, 0x38))
-    } else {
-        control_edge()
-    };
-    let icon_bg = if active {
-        tone_rgba(alpha(tile_color, 0x26), alpha(tile_color, 0x16))
-    } else {
-        inset_bg()
-    };
-    let icon_border = if active {
-        tone_rgba(alpha(tile_color, 0x38), alpha(tile_color, 0x26))
-    } else {
-        hairline()
-    };
-    button()
-        .disabled(!enabled)
-        .on_press(press)
-        .flex_row()
-        .flex_1()
-        .min_w(px(210.))
-        .px(px(12.))
-        .py(px(10.))
-        .gap_3()
-        .items_center()
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .rounded(px(SUBCARD_RADIUS))
-        .border_curve(BorderCurve::Continuous)
+fn empty_subscription_jump_card(
+    page: Signal<Page>,
+    s: &clashlite::service::Status,
+    show_proxy_warn: bool,
+) -> AnyElement {
+    let jump_bg = tone(0x242e3e, 0xedf2f9);
+    let jump_hover = tone(0x2a364a, 0xe4edf8);
+    let jump_card = button()
+        .test_id("home-import-jump")
+        .accessibility_label(t().common.import_subscription)
+        .w_full()
+        .h(px(112.))
+        .px(px(24.))
+        .rounded(px(CARD_RADIUS))
+        .bg(jump_bg)
+        .group()
+        .cursor_pointer()
         .transition()
         .duration(MOTION_FAST)
-        .when(!enabled, |b| b.opacity(DISABLED_OPACITY))
-        .when(enabled, move |b| {
-            b.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-                .active(|s| s.opacity(PRESSED_OPACITY).scale(0.99))
-        })
-        .child(
-            view()
-                .flex_shrink_0()
-                .w(px(34.))
-                .h(px(34.))
-                .rounded(px(CONTROL_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .bg(icon_bg)
-                .border_1()
-                .border_color(icon_border)
-                .items_center()
-                .justify_center()
-                .child(symbol(
-                    icon_svg,
-                    16.,
-                    if active { tile_color } else { muted() },
-                )),
-        )
+        .hover(move |s| s.bg(jump_hover))
+        .active(|s| s.opacity(PRESSED_OPACITY))
+        .on_press(move || navigate(page, Page::Files))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.))
-                .gap(px(1.))
+                .gap(px(12.))
                 .child(
-                    text(label)
-                        .number_of_lines(1)
-                        .text_size(px(TEXT_BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(ink())),
+                    text(t().groups.empty_title)
+                        .text_size(px(TEXT_TITLE))
+                        .font_weight(crate::ui::components::weight_semibold())
+                        .text_color(ink()),
                 )
                 .child(
-                    text(detail)
-                        .number_of_lines(1)
-                        .text_size(px(TEXT_CAPTION))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(rgb(if active { tile_color } else { muted() })),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            text(t().common.import_subscription)
+                                .text_size(px(TEXT_BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(accent()),
+                        )
+                        .child(
+                            view()
+                                .transition_transform()
+                                .duration(MOTION_FAST)
+                                .group_hover(|s| s.translate_x(px(4.)))
+                                .child(symbol(ARROW_RIGHT, 15., accent())),
+                        ),
                 ),
         )
-        .child(toggle_track(active))
+        .child(dynamic(move || {
+            let is_dark = dark();
+            svg(nsh_core::element::ImageSrc::svg_markup(&sleeping_cat_svg(
+                is_dark,
+            )))
+            .w(px(178.))
+            .h(px(78.))
+        }));
+    let proxy_footer = show_proxy_warn.then(|| {
+        use clashlite::network::ProxyOwner;
+        let (label, endpoint) = match s.system_proxy.as_ref() {
+            None => (t().system_proxy.unknown, String::new()),
+            Some(proxy) => {
+                let label = match proxy.owner {
+                    ProxyOwner::External => t().system_proxy.external_app,
+                    ProxyOwner::Unknown => t().system_proxy.owner_unknown,
+                    ProxyOwner::None => t().system_proxy.inactive,
+                    ProxyOwner::Ours => t().system_proxy.managed,
+                };
+                let endpoint = proxy.endpoints.join(t().common.list_separator);
+                (label, endpoint)
+            }
+        };
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px(px(6.))
+            .h(px(36.))
+            .child(status_dot(warn_color(), 7.))
+            .child(text(label).text_size(px(TEXT_CAPTION)).text_color(muted()))
+            .child(view().flex_1())
+            .when(!endpoint.is_empty(), |v| {
+                v.child(
+                    text(endpoint)
+                        .text_size(px(TEXT_CAPTION))
+                        .text_color(muted()),
+                )
+            })
+    });
+    view()
+        .test_id("home-service")
+        .gap_2()
+        .child(jump_card)
+        .when_some(proxy_footer, |v, footer| v.child(footer))
+        .when(s.recovery, |v| {
+            v.child(
+                text(t().home.note.recovery)
+                    .number_of_lines(2)
+                    .text_color(warn_color())
+                    .text_size(px(TEXT_CAPTION)),
+            )
+        })
+        .into_element()
+}
+
+fn copy_port(inputs: Inputs, port: u16) {
+    let text = port.to_string();
+    let owner = inputs.owner;
+    run_task(owner, async move {
+        let result = nsh_core::element::set_clipboard_text(text).await;
+        if matches!(result, nsh_core::element::ClipboardWrite::Failed) {
+            inputs.notify_error(t().files.copy_failed);
+        } else {
+            inputs.feedback.mark_copied("home-port");
+            inputs.notify_info(&t().home.port_copied(port));
+        }
+    });
+}
+
+fn delay_control(
+    node_name: String,
+    delay: Option<u64>,
+    node_testing: bool,
+    can_test: bool,
+) -> AnyElement {
+    let hover = hover_fill();
+    let h = &t().home;
+    let enabled = can_test && !node_testing;
+    let (icon_el, label_text, label_color, show_retest) = if node_testing {
+        (
+            svg(nsh_core::element::ImageSrc::svg_markup(LOADER))
+                .w(px(14.))
+                .h(px(14.))
+                .text_color(muted())
+                .animate_spin()
+                .into_element(),
+            h.testing_delay.to_owned(),
+            muted(),
+            false,
+        )
+    } else if let Some(ms) = delay.filter(|&ms| ms > 0) {
+        let color = pages::latency(ms);
+        (
+            symbol(ZAP, 14., color).into_element(),
+            format!("{ms} ms"),
+            color,
+            true,
+        )
+    } else if delay == Some(0) {
+        (
+            symbol(ZAP, 14., warn_color()).into_element(),
+            h.delay_failed.to_owned(),
+            warn_color(),
+            true,
+        )
+    } else {
+        (
+            symbol(ZAP, 14., muted()).into_element(),
+            h.click_test_delay.to_owned(),
+            muted(),
+            false,
+        )
+    };
+    let tip = if node_testing {
+        h.testing_delay
+    } else if delay.is_some() {
+        h.retest_delay
+    } else {
+        h.click_test_delay
+    };
+    button()
+        .test_id("home-delay-test")
+        .accessibility_label(tip)
+        .tooltip(icon_tooltip(tip))
+        .disabled(!enabled)
+        .h(px(28.))
+        .px(px(6.))
+        .ml(px(-6.))
+        .rounded(px(CONTROL_RADIUS))
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .when(enabled, move |b| {
+            b.cursor_pointer()
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(hover))
+                .active(|s| s.opacity(PRESSED_OPACITY))
+        })
+        .when(!enabled && !node_testing, |b| b.opacity(DISABLED_OPACITY))
+        .on_press(move || {
+            session::send(Message::Proxy(clashlite::proxy::Request::NodeDelay(
+                node_name.clone(),
+            )))
+        })
+        .child(icon_el)
+        .child(
+            text(label_text)
+                .number_of_lines(1)
+                .text_size(px(TEXT_SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(label_color),
+        )
+        .when(show_retest, |b| b.child(symbol(REFRESH, 13., muted())))
+        .into_element()
+}
+
+fn port_control(inputs: Inputs, port: Option<u16>) -> AnyElement {
+    let h = &t().home;
+    match port {
+        Some(p) => {
+            let hover = hover_fill();
+            button()
+                .test_id("home-port-copy")
+                .accessibility_label(h.copy_port)
+                .tooltip(icon_tooltip(h.copy_port))
+                .h(px(28.))
+                .px(px(6.))
+                .rounded(px(CONTROL_RADIUS))
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .transition()
+                .duration(MOTION_FAST)
+                .hover(move |s| s.bg(hover))
+                .active(|s| s.opacity(PRESSED_OPACITY))
+                .on_press(move || copy_port(inputs, p))
+                .child(
+                    text(format!("{} {p}", h.proxy_port))
+                        .number_of_lines(1)
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(muted()),
+                )
+                .child(dynamic(move || {
+                    feedback::copy_glyph(COPY, 14., muted(), inputs.feedback.is_copied("home-port"))
+                }))
+                .into_element()
+        }
+        None => view()
+            .test_id("home-port-empty")
+            .h(px(28.))
+            .flex_row()
+            .items_center()
+            .child(
+                text(format!("{} —", h.proxy_port))
+                    .number_of_lines(1)
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(muted()),
+            )
+            .into_element(),
+    }
 }
 
 pub(in crate::ui) fn home(page: Signal<Page>, inputs: Inputs) -> impl IntoElement {
-    let mut s = session::status().as_ref().clone();
-    if let Some(layout) = inputs.dashboard.get() {
-        s.prefs.dashboard = layout;
-    }
+    let s = session::status();
+    let dashboard = inputs.dashboard.get().unwrap_or(s.prefs.dashboard);
     let running = s.phase == Phase::Running;
-    let has_takeover = s.network.system() || s.network.tun();
+    let proxy_active = running && s.network.active();
     let warning = commands::takeover_warning(&s);
     let empty = s.yaml.is_empty();
+    let show_proxy_warn = warning.is_some()
+        || s.system_proxy.as_ref().is_some_and(|p| {
+            matches!(
+                p.owner,
+                clashlite::network::ProxyOwner::External | clashlite::network::ProxyOwner::Unknown
+            ) || (s.network.system() && p.owner == clashlite::network::ProxyOwner::None)
+        });
+    if empty && s.phase == Phase::Idle && !s.library.busy {
+        let status = empty_subscription_jump_card(page, &s, show_proxy_warn);
+        return dashboard::layout(page, inputs, &s, dashboard, status);
+    }
     let phase = match s.phase {
-        Phase::Running if has_takeover => t().home.running,
-        Phase::Running => t().home.running_local_only,
+        Phase::Running if proxy_active => t().home.service,
+        Phase::Running => t().home.ready,
         Phase::Starting => t().home.starting,
         Phase::Idle if s.library.busy => t().phase.processing,
         Phase::Idle if empty => t().phase.no_profile,
@@ -159,376 +318,281 @@ pub(in crate::ui) fn home(page: Signal<Page>, inputs: Inputs) -> impl IntoElemen
         Phase::Idle => t().home.idle,
         Phase::Connecting => t().home.connecting,
     };
-    let has_err = s.error.is_some() || s.network_error.is_some();
-    let hero_color = if has_err {
+    let hint = if running {
+        t().home.hint_running(s.mode.label(), &s.endpoint)
+    } else if s.phase == Phase::Starting {
+        t().home.hint_starting.into()
+    } else if s.library.busy {
+        t().home.hint_processing.into()
+    } else if empty {
+        t().home.hint_empty.into()
+    } else {
+        s.prefs.mixed_port.map_or_else(
+            || t().home.profile_ports.to_string(),
+            |p| t().home.mixed_port(p),
+        )
+    };
+    let hero_color = if s.error.is_some() || s.network_error.is_some() {
         danger_color()
-    } else if running && (!has_takeover || warning.is_some()) {
-        warn_color()
-    } else if running {
+    } else if proxy_active {
         mint()
-    } else if s.phase == Phase::Starting || s.library.busy || (s.available && !empty) {
-        accent()
     } else {
         muted()
     };
-    let hero_tint = if has_err {
-        Some(danger_color())
-    } else if running && (!has_takeover || warning.is_some()) {
-        Some(warn_color())
-    } else if running {
-        Some(mint())
-    } else if s.phase == Phase::Starting || s.library.busy {
-        Some(accent())
+    let active_node = running.then(session::groups).flatten().and_then(|snap| {
+        dashboard::exit_node(&snap, s.mode).map(|(_, name)| {
+            let node = snap.nodes.get(&name);
+            let kind = node.map(|n| n.kind.as_str());
+            let flag = regions::node_flag(&name, kind);
+            let delay = node.and_then(|n| n.delay);
+            (name, flag, delay)
+        })
+    });
+    let map_widget = if proxy_active || active_node.is_some() {
+        dashboard::exit_map(inputs, &s)
     } else {
-        None
+        region_map::world_view()
     };
-
-    let subtitle: AnyElement = if running && !s.endpoint.is_empty() {
-        let label = t().home.hint_running(s.mode.label(), &s.endpoint);
-        let addr = copy_address(&s).unwrap_or_else(|| s.endpoint.clone());
-        let hover = hover_fill();
-        let hover_border = control_edge();
-        view()
-            .flex_row()
-            .items_center()
-            .child(
-                button()
-                    .accessibility_label(t().home.copy_endpoint)
-                    .tooltip(tip(t().home.copy_endpoint))
-                    .cursor_pointer()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .py(px(4.))
-                    .rounded(px(PILL_RADIUS))
-                    .bg(inset_bg())
-                    .border_1()
-                    .border_color(well_edge())
-                    .transition()
-                    .duration(MOTION_FAST)
-                    .hover(move |v| v.bg(rgb(hover)).border_color(hover_border))
-                    .active(|v| v.opacity(PRESSED_OPACITY))
-                    .on_press(move || {
-                        let value = addr.clone();
-                        run_task(inputs.owner, async move {
-                            let res = nsh_core::element::set_clipboard_text(value).await;
-                            inputs.notify(
-                                if matches!(res, nsh_core::element::ClipboardWrite::Failed) {
-                                    t().files.copy_failed
-                                } else {
-                                    t().home.endpoint_copied
-                                },
-                            );
-                        });
-                    })
-                    .child(status_dot(hero_color, 5.5))
-                    .child(
-                        text(label)
-                            .tabular_nums()
-                            .number_of_lines(1)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(rgb(muted())),
-                    )
-                    .child(symbol(COPY_ICON, 12., faint())),
-            )
-            .into_element()
-    } else {
-        let hint = if running {
-            t().home.hint_running(s.mode.label(), &s.endpoint)
-        } else if s.phase == Phase::Starting {
-            t().home.hint_starting.into()
-        } else if s.library.busy {
-            t().home.hint_processing.into()
-        } else if empty {
-            t().home.hint_empty.into()
-        } else {
-            s.prefs.mixed_port.map_or_else(
-                || t().home.profile_ports.to_string(),
-                |p| t().home.mixed_port(p),
-            )
-        };
-        text(hint)
-            .tabular_nums()
-            .text_color(rgb(muted()))
-            .text_size(px(TEXT_SMALL))
-            .into_element()
-    };
-
-    let dot_halo = view()
-        .flex_shrink_0()
-        .w(px(20.))
-        .h(px(20.))
-        .rounded(px(PILL_RADIUS))
-        .bg(tone_rgba(alpha(hero_color, 0x26), alpha(hero_color, 0x1a)))
-        .items_center()
-        .justify_center()
-        .child(status_dot(hero_color, 8.5).when(busy_dot(&s), |d| d.animate_pulse()));
-
     let state = view()
         .flex_1()
-        .min_w(px(190.))
-        .gap(px(8.))
+        .min_w(px(180.))
+        .gap(px(6.))
         .child(
             view()
                 .flex_row()
-                .flex_wrap()
                 .gap_2()
                 .items_center()
-                .child(dot_halo)
+                .child(status_dot(hero_color, 8.).when(busy_dot(&s), |d| d.animate_pulse()))
                 .child(
                     text(phase)
-                        .font_weight(FontWeight::BOLD)
-                        .text_size(px(18.))
-                        .letter_spacing(px(-0.3))
-                        .text_color(rgb(ink())),
+                        .text_size(px(TEXT_SMALL))
+                        .font_weight(crate::ui::components::weight_semibold())
+                        .text_color(ink()),
                 )
-                .when(running && s.started_at != 0, |v| {
-                    let started_at = s.started_at;
+                .when(proxy_active && s.proxy_started_at != 0, |v| {
+                    let started_at = s.proxy_started_at;
                     v.child(
-                        view()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .rounded(px(PILL_RADIUS))
-                            .bg(inset_bg())
-                            .border_1()
-                            .border_color(well_edge())
-                            .child(
-                                text(move || {
-                                    let _ = inputs.home_tick.get();
-                                    let time =
-                                        crate::subscriptions::now().saturating_sub(started_at);
-                                    format!(
-                                        "{:02}:{:02}:{:02}",
-                                        time / 3600,
-                                        time / 60 % 60,
-                                        time % 60
-                                    )
-                                })
-                                .tabular_nums()
-                                .text_size(px(TEXT_CAPTION))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(muted())),
-                            ),
+                        text(move || {
+                            let _ = inputs.home_tick.get();
+                            let time = clashlite::subscriptions::now().saturating_sub(started_at);
+                            format!("{:02}:{:02}:{:02}", time / 3600, time / 60 % 60, time % 60)
+                        })
+                        .text_size(px(TEXT_SMALL))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(muted()),
                     )
                 }),
         )
-        .child(subtitle);
-
+        .when(active_node.is_none(), |v| {
+            let hint_text = if running && (s.http_port.is_some() || s.endpoint.is_empty()) {
+                s.mode.label().to_owned()
+            } else {
+                hint
+            };
+            v.child(subtle(hint_text))
+                .when(running, |v| v.child(port_control(inputs, s.http_port)))
+        })
+        .when_some(active_node, |v, (node_name, flag, delay)| {
+            let display = regions::without_flag(&node_name).to_owned();
+            let node_testing = s.delay_node.as_deref() == Some(node_name.as_str());
+            let can_test = running && !s.testing();
+            let show_sep = inputs.home_two_col.get();
+            v.child(
+                button()
+                    .self_start()
+                    .rounded(px(CONTROL_RADIUS))
+                    .px(px(2.))
+                    .py(px(1.))
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(PRESSED_OPACITY))
+                    .on_press(move || navigate(page, Page::Proxy))
+                    .when_some(flag, |b, f| b.child(emoji(f, 20.)))
+                    .child(
+                        text(display)
+                            .number_of_lines(1)
+                            .text_size(px(TEXT_PAGE))
+                            .font_weight(crate::ui::components::weight_bold())
+                            .text_color(ink()),
+                    )
+                    .child(chevron(true)),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(delay_control(node_name, delay, node_testing, can_test))
+                    .when(show_sep, |v| {
+                        v.child(view().w(px(1.)).h(px(12.)).bg(edge()))
+                    })
+                    .child(port_control(inputs, s.http_port)),
+            )
+        });
     let hero_row = view()
         .flex_row()
         .items_center()
-        .flex_wrap()
+        .justify_between()
         .gap_3()
         .child(state)
-        .child(if empty && s.phase == Phase::Idle {
-            task_action(
+        .child(map_widget)
+        .when(empty && s.phase == Phase::Idle, |v| {
+            v.child(task_action(
                 t().common.import_subscription,
                 true,
                 s.library.busy,
                 true,
                 move || navigate(page, Page::Files),
-            )
-        } else {
-            power_button(
-                running,
-                can_start(&s),
-                s.phase == Phase::Starting,
-                move || {
-                    session::send(Message::Run(if running {
-                        Action::Stop
-                    } else {
-                        Action::Start
-                    }))
-                },
-            )
+            ))
         });
-
-    let mut switches = view().flex_row().flex_wrap().gap_2();
-    for (key, icon_svg, tile_color, label, active) in [
+    let mut switches = view().flex_row().flex_wrap().items_center().gap_2();
+    for (key, id, icon, label, active) in [
         (
             "system",
-            GLOBE_ICON,
-            accent(),
+            "home-switch-system",
+            Page::Links,
             t().common.system_proxy,
             s.network.system(),
         ),
         (
             "tun",
-            SHIELD_ICON,
-            mint(),
+            "home-switch-tun",
+            Page::Rules,
             t().common.tun_mode,
             s.network.tun(),
         ),
     ] {
-        if key == "tun" && !crate::network::tun_supported() {
+        if key == "tun" && !clashlite::network::tun_supported() {
             continue;
         }
         let enabled = commands::can_toggle(&s, key, active);
-        let detail =
-            if (key == "tun" && s.tun_authorizing) || (key == "system" && s.proxy_authorizing) {
-                Some(t().home.waiting_auth)
-            } else if key == "system" && cfg!(target_os = "macos") {
-                Some(if active {
-                    warning.unwrap_or(t().home.takeover_active)
-                } else {
-                    t().home.takeover_off
-                })
+        let authorizing =
+            (key == "tun" && s.tun_authorizing) || (key == "system" && s.proxy_authorizing);
+        let detail = if authorizing {
+            Some(t().home.waiting_auth)
+        } else if key == "system" && cfg!(target_os = "macos") {
+            Some(if active {
+                warning.unwrap_or(t().home.takeover_active)
             } else {
-                None
-            };
+                t().home.takeover_off
+            })
+        } else {
+            None
+        };
+        // Only an authorization wait or a real takeover warning earns the
+        // extra line in styles without a status caption; the routine macOS
+        // takeover state stays in `detail`, which the detailed style alone
+        // shows, so the other styles keep their normal height.
+        let note = if authorizing {
+            Some(t().home.waiting_auth)
+        } else if key == "system" {
+            warning
+        } else {
+            None
+        };
         let detail = detail.unwrap_or(if active {
             t().common.on
         } else {
             t().common.off
         });
-        switches = switches.child(takeover_tile(
-            icon_svg,
-            label,
-            detail,
-            tile_color,
-            active,
-            enabled,
-            move || {
-                if let Some(msg) = commands::command(key, &session::status()) {
-                    session::send(msg);
-                }
-            },
-        ));
+        let tip = (cfg!(target_os = "macos") && !s.network.system() && !s.network.tun())
+            .then_some(t().home.note.mac_hint);
+        switches = switches.child(
+            view()
+                .relative()
+                .child(dynamic(move || {
+                    let err = inputs.feedback.is_switch_error(key);
+                    view().when(err, |v| {
+                        v.absolute()
+                            .top(px(-2.))
+                            .bottom(px(-2.))
+                            .left(px(-2.))
+                            .right(px(-2.))
+                            .rounded(px(CONTROL_RADIUS + 2.))
+                            .bg(feedback::error_ring_halo())
+                            .pointer_events(PointerEvents::None)
+                    })
+                }))
+                .child(proxy_switch(
+                    dashboard.proxy_switch_style,
+                    id,
+                    icon,
+                    label,
+                    detail,
+                    note,
+                    active,
+                    enabled,
+                    tip,
+                    move || {
+                        if let Some(msg) = commands::command(key, &session::status()) {
+                            session::send(msg);
+                        }
+                    },
+                )),
+        );
     }
-
+    let controls = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(switches)
+        .child(mode_bar_wide(s.mode, running));
     let hero = view()
         .gap_3()
         .child(hero_row)
-        .child(mode_bar_wide(s.mode, running))
-        .child(switches);
-
-    let err = s.error.clone().or_else(|| s.network_error.clone());
-    let show_proxy_status =
-        s.system_proxy.is_some() || (cfg!(target_os = "macos") && s.network.system());
-    let show_note = !(cfg!(windows)
-        && !s.recovery
-        && ((!running && !empty) || (running && s.network.system() && !s.network.tun())));
-    let has_footer = err.is_some() || show_proxy_status || show_note;
-
-    let mut footer = view().gap_2();
-    if let Some(e) = err {
-        let err_color = danger_color();
-        footer = footer.child(
-            view()
-                .p_3()
-                .gap_2()
-                .rounded(px(SUBCARD_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .border_1()
-                .border_color(tone_rgba(alpha(err_color, 0x42), alpha(err_color, 0x34)))
-                .bg(rgb(danger_soft()))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_start()
-                        .gap_2()
-                        .child(view().pt(px(1.)).child(symbol(ALERT_ICON, 15., err_color)))
-                        .child(
-                            text(e)
-                                .flex_1()
-                                .text_size(px(TEXT_SMALL))
-                                .text_color(rgb(err_color)),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(action(t().home.diagnose_now, true, move || {
-                            inputs.test_view.set(2);
-                            navigate(page, Page::Test);
-                        }))
-                        .child(ghost_button(t().home.view_logs, true, move || {
-                            inputs.log_core.set(true);
-                            navigate(page, Page::Logs);
-                        })),
-                ),
-        );
-    }
-    if show_proxy_status {
-        footer = footer.child(system_proxy_status(
-            s.system_proxy.as_ref(),
-            s.network.system(),
-        ));
-    }
-    if show_note {
-        let note_text = {
-            let n = &t().home.note;
-            if s.recovery {
-                n.recovery
-            } else if cfg!(target_os = "macos") {
-                if warning == Some(t().phase.takeover_unknown) {
-                    n.mac_unknown
-                } else if warning.is_some() {
-                    n.mac_external
-                } else if s.network.tun() {
-                    n.mac_tun
-                } else if s.network.system() {
-                    n.mac_active
-                } else {
-                    n.mac_hint
-                }
-            } else if !cfg!(windows) && s.network.tun() {
-                n.tun
-            } else if crate::network::experimental() {
-                n.experimental
-            } else if !cfg!(windows) && crate::network::supported() {
-                n.desktop
-            } else if !cfg!(windows) {
-                n.manual
-            } else if empty {
-                n.empty
-            } else if !running {
-                n.idle
-            } else if s.network.tun() {
-                n.tun
-            } else if s.network.system() {
-                n.system
-            } else {
-                n.neither
-            }
-        };
-        footer = footer.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py(px(10.))
-                .rounded(px(SUBCARD_RADIUS))
-                .border_curve(BorderCurve::Continuous)
-                .bg(inset_bg())
-                .border_1()
-                .border_color(well_edge())
-                .child(status_dot(hero_color, 5.5))
-                .child(
-                    text(note_text)
-                        .flex_1()
-                        .number_of_lines(2)
-                        .text_color(rgb(muted()))
-                        .text_size(px(TEXT_CAPTION)),
-                ),
-        );
-    }
-
+        .child(divider())
+        .child(controls);
     let status = view()
-        .flex_1()
-        .justify_between()
         .gap_3()
         .child(hero)
-        .when(has_footer, |v| v.child(footer));
-    dashboard::layout(page, inputs, &s, hero_tint, status.into_element())
+        .when(s.restart_exhausted, |v| {
+            v.child(
+                view()
+                    .relative()
+                    .flex_row()
+                    .child(dynamic(move || {
+                        let ring = feedback::control_ring_color(
+                            false,
+                            inputs.feedback.is_emphasized("home-retry"),
+                        );
+                        view().when(inputs.feedback.is_emphasized("home-retry"), |r| {
+                            r.absolute()
+                                .top(px(-2.))
+                                .bottom(px(-2.))
+                                .left(px(-2.))
+                                .right(px(-2.))
+                                .rounded(px(CONTROL_RADIUS + 2.))
+                                .bg(ring)
+                                .pointer_events(PointerEvents::None)
+                        })
+                    }))
+                    .child(action(t().home.retry_now, can_start(&s), || {
+                        session::send(Message::Run(Action::Start))
+                    })),
+            )
+        })
+        .when(show_proxy_warn, |v| {
+            v.child(system_proxy_status(
+                s.system_proxy.as_ref(),
+                s.network.system(),
+            ))
+        })
+        .when(s.recovery, |v| {
+            v.child(
+                text(t().home.note.recovery)
+                    .number_of_lines(2)
+                    .text_color(warn_color())
+                    .text_size(px(TEXT_CAPTION)),
+            )
+        });
+    dashboard::layout(page, inputs, &s, dashboard, status.into_element())
 }
-
-fn system_proxy_detail(proxy: &crate::network::SystemProxy) -> String {
+fn system_proxy_detail(proxy: &clashlite::network::SystemProxy) -> String {
     let mut parts = Vec::new();
     if !proxy.endpoints.is_empty() {
         parts.push(
@@ -548,12 +612,11 @@ fn system_proxy_detail(proxy: &crate::network::SystemProxy) -> String {
         parts.join(" · ")
     }
 }
-
 pub(in crate::ui) fn system_proxy_status(
-    proxy: Option<&crate::network::SystemProxy>,
+    proxy: Option<&clashlite::network::SystemProxy>,
     takeover_on: bool,
 ) -> impl IntoElement {
-    use crate::network::ProxyOwner;
+    use clashlite::network::ProxyOwner;
     let (warn, color, label, detail) = match proxy {
         None => (
             true,
@@ -598,40 +661,49 @@ pub(in crate::ui) fn system_proxy_status(
     view()
         .p_3()
         .rounded(px(SUBCARD_RADIUS))
-        .border_curve(BorderCurve::Continuous)
-        .bg(if warn { rgb(warn_soft()) } else { inset_bg() })
-        .border_1()
-        .border_color(if warn { rgb(warn_edge()) } else { well_edge() })
+        .bg(if warn { warn_soft() } else { surface_alt() })
         .flex_row()
         .gap_2()
         .items_start()
-        .child(
-            view()
-                .flex_shrink_0()
-                .w(px(18.))
-                .h(px(18.))
-                .rounded(px(PILL_RADIUS))
-                .bg(tone_rgba(alpha(color, 0x24), alpha(color, 0x18)))
-                .items_center()
-                .justify_center()
-                .child(status_dot(color, 7.)),
-        )
+        .child(status_dot(color, 8.))
         .child(
             view()
                 .flex_1()
                 .gap(px(2.))
                 .child(
                     text(label)
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .text_size(px(TEXT_SMALL))
-                        .text_color(rgb(if warn { warn_color() } else { ink() })),
+                        .text_color(if warn { warn_color() } else { ink() }),
                 )
                 .child(
                     text(detail)
-                        .tabular_nums()
                         .text_size(px(TEXT_CAPTION))
-                        .text_color(rgb(muted()))
+                        .text_color(muted())
                         .number_of_lines(2),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sleeping_cat_svg;
+
+    #[test]
+    fn sleeping_cat_illustration_renders_in_light_and_dark() {
+        for is_dark in [false, true] {
+            let markup = sleeping_cat_svg(is_dark);
+            let drawing = nsh_core::svg::drawing(&markup).expect("NSH must support SVG");
+            assert!(!drawing.ops.is_empty());
+            let pixels = nsh_core::svg::rasterize(markup.as_bytes(), 128).unwrap();
+            assert!(
+                pixels
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] > 0)
+            );
+        }
+    }
 }
