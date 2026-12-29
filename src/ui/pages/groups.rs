@@ -752,20 +752,6 @@ fn group_keycap(
         .on_press(move || {
             i.selected_group.set(select_name.clone());
         })
-        // Top-left micro indicator bar when chosen.
-        .when(chosen, |b| {
-            b.child(
-                view()
-                    .absolute()
-                    .left(px(9.))
-                    .top(px(7.))
-                    .w(px(11.))
-                    .h(px(2.))
-                    .rounded(px(3.))
-                    .bg(stamp)
-                    .pointer_events(PointerEvents::None),
-            )
-        })
         .child(
             view()
                 .flex_row()
