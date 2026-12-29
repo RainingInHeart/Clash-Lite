@@ -1,0 +1,21 @@
+name: Rust toolchain & cache
+description: Repair the pinned toolchain when the runner image ships a broken one, then restore dependencies.
+inputs:
+  cache-key:
+    description: Cache shared by jobs that compile the same way
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        if ! rustc -vV >/dev/null 2>&1; then
+          channel="$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain uninstall "$channel" || true
+          rm -rf "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/${channel}"*
+          rustup toolchain install "$channel" --profile minimal --component rustfmt --component clippy
+        fi
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        cache-on-failure: true
