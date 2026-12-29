@@ -224,7 +224,7 @@ pub(super) fn quota_body(q: &QuotaView) -> AnyElement {
                     .w_full()
                     .h(px(3.))
                     .rounded(px(PILL_RADIUS))
-                    .bg(tone(0x353b45, 0xe8ebf0))
+                    .bg(press_fill())
                     .overflow_hidden()
                     .when(ratio > 0.0, |track| {
                         track.child(

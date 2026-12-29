@@ -177,7 +177,7 @@ fn settings_header(i: Inputs, scroll_y: Signal<f32>, scroll_ref: ElementRef) -> 
         let active_tab = i.settings_tab.get();
         let searching = i.settings_search_open.get() || !i.settings_query.get().is_empty();
         let labels = tab_labels();
-        let search_btn_bg = tone(0x2e3034, 0xf0f1f3);
+        let search_btn_bg = surface_alt();
         let search_hover_bg = selected_fill();
 
         view()

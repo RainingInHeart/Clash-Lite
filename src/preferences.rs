@@ -122,7 +122,7 @@ pub enum Page {
 }
 
 pub const ACCENT_PRESETS: [u32; 8] = [
-    0x2f63d0, // Default Royal Blue
+    0xbd5635, // Default Terracotta
     0x00bcdf, // Cyan Blue
     0x6366f1, // Indigo
     0x8b5cf6, // Violet

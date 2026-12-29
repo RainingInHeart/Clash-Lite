@@ -107,14 +107,7 @@ fn mode_tabs_reactive(
         };
         let icon = view().child(dynamic(move || {
             let active = mode_sig.get() == m;
-            let running = running_sig.get();
-            let color = if active && running {
-                on_primary()
-            } else if active {
-                accent()
-            } else {
-                muted()
-            };
+            let color = if active { accent() } else { muted() };
             symbol(mode_icon(m), 15., color)
         }));
         let hover = hover_fill();
@@ -126,7 +119,7 @@ fn mode_tabs_reactive(
             .h(px(seg_h))
             .items_center()
             .justify_center()
-            .rounded(px(PILL_RADIUS))
+            .rounded(px(CONTROL_RADIUS - 1.))
             .text_size(px(TEXT_SMALL))
             .transition_colors()
             .duration(MOTION_CONTROL)
@@ -144,7 +137,7 @@ fn mode_tabs_reactive(
                 let active = mode_sig.get() == m;
                 let running = running_sig.get();
                 if active && running {
-                    on_primary()
+                    ink()
                 } else if active {
                     accent()
                 } else {
@@ -179,14 +172,23 @@ fn mode_tabs_reactive(
         .left(px(0.))
         .h(px(seg_h))
         .w(move || px(pill_metrics(mode_sig.get()).1))
-        .rounded(px(PILL_RADIUS))
+        .rounded(px(CONTROL_RADIUS - 1.))
         .bg(move || {
             if running_sig.get() {
-                primary_fill()
+                tone(0x4a4843, 0xffffff)
             } else {
                 selected_fill()
             }
         })
+        .border_1()
+        .border_color(move || {
+            if running_sig.get() {
+                with_alpha(edge_strong(), 160)
+            } else {
+                selected_edge()
+            }
+        })
+        .shadow_sm()
         .pointer_events(PointerEvents::None)
         .transition()
         .ease_spring(pill_spring())
@@ -202,10 +204,10 @@ fn mode_tabs_reactive(
         .min_w(px(0.))
         .items_center()
         .p(px(2.))
-        .rounded(px(PILL_RADIUS))
-        .bg(control())
+        .rounded(px(CONTROL_RADIUS + 1.))
+        .bg(press_fill())
         .border_1()
-        .border_color(edge())
+        .border_color(with_alpha(edge(), 140))
         .child(pill)
         .child(row)
 }
@@ -219,21 +221,17 @@ pub(in crate::ui) fn mode_bar_wide(mode: ProxyMode, running: bool) -> impl IntoE
             .into_iter()
             .map(|m| {
                 let active = m == mode;
+                let icon_color = if active { accent() } else { muted() };
                 let icon: AnyElement = match m {
-                    ProxyMode::Rule => glyph(Page::Rules).into_element(),
-                    ProxyMode::Global => glyph(Page::Proxy).into_element(),
-                    ProxyMode::Direct => symbol(
-                        ARROW_RIGHT,
-                        15.,
-                        if active && running {
-                            on_primary()
-                        } else if active {
-                            accent()
-                        } else {
-                            muted()
-                        },
-                    )
-                    .into_element(),
+                    ProxyMode::Rule => view()
+                        .text_color(icon_color)
+                        .child(glyph(Page::Rules))
+                        .into_element(),
+                    ProxyMode::Global => view()
+                        .text_color(icon_color)
+                        .child(glyph(Page::Proxy))
+                        .into_element(),
+                    ProxyMode::Direct => symbol(ARROW_RIGHT, 15., icon_color).into_element(),
                 };
                 SegmentSpec::new(m.label(), active, running, move || {
                     session::send(Message::Proxy(Request::Mode(m)))
@@ -268,9 +266,9 @@ fn toolset_icon_button(
     spinning: bool,
     press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    let tile_edge = tone(0x3c424b, 0xdfe3e9);
-    let hover_edge = tone(0x5c6b7e, 0xb5c7dc);
-    let hover_bg = tone(0x2d3239, 0xebedf1);
+    let tile_edge = edge_strong();
+    let hover_edge = with_alpha(accent(), 140);
+    let hover_bg = hover_fill();
     let glyph = svg(cached_svg(icon))
         .w(px(16.))
         .h(px(16.))
@@ -724,14 +722,12 @@ fn group_keycap(
         )
     };
 
-    let face = tone(0x343a43, 0xffffff);
-    let rim = tone(0x464d59, 0xd7dce4);
-    let side = tone(0x252a31, 0xe4e8ee);
-    let lip = tone(0x111418, 0xc6cdd7);
-    let recess = tone(0x243e60, 0xe2efff);
-    let rec_edge = tone(0x3f6897, 0xa6c8f6);
-    let stamp = tone(0x84bdfd, 0x1c67ca);
-    let hover_edge = tone(0x7595ba, 0x90aacc);
+    let face = surface();
+    let rim = edge_strong();
+    let recess = selected_fill();
+    let rec_edge = selected_edge();
+    let stamp = accent();
+    let hover_edge = with_alpha(accent(), 140);
 
     let select_name = g_name.clone();
     let icon_markup = group_keycap_icon(g);
@@ -740,7 +736,7 @@ fn group_keycap(
         .w_full()
         .h(px(38.))
         .justify_center()
-        .rounded(px(SUBCARD_RADIUS))
+        .rounded(px(CONTROL_RADIUS))
         .border_1()
         .border_color(if chosen { rec_edge } else { rim })
         .bg(if chosen { recess } else { face })
@@ -749,26 +745,27 @@ fn group_keycap(
         .tooltip(icon_tooltip(tip))
         .transition()
         .duration(KEYCAP_MOTION_MS)
-        .translate_y(px(if chosen { 2. } else { 0. }))
         .when(!chosen, move |b| {
             b.hover(move |s| s.border_color(hover_edge).text_color(stamp))
         })
-        .active(|s| s.translate_y(px(3.)))
+        .active(|s| s.opacity(PRESSED_OPACITY))
         .on_press(move || {
             i.selected_group.set(select_name.clone());
         })
-        // Top-left micro indicator bar (no glow).
-        .child(
-            view()
-                .absolute()
-                .left(px(9.))
-                .top(px(7.))
-                .w(px(11.))
-                .h(px(2.))
-                .rounded(px(3.))
-                .bg(if chosen { stamp } else { rim })
-                .pointer_events(PointerEvents::None),
-        )
+        // Top-left micro indicator bar when chosen.
+        .when(chosen, |b| {
+            b.child(
+                view()
+                    .absolute()
+                    .left(px(9.))
+                    .top(px(7.))
+                    .w(px(11.))
+                    .h(px(2.))
+                    .rounded(px(3.))
+                    .bg(stamp)
+                    .pointer_events(PointerEvents::None),
+            )
+        })
         .child(
             view()
                 .flex_row()
@@ -796,23 +793,9 @@ fn group_keycap(
         );
 
     let keycap = view()
-        .h(px(41.))
+        .h(px(38.))
         .when(scrollable, |v| v.min_w(px(128.)).flex_shrink(0.))
         .when(!scrollable, |v| v.flex_1().min_w(px(104.)))
-        // Bottom ~2px solid keycap thickness layer underneath the cap face.
-        .child(
-            view()
-                .absolute()
-                .left(px(0.))
-                .right(px(0.))
-                .top(px(3.))
-                .bottom(px(0.))
-                .rounded(px(SUBCARD_RADIUS))
-                .bg(if chosen { rec_edge } else { side })
-                .border_1()
-                .border_color(if chosen { rec_edge } else { lip })
-                .pointer_events(PointerEvents::None),
-        )
         .child(cap_btn);
 
     let test_id = g_name.clone();
@@ -878,7 +861,7 @@ fn group_board(
     let g_name = g.name.clone();
     let has_members = !g.members.is_empty();
     let can_test = running && has_members && g.kind != gt.all_kind;
-    let tile_edge = tone(0x3c424b, 0xdfe3e9);
+    let tile_edge = edge_strong();
 
     let search_box = {
         let g_name = g_name.clone();

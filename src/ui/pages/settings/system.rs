@@ -155,7 +155,7 @@ fn accent_control(current: Option<u32>, i: Inputs) -> impl IntoElement {
         let swatch = button()
             .w(px(24.))
             .h(px(24.))
-            .rounded(px(CARD_RADIUS))
+            .rounded(px(PILL_RADIUS))
             .items_center()
             .justify_center()
             .border(px(if selected { 1.5 } else { 0. }))
@@ -173,7 +173,9 @@ fn accent_control(current: Option<u32>, i: Inputs) -> impl IntoElement {
                     .bg(color)
                     .items_center()
                     .justify_center()
-                    .when(selected, |v| v.child(symbol(ICON_CHECK, 12., on_primary()))),
+                    .when(selected, |v| {
+                        v.child(symbol(ICON_CHECK, 12., fixed(0xffffff)))
+                    }),
             );
         swatches = swatches.child(swatch);
     }
@@ -182,7 +184,7 @@ fn accent_control(current: Option<u32>, i: Inputs) -> impl IntoElement {
     let custom_ring = button()
         .w(px(22.))
         .h(px(22.))
-        .rounded(px(SUBCARD_RADIUS))
+        .rounded(px(PILL_RADIUS))
         .border(px(2.5))
         .border_color(accent())
         .bg(surface())
@@ -1163,8 +1165,8 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                 match visual {
                     CheckVisual::Idle => (
                         primary_fill(),
-                        tone(0x3096ff, 0x1e84f0),
-                        tone(0x284e78, 0x1677e6),
+                        primary_hover(),
+                        primary_fill(),
                         on_primary(),
                         u.check,
                         REFRESH,
@@ -1173,10 +1175,10 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                         false,
                     ),
                     CheckVisual::Checking => (
-                        tone(0x1c334d, 0xe8f3ff),
-                        tone(0x1c334d, 0xe8f3ff),
-                        with_alpha(accent(), 64),
-                        tone(0x7ebfff, 0x146cd6),
+                        selected_fill(),
+                        selected_fill(),
+                        selected_edge(),
+                        accent(),
                         u.checking,
                         REFRESH,
                         false,
@@ -1184,10 +1186,10 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                         false,
                     ),
                     CheckVisual::UpToDate => (
-                        tone(0x17372e, 0xe6f7f1),
-                        tone(0x17372e, 0xe6f7f1),
+                        tone(0x1b2e26, 0xe9f5ef),
+                        tone(0x1b2e26, 0xe9f5ef),
                         with_alpha(mint(), 64),
-                        tone(0x58dab2, 0x0e8363),
+                        mint(),
                         u.up_to_date,
                         CHECK,
                         false,
@@ -1196,8 +1198,8 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                     ),
                     CheckVisual::Available => (
                         primary_fill(),
-                        tone(0x3096ff, 0x1e84f0),
-                        tone(0x284e78, 0x1677e6),
+                        primary_hover(),
+                        primary_fill(),
                         on_primary(),
                         u.found,
                         DOWNLOAD,
@@ -1206,10 +1208,10 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                         false,
                     ),
                     CheckVisual::Downloading => (
-                        tone(0x1c334d, 0xe8f3ff),
-                        tone(0x233f5e, 0xd8ebff),
-                        with_alpha(accent(), 64),
-                        tone(0x7ebfff, 0x146cd6),
+                        selected_fill(),
+                        press_fill(),
+                        selected_edge(),
+                        accent(),
                         u.progress,
                         REFRESH,
                         true,
@@ -1217,10 +1219,10 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                         false,
                     ),
                     CheckVisual::Verifying => (
-                        tone(0x1c334d, 0xe8f3ff),
-                        tone(0x1c334d, 0xe8f3ff),
-                        with_alpha(accent(), 64),
-                        tone(0x7ebfff, 0x146cd6),
+                        selected_fill(),
+                        selected_fill(),
+                        selected_edge(),
+                        accent(),
                         u.verifying,
                         REFRESH,
                         false,
@@ -1228,10 +1230,10 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                         false,
                     ),
                     CheckVisual::Ready => (
-                        tone(0x17372e, 0xe6f7f1),
-                        tone(0x1d4338, 0xd6efe5),
+                        tone(0x1b2e26, 0xe9f5ef),
+                        tone(0x22382f, 0xdbede4),
                         with_alpha(mint(), 64),
-                        tone(0x58dab2, 0x0e8363),
+                        mint(),
                         u.downloaded,
                         CHECK,
                         true,
@@ -1239,10 +1241,10 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
                         true,
                     ),
                     CheckVisual::Error => (
-                        tone(0x45282b, 0xfdebec),
-                        tone(0x543034, 0xfadadd),
+                        danger_soft(),
+                        tone(0x4b2e2a, 0xf7dcd7),
                         with_alpha(danger_color(), 64),
-                        tone(0xffada5, 0xc83741),
+                        danger_color(),
                         u.retry,
                         REFRESH,
                         true,

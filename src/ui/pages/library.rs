@@ -184,7 +184,7 @@ pub(in crate::ui) fn files(
         });
     };
     let hover = hover_fill();
-    let primary_hover = tone(0x3695f8, 0x1266c7);
+    let primary_hover = primary_hover();
     let fill = primary_fill();
     let paste_button = icon_button(
         CLIPBOARD,

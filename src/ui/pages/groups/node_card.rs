@@ -539,7 +539,7 @@ pub(super) fn node(
     let select_bottom_group = Arc::clone(&group);
     let select_bottom_id = Arc::clone(&id);
     let card_hover = if selected {
-        tone(0x23354c, 0xdeecff)
+        tone(0x3a2e25, 0xefe0d4)
     } else {
         hover_fill()
     };
@@ -548,16 +548,8 @@ pub(super) fn node(
         .overflow_hidden()
         .rounded(px(SUBCARD_RADIUS))
         .border_1()
-        .bg(if selected {
-            selected_fill()
-        } else {
-            surface_alt()
-        })
-        .border_color(if selected {
-            with_alpha(selected_edge(), 140)
-        } else {
-            edge()
-        })
+        .bg(if selected { selected_fill() } else { surface() })
+        .border_color(if selected { selected_edge() } else { edge() })
         .transition()
         .duration(MOTION_FAST)
         .when(enabled, move |v| v.hover(move |s| s.bg(card_hover)))

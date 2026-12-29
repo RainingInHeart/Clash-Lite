@@ -1220,7 +1220,7 @@ pub(super) fn connection_detail_modal(
     let host_domain = clashlite::routing::domain(host_only(&flow.host));
     let proc_name = (!flow.process.is_empty()).then(|| flow.process.clone());
     let has_rule_target = host_domain.is_some() || proc_name.is_some();
-    let primary_hover = tone(0x3695f8, 0x1266c7);
+    let primary_hover = primary_hover();
     let rule_menu_trigger = view()
         .test_id("flow-detail-new-rule")
         .h(px(34.))

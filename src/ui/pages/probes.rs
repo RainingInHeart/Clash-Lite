@@ -187,7 +187,7 @@ fn rate_ratio(rate: u64, max_rate: u64) -> f32 {
 }
 
 fn panel_card(is_dark: bool, child: impl IntoElement) -> View {
-    let border = tone(0x383e47, 0xdee2e8);
+    let border = edge();
     view()
         .w_full()
         .p_4()
@@ -777,14 +777,12 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             )
         });
 
-    // Site keycap tiles.
-    let cap_edge_normal = tone(0x383e47, 0xdee2e8);
-    let cap_edge_fail = tone(0x784846, 0xedc6c3);
-    let cap_edge_refused = tone(0x745939, 0xedd5b0);
-    let cap_edge_hover = tone(0x739ac6, 0x7d9fc8);
-    let cap_lip_bg = tone(0x101316, 0xe5e8ed);
-    let cap_lip_edge = tone(0x101316, 0xdce0e7);
-    let badge_ring = tone(0x282c33, 0xffffff);
+    // Site tiles.
+    let cap_edge_normal = edge();
+    let cap_edge_fail = tone(0x6e4139, 0xe8c5be);
+    let cap_edge_refused = tone(0x665031, 0xe8d5b0);
+    let cap_edge_hover = with_alpha(accent(), 140);
+    let badge_ring = surface();
 
     let mut tiles = Vec::with_capacity(SITES.len());
     for index in 0..SITES.len() {
@@ -870,7 +868,7 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .rounded(px(CARD_RADIUS))
             .border_1()
             .border_color(border_color)
-            .bg(if is_dark { surface_alt() } else { surface() })
+            .bg(surface())
             .items_center()
             .justify_center()
             .gap(px(4.))
@@ -881,8 +879,8 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
             .duration(130.)
             .when(tile_enabled, move |b| {
                 b.cursor_pointer()
-                    .hover(move |st| st.border_color(cap_edge_hover).translate_y(px(-1.)))
-                    .active(|st| st.translate_y(px(2.)))
+                    .hover(move |st| st.border_color(cap_edge_hover))
+                    .active(|st| st.opacity(PRESSED_OPACITY))
             })
             .when(!tile_enabled && !busy[index], |b| b.opacity(0.75))
             .on_press(move || checks.run(index))
@@ -902,25 +900,7 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                     .number_of_lines(1),
             );
 
-        tiles.push(
-            site_tile_slot()
-                .h(px(120.))
-                // Bottom ~2px solid keycap thickness layer underneath the cap face.
-                .child(
-                    view()
-                        .absolute()
-                        .left(px(0.))
-                        .right(px(0.))
-                        .top(px(3.))
-                        .bottom(px(0.))
-                        .rounded(px(CARD_RADIUS))
-                        .bg(cap_lip_bg)
-                        .border_1()
-                        .border_color(cap_lip_edge)
-                        .pointer_events(PointerEvents::None),
-                )
-                .child(cap_face),
-        );
+        tiles.push(site_tile_slot().h(px(117.)).child(cap_face));
     }
 
     let mut grid = view().gap(px(12.)).pt(px(4.)).pb(px(6.));
@@ -988,7 +968,7 @@ pub(in crate::ui) fn tests(i: Inputs, page: Signal<Page>) -> impl IntoElement {
                             .min_w(px(60.))
                             .h(px(6.))
                             .rounded(px(PILL_RADIUS))
-                            .bg(tone(0x353b45, 0xe8ebf0))
+                            .bg(press_fill())
                             .overflow_hidden()
                             .when(ratio > 0.0, |track| {
                                 track.child(

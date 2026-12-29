@@ -577,7 +577,7 @@ pub(super) fn shell(
             .border_t_1()
             .border_l_1()
             .border_color(edge())
-            .rounded_tl(px(14.))
+            .rounded_tl(px(CARD_RADIUS))
             .child(full_page_header(sections, page, rev, inputs))
             .child(view().flex_1().child(make_body_frame()));
         // Keep the background independent of traffic samples. Replacing a
@@ -750,8 +750,8 @@ fn with_overlays(root: View, page: Signal<Page>, inputs: Inputs, shell_width: Si
             }
         });
 
-        let card_bg = tone(0x1f2228, 0xffffff);
-        let card_edge = tone(0x363b45, 0xe2e6ed);
+        let card_bg = surface();
+        let card_edge = edge();
 
         view()
             .absolute()
@@ -843,7 +843,7 @@ fn page_content(
     if current == Page::Logs || main_settings {
         return view()
             .flex_1()
-            .rounded_tl(px(14.))
+            .rounded_tl(px(CARD_RADIUS))
             .overflow_hidden()
             .when(save_failed && !main_settings, |v| {
                 v.child(
@@ -924,10 +924,8 @@ fn sidebar_overlay(page: Signal<Page>, anim: SidebarAnim, inputs: Inputs) -> imp
                 .left(px(0.))
                 .right(px(0.))
                 .h(px(38.))
-                .rounded(px(SUBCARD_RADIUS))
-                .bg(tone(0x1f3654, 0xd8e8ff))
-                .border_1()
-                .border_color(with_alpha(accent(), 36))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(press_fill())
                 .pointer_events(PointerEvents::None)
                 .opacity(visible)
                 .scale(if visible > 0. { 1. } else { 0.96 })
@@ -970,10 +968,8 @@ fn sidebar_overlay(page: Signal<Page>, anim: SidebarAnim, inputs: Inputs) -> imp
                 .left(px(0.))
                 .right(px(0.))
                 .h(px(38.))
-                .rounded(px(SUBCARD_RADIUS))
-                .bg(tone(0x1f3654, 0xd8e8ff))
-                .border_1()
-                .border_color(with_alpha(accent(), 36))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(press_fill())
                 .pointer_events(PointerEvents::None)
                 .opacity(if active { 1_f32 } else { 0_f32 })
                 .scale(if active { 1. } else { 0.96 })
@@ -1112,7 +1108,7 @@ fn window_buttons() -> impl IntoElement {
                 .hover(move |s| {
                     let s = s.bg(hover);
                     if close {
-                        s.text_color(on_primary())
+                        s.text_color(fixed(0xffffff))
                     } else {
                         s.text_color(ink())
                     }

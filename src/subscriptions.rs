@@ -2082,7 +2082,10 @@ proxy-providers:
             .map(|card| library.node_summary(card))
             .collect();
         let f = &t().files;
-        assert_eq!(said, [Some(f.sources(2)), Some(f.nodes(12)), Some(f.nodes(0))]);
+        assert_eq!(
+            said,
+            [Some(f.sources(2)), Some(f.nodes(12)), Some(f.nodes(0))]
+        );
     }
 
     #[test]
