@@ -15,22 +15,13 @@ pub(in crate::ui) fn set_accent(accent: Option<u32>) {
     ACCENT_RGB.store(encoded, Ordering::Relaxed);
 }
 
-fn custom_accent() -> Option<u32> {
+pub(super) fn custom_accent() -> Option<u32> {
     let raw = ACCENT_RGB.load(Ordering::Relaxed);
     if raw & 0x0100_0000 != 0 {
         Some(raw & 0x00ff_ffff)
     } else {
         None
     }
-}
-
-fn blend_rgb(base: u32, target: u32, weight: f32) -> u32 {
-    let w = weight.clamp(0.0, 1.0);
-    let mix = |a: u32, b: u32| -> u32 { ((a as f32) * (1.0 - w) + (b as f32) * w).round() as u32 };
-    let r = mix((base >> 16) & 0xff, (target >> 16) & 0xff);
-    let g = mix((base >> 8) & 0xff, (target >> 8) & 0xff);
-    let b = mix(base & 0xff, target & 0xff);
-    (r << 16) | (g << 8) | b
 }
 
 pub(super) const TAP_H: f32 = 36.;
@@ -92,7 +83,7 @@ pub(super) fn fixed(hex: u32) -> AdaptiveColor {
 pub(super) fn with_alpha(color: AdaptiveColor, alpha: u8) -> AdaptiveColor {
     color.opacity(f32::from(alpha) / 255.)
 }
-fn tone_of(t: crate::ui_shared::tokens::Tone) -> AdaptiveColor {
+pub(super) fn tone_of(t: crate::ui_shared::tokens::Tone) -> AdaptiveColor {
     tone(t.dark, t.light)
 }
 pub(super) fn rail() -> AdaptiveColor {
@@ -113,6 +104,10 @@ pub(super) fn control() -> AdaptiveColor {
 pub(super) fn edge() -> AdaptiveColor {
     tone_of(crate::ui_shared::tokens::EDGE)
 }
+/// Slightly firmer hairline for interactive controls, inputs, and buttons.
+pub(super) fn edge_strong() -> AdaptiveColor {
+    tone_of(crate::ui_shared::theme_custom::EDGE_STRONG)
+}
 pub(super) fn ink() -> AdaptiveColor {
     tone_of(crate::ui_shared::tokens::INK)
 }
@@ -132,32 +127,26 @@ pub(super) fn primary_fill() -> AdaptiveColor {
     )
 }
 pub(super) fn primary_hover() -> AdaptiveColor {
-    match custom_accent() {
-        Some(rgb) => tone(
-            blend_rgb(rgb, 0xffffff, 0.18),
-            blend_rgb(rgb, 0x000000, 0.12),
-        ),
-        None => tone(0x3695f8, 0x1266c7),
-    }
+    tone(
+        crate::ui_shared::tokens::primary_hover_rgb(true, custom_accent()),
+        crate::ui_shared::tokens::primary_hover_rgb(false, custom_accent()),
+    )
 }
 pub(super) fn active_card_edge() -> AdaptiveColor {
-    match custom_accent() {
-        Some(rgb) => tone(
-            blend_rgb(0x1d1f23, rgb, 0.45),
-            blend_rgb(0xffffff, rgb, 0.48),
-        ),
-        None => tone(0x426da0, 0x80b6fc),
-    }
+    tone(
+        crate::ui_shared::theme_custom::active_card_edge_rgb(true, custom_accent()),
+        crate::ui_shared::theme_custom::active_card_edge_rgb(false, custom_accent()),
+    )
 }
 pub(super) fn progress_track() -> AdaptiveColor {
-    tone(0x353943, 0xe9ecf1)
+    tone_of(crate::ui_shared::theme_custom::PROGRESS_TRACK)
 }
 pub(super) fn progress_muted_fill() -> AdaptiveColor {
-    tone(0x8092aa, 0x96a8be)
+    tone_of(crate::ui_shared::theme_custom::PROGRESS_MUTED_FILL)
 }
 /// Subtle neutral fill for secondary action buttons placed inside a card surface.
 pub(super) fn card_action_fill() -> AdaptiveColor {
-    tone(0x24262b, 0xf7f8fa)
+    tone_of(crate::ui_shared::theme_custom::CARD_ACTION_FILL)
 }
 pub(super) fn upload_tint() -> AdaptiveColor {
     tone_of(crate::ui_shared::tokens::UPLOAD_TINT)
@@ -186,7 +175,7 @@ fn plot_uses_the_desktop_accent_for_each_theme() {
             assert_eq!(
                 resolved_accent_hex(Some(color), night),
                 if night {
-                    blend_rgb(color, 0xffffff, 0.22)
+                    crate::ui_shared::tokens::blend_rgb(color, 0xffffff, 0.22)
                 } else {
                     color
                 }
@@ -205,6 +194,10 @@ pub(super) fn mint_hex() -> u32 {
 pub(super) fn hover_fill() -> AdaptiveColor {
     tone_of(crate::ui_shared::tokens::HOVER_FILL)
 }
+/// Stronger warm tint for pressed states, active nav pills, and segment tracks.
+pub(super) fn press_fill() -> AdaptiveColor {
+    tone_of(crate::ui_shared::theme_custom::PRESS_FILL)
+}
 /// Hover fill for items on the darker sidebar rail.
 pub(super) fn rail_hover() -> AdaptiveColor {
     tone_of(crate::ui_shared::tokens::RAIL_HOVER)
@@ -216,6 +209,12 @@ pub(super) fn selected_fill() -> AdaptiveColor {
         crate::ui_shared::tokens::selected_fill_rgb(false, custom_accent()),
     )
 }
+pub(super) fn selected_hover() -> AdaptiveColor {
+    tone(
+        crate::ui_shared::theme_custom::selected_hover_rgb(true, custom_accent()),
+        crate::ui_shared::theme_custom::selected_hover_rgb(false, custom_accent()),
+    )
+}
 pub(super) fn selected_edge() -> AdaptiveColor {
     tone(
         crate::ui_shared::tokens::selected_edge_rgb(true, custom_accent()),
@@ -223,14 +222,14 @@ pub(super) fn selected_edge() -> AdaptiveColor {
     )
 }
 pub(super) fn danger_fill() -> AdaptiveColor {
-    fixed(crate::ui_shared::tokens::DANGER_FILL.dark)
+    tone_of(crate::ui_shared::tokens::DANGER_FILL)
 }
 fn danger_hover() -> AdaptiveColor {
-    fixed(crate::ui_shared::tokens::DANGER_FILL_HOVER.dark)
+    tone_of(crate::ui_shared::tokens::DANGER_FILL_HOVER)
 }
-/// Foreground on the primary (brand-blue) fill, identical in both palettes.
+/// Foreground on the primary fill (dark ink on warm dark terracotta, white on light terracotta).
 pub(super) fn on_primary() -> AdaptiveColor {
-    fixed(crate::ui_shared::tokens::ON_PRIMARY.dark)
+    tone_of(crate::ui_shared::tokens::ON_PRIMARY)
 }
 /// Faint red behind destructive icon buttons such as closing a connection.
 pub(super) fn danger_soft() -> AdaptiveColor {
@@ -371,7 +370,7 @@ pub(super) fn chevron(down: bool) -> impl IntoElement {
 }
 
 pub(super) fn add_button(enabled: bool, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
-    let hover = tone(0x263a54, 0xd8eaff);
+    let hover = press_fill();
     button()
         .w(px(28.))
         .h(px(28.))
@@ -551,15 +550,15 @@ pub(super) fn toggle_track(active: bool) -> impl IntoElement {
     let track_bg = if active {
         primary_fill()
     } else {
-        tone(0x3a3e44, 0xd4d9e0)
+        tone_of(crate::ui_shared::tokens::TOGGLE_TRACK_OFF)
     };
     let track_edge = if active {
         primary_fill()
     } else {
-        tone(0x4a4f57, 0xc3c9d1)
+        tone_of(crate::ui_shared::tokens::TOGGLE_TRACK_OFF_EDGE)
     };
-    let grip = tone(0xadb4be, 0xbbc1c9);
-    let ring = tone(0x8b94a1, 0x8b94a1);
+    let grip = tone_of(crate::ui_shared::tokens::TOGGLE_GRIP);
+    let ring = tone_of(crate::ui_shared::tokens::TOGGLE_RING);
     view()
         .w(px(40.))
         .h(px(22.))
@@ -606,7 +605,7 @@ pub(super) fn toggle_track(active: bool) -> impl IntoElement {
                 .w(px(19.))
                 .h(px(18.))
                 .rounded(px(CHIP_RADIUS))
-                .bg(on_primary())
+                .bg(fixed(crate::ui_shared::theme_custom::ON_FILLED_WHITE))
                 .shadow_sm()
                 .flex_row()
                 .items_center()
@@ -823,7 +822,7 @@ pub(super) fn action(
         .justify_center()
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .text_color(ink())
         .text_size(px(TEXT_SMALL))
@@ -857,7 +856,7 @@ pub(super) fn action_icon(
         .gap(px(7.))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .text_color(ink())
         .text_size(px(TEXT_SMALL))
@@ -929,7 +928,7 @@ fn danger_style(b: nsh_base::ButtonElement) -> nsh_base::ButtonElement {
     b.cursor_pointer()
         .bg(danger_fill())
         .border_color(danger_fill())
-        .text_color(on_primary())
+        .text_color(fixed(crate::ui_shared::theme_custom::ON_FILLED_WHITE))
         .hover(|s| s.bg(danger_hover()).border_color(danger_hover()))
         .active(|s| s.opacity(PRESSED_OPACITY).scale(PRESSED_SCALE))
 }
@@ -1122,9 +1121,13 @@ pub(super) fn chip_action(
         .px_3()
         .items_center()
         .justify_center()
-        .rounded(px(PILL_RADIUS))
+        .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(if selected { selected_edge() } else { edge() })
+        .border_color(if selected {
+            selected_edge()
+        } else {
+            edge_strong()
+        })
         .bg(if selected { selected_fill() } else { control() })
         .text_size(px(TEXT_SMALL))
         .text_color(if selected { accent() } else { muted() })
@@ -1306,7 +1309,7 @@ fn sliding_segmented_sized(
             .h(px(seg_h))
             .items_center()
             .justify_center()
-            .rounded(px(PILL_RADIUS))
+            .rounded(px(CONTROL_RADIUS - 1.))
             .text_size(px(if size == SegmentSize::Large {
                 TEXT_BODY
             } else {
@@ -1327,7 +1330,7 @@ fn sliding_segmented_sized(
                 .text_color(if active { accent() } else { muted() })
         } else if active {
             b.cursor_pointer()
-                .text_color(on_primary())
+                .text_color(ink())
                 .active(|s| s.scale(PRESSED_SCALE))
         } else {
             let hover = hover_fill();
@@ -1348,11 +1351,16 @@ fn sliding_segmented_sized(
         .left(px(0.))
         .h(px(seg_h))
         .w(px(pill_w))
-        .rounded(px(PILL_RADIUS))
+        .rounded(px(CONTROL_RADIUS - 1.))
         .bg(if active_enabled {
-            primary_fill()
+            tone_of(crate::ui_shared::theme_custom::SEGMENT_THUMB)
         } else {
             selected_fill()
+        })
+        .when(active_enabled, |v| {
+            v.border_1()
+                .border_color(with_alpha(edge_strong(), 160))
+                .shadow_sm()
         })
         .pointer_events(PointerEvents::None)
         .opacity(pill_visible)
@@ -1369,10 +1377,10 @@ fn sliding_segmented_sized(
         .min_w(px(0.))
         .items_center()
         .p(px(inset))
-        .rounded(px(PILL_RADIUS))
-        .bg(control())
+        .rounded(px(CONTROL_RADIUS + 1.))
+        .bg(press_fill())
         .border_1()
-        .border_color(edge());
+        .border_color(with_alpha(edge(), 140));
     bar.child(pill).child(row)
 }
 
@@ -1400,7 +1408,7 @@ pub(super) fn segment_button_with_icon(
         .h(px(BTN_H - 6.))
         .items_center()
         .justify_center()
-        .rounded(px(PILL_RADIUS))
+        .rounded(px(CONTROL_RADIUS - 1.))
         .text_size(px(TEXT_SMALL))
         .transition()
         .duration(MOTION_CONTROL)
@@ -1419,8 +1427,11 @@ pub(super) fn segment_button_with_icon(
     }
     if active {
         b.cursor_pointer()
-            .bg(primary_fill())
-            .text_color(on_primary())
+            .bg(tone_of(crate::ui_shared::theme_custom::SEGMENT_THUMB))
+            .border_1()
+            .border_color(with_alpha(edge_strong(), 160))
+            .shadow_sm()
+            .text_color(ink())
             .active(|s| s.scale(PRESSED_SCALE))
     } else {
         let hover = hover_fill();
@@ -1974,7 +1985,7 @@ pub(super) fn dropdown_state(
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .when(enabled, |v| v.cursor_pointer().hover(move |s| s.bg(hover)))
         .when(!enabled, |v| v.opacity(DISABLED_OPACITY))
@@ -2062,7 +2073,7 @@ pub(super) fn field(value: Signal<String>, hint: &'static str) -> impl IntoEleme
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .px_3()
 }
@@ -2086,7 +2097,7 @@ pub(super) fn multiline_field(
         .max_h(px(min_h * 3.))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .px_3()
         .py_2()
@@ -2110,7 +2121,7 @@ pub(super) fn field_submit(
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .px_3()
 }
@@ -2126,7 +2137,7 @@ pub(super) fn masked_field(value: Signal<String>, hint: &'static str) -> impl In
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .px_3()
 }
@@ -2176,7 +2187,7 @@ pub(super) fn search_field(
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge())
+        .border_color(edge_strong())
         .bg(control())
         .px_3()
 }
@@ -2238,7 +2249,7 @@ pub(super) fn modal_panel(
             view()
                 .absolute()
                 .inset_0()
-                .bg(rgba(0x00000078))
+                .bg(rgba(crate::ui_shared::theme_custom::SCRIM_RGBA))
                 .test_id("modal-backdrop")
                 .when(backdrop_close, |v| v.on_press(on_close)),
         )
@@ -2248,11 +2259,11 @@ pub(super) fn modal_panel(
                 .max_w(px(max_width))
                 .when_some(height, |v, h| v.h(relative(h)))
                 .when(height.is_none(), |v| v.max_h(relative(0.92)))
-                .bg(surface())
+                .bg(backdrop())
                 .border_1()
                 .border_color(edge())
                 .text_color(ink())
-                .rounded(px(CARD_RADIUS))
+                .rounded(px(CARD_RADIUS + 2.))
                 .when(padded, |v| v.p_5().gap_3())
                 .when(!padded, |v| v.overflow_hidden())
                 .child(panel_content),

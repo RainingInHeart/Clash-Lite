@@ -10,7 +10,7 @@ use crate::ui_shared::tokens;
 use clashlite::routing::Rule;
 use clashlite::service::{Message, Phase};
 use clashlite::subscriptions::{Card, Operation};
-use cpui::{Color, Sizing, Style, Ui};
+use cpui::{Sizing, Style, Ui};
 use std::cell::RefCell;
 
 #[derive(Default)]
@@ -332,11 +332,7 @@ fn render_rule_list(ui: &mut Ui<'_>, app: &mut CpuiApp, pal: &Palette, card: &Ca
                         .justify_center(),
                 );
                 let container = if ready {
-                    c::hover_look(
-                        container,
-                        Color::hex(tokens::Tone::new(0x263a54, 0xd8eaff).pick(pal.dark)),
-                        Some(tokens::PRESSED_OPACITY),
-                    )
+                    c::hover_look(container, pal.press_fill, Some(tokens::PRESSED_OPACITY))
                 } else {
                     container
                 };

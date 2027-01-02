@@ -969,16 +969,16 @@ fn render_tile(
     // NSH keycap edges: neutral cap edge normally, soft red/amber tints
     // for failed/refused outcomes.
     let border = match &result {
-        Some(Err(_)) => Color::hex(tokens::Tone::new(0x784846, 0xedc6c3).pick(pal.dark)),
+        Some(Err(_)) => Color::hex(crate::ui_shared::theme_custom::PROBE_FAIL_EDGE.pick(pal.dark)),
         Some(Ok(m)) if m.code >= 400 => {
-            Color::hex(tokens::Tone::new(0x745939, 0xedd5b0).pick(pal.dark))
+            Color::hex(crate::ui_shared::theme_custom::PROBE_REFUSED_EDGE.pick(pal.dark))
         }
-        _ => Color::hex(tokens::Tone::new(0x383e47, 0xdee2e8).pick(pal.dark)),
+        _ => pal.edge,
     };
     let enabled = ready && !busy;
-    let cap_lip_bg = Color::hex(tokens::Tone::new(0x101316, 0xe5e8ed).pick(pal.dark));
-    let cap_lip_edge = Color::hex(tokens::Tone::new(0x101316, 0xdce0e7).pick(pal.dark));
-    let cap_edge_hover = Color::hex(tokens::Tone::new(0x739ac6, 0x7d9fc8).pick(pal.dark));
+    let cap_lip_bg = Color::hex(crate::ui_shared::theme_custom::PROBE_LIP_BG.pick(pal.dark));
+    let cap_lip_edge = Color::hex(crate::ui_shared::theme_custom::PROBE_LIP_EDGE.pick(pal.dark));
+    let cap_edge_hover = pal.accent.alpha(140.0 / 255.0);
     // NSH keycap tile slot (120px tall): 3px solid bottom thickness layer
     // underneath a 117px cap face; hover lifts the border to `cap_edge_hover`.
     ui.container(Style::column().w(Sizing::FILL).h(120.0))

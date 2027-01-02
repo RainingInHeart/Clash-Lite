@@ -558,6 +558,7 @@ pub fn read_profile(path: &Path, rules: bool) -> Reply {
             }
         }
     }
+    crate::fork::providers::expand_inline_providers(&value, &mut data);
     Ok(data)
 }
 fn parse_providers(kind: ProviderKind, value: &Value) -> Vec<Provider> {

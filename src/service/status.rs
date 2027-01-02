@@ -1,6 +1,8 @@
 use super::*;
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Library {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sources: std::collections::BTreeMap<u64, usize>,
     pub cards: Vec<Card>,
     pub busy: bool,
     #[serde(default)]
@@ -212,6 +214,7 @@ impl Status {
                 .find(|p| p.active)
                 .map_or_else(|| name(&files.yaml), |p| p.name.clone()),
             library: Box::new(Library {
+                sources: files.profiles.sources(),
                 cards,
                 removed: files
                     .profiles

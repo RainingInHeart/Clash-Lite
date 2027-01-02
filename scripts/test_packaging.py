@@ -1091,7 +1091,7 @@ class ReleaseMatrixTests(unittest.TestCase):
 class ReleaseVerificationTests(unittest.TestCase):
     def _populate_release_dir(self, directory, version):
         for suffix in verify_release.EXPECTED_SUFFIXES:
-            path = directory / f"ClashLite-{version}-{suffix}"
+            path = directory / f"ClashLite-{verify_release.asset_version(version)}-{suffix}"
             if suffix.endswith(".zip"):
                 with zipfile.ZipFile(path, "w") as z:
                     z.writestr("dummy.txt", b"hello" * 64)
@@ -1227,7 +1227,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             self._populate_release_dir(tmp_path, version)
-            (tmp_path / f"ClashLite-{version}-linux-x64.rpm").write_bytes(b"NOTRPM" * 64)
+            (tmp_path / f"ClashLite-{verify_release.asset_version(version)}-linux-x64.rpm").write_bytes(b"NOTRPM" * 64)
             with self.assertRaisesRegex(ValueError, "Invalid file header"):
                 verify_release.verify_release(tmp_path, f"v{version}", min_size=64)
 

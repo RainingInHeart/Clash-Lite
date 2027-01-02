@@ -26,7 +26,7 @@ from package import (
     artifact_version,
 )
 
-REPO_URL = "https://github.com/ClashLite/Clash-Lite"
+REPO_URL = "https://github.com/RainingInHeart/Clash-Lite"
 
 PLATFORM_FORMATS = {
     "windows": ("exe",),

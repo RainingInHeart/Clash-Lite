@@ -1407,7 +1407,7 @@ fn render_quota(ui: &mut Ui<'_>, app: &mut CpuiApp, pal: &Palette, q: &Quota) {
             // 0xe8ebf0)`) 10px below the stats row, filled by the
             // *remaining* ratio in accent (warn when near the limit);
             // the usage breakdown rides in the bar's tooltip.
-            let track = Color::hex(tokens::Tone::new(0x353b45, 0xe8ebf0).pick(pal.dark));
+            let track = pal.progress_track;
             let fill = if q.near_limit { pal.warn } else { pal.accent };
             ui.container(Style::column().w(Sizing::FILL).pt(10.0))
                 .children(|ui| {

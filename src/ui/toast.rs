@@ -1,7 +1,9 @@
 //! Single-instance floating notification model, priority/deduplication state
 //! machine, and symmetric arc-length rounded-rectangle countdown geometry.
 
-use super::components::{TOAST_ERROR, TOAST_INFO, TOAST_SUCCESS, TOAST_WARN};
+use super::components::{
+    TOAST_ERROR, TOAST_INFO, TOAST_SUCCESS, TOAST_WARN, accent, custom_accent,
+};
 use clashlite::preferences::Page;
 pub(super) use clashlite::session::ToastLevel;
 use nsh_core::canvas::{CanvasOp, Drawing, LineCap, LineJoin, Num, Paint, PathOp};
@@ -35,8 +37,9 @@ pub(super) fn level_border_hex(level: ToastLevel, is_dark: bool) -> u32 {
         (ToastLevel::Success, true) => 0x22B587,
         (ToastLevel::Error, false) => 0xE15150,
         (ToastLevel::Error, true) => 0xEF6564,
-        (ToastLevel::Info | ToastLevel::Working, false) => 0x287CE3,
-        (ToastLevel::Info | ToastLevel::Working, true) => 0x4A97F5,
+        (ToastLevel::Info | ToastLevel::Working, dark) => {
+            crate::ui_shared::tokens::accent_rgb(dark, custom_accent())
+        }
     }
 }
 
@@ -46,7 +49,7 @@ pub(super) fn level_icon_color(level: ToastLevel) -> AdaptiveColor {
         ToastLevel::Warn => AdaptiveColor::rgb(0xE0A000, 0xF2B617),
         ToastLevel::Success => AdaptiveColor::rgb(0x11956C, 0x22B587),
         ToastLevel::Error => AdaptiveColor::rgb(0xE15150, 0xEF6564),
-        ToastLevel::Info | ToastLevel::Working => AdaptiveColor::rgb(0x287CE3, 0x4A97F5),
+        ToastLevel::Info | ToastLevel::Working => accent(),
     }
 }
 

@@ -22,11 +22,9 @@ thread_local! {
     > = const { RefCell::new(None) };
 }
 
-const THEME_LIGHT_SVG: &str = include_str!("../../../assets/settings/theme-light.svg");
-const THEME_DARK_SVG: &str = include_str!("../../../assets/settings/theme-dark.svg");
-const THEME_SYSTEM_SVG: &str = include_str!("../../../assets/settings/theme-system.svg");
-const ABOUT_SCENE_LIGHT: &str = include_str!("../../../assets/settings/about-scene-light.svg");
-const ABOUT_SCENE_DARK: &str = include_str!("../../../assets/settings/about-scene-dark.svg");
+use crate::ui_shared::theme_custom::{
+    ABOUT_SCENE_DARK, ABOUT_SCENE_LIGHT, THEME_DARK_SVG, THEME_LIGHT_SVG, THEME_SYSTEM_SVG,
+};
 const LOGO: &str = include_str!("../../../icons/icon.svg");
 const ICON_UPDATE_REFRESH: &str = include_str!("../../../assets/ui/refresh.svg");
 const ICON_UPDATE_CHECK: &str = include_str!("../../../assets/ui/check.svg");
@@ -3401,8 +3399,8 @@ fn check_button_visual(state: &clashlite::updater::State, hold_up_to_date: bool)
     }
 }
 
-const SOURCE_URL: &str = "https://github.com/ClashLite/Clash-Lite";
-const RELEASES_URL: &str = "https://github.com/ClashLite/Clash-Lite/releases";
+const SOURCE_URL: &str = crate::ui_shared::theme_custom::SOURCE_URL;
+const RELEASES_URL: &str = crate::ui_shared::theme_custom::RELEASES_URL;
 const WEBSITE_URL: &str = "https://clashlite.github.io/ClashLite-web/";
 const COMMUNITY_URL: &str = "https://t.me/+aDylVteIMMJhZGU1";
 const NOTICES: [(&str, &str); 6] = [
@@ -3465,89 +3463,69 @@ fn about_hero(ui: &mut Ui<'_>, app: &mut CpuiApp, pal: &Palette, _width: f32) {
     } else {
         check_button_visual(&state, flag(app, "settings:about_up_to_date"))
     };
-    let tone = |night: u32, day: u32| Color::hex(if dark { night } else { day });
-    let (bg, hover_bg, border_c, fg, label, icon_key, icon_svg): (
-        Color,
-        Color,
-        Color,
-        Color,
-        &str,
-        &str,
-        &str,
-    ) = match visual {
+    use crate::ui_shared::theme_custom::{CheckButtonKind, check_button_tones};
+    let (kind, label, icon_key, icon_svg): (CheckButtonKind, &str, &str, &str) = match visual {
         CheckVisual::Idle => (
-            pal.primary_fill,
-            tone(0x3096ff, 0x1e84f0),
-            tone(0x284e78, 0x1677e6),
-            pal.on_primary,
+            CheckButtonKind::Idle,
             u.check,
             "about-check-refresh",
             ICON_UPDATE_REFRESH,
         ),
         CheckVisual::Checking => (
-            tone(0x1c334d, 0xe8f3ff),
-            tone(0x1c334d, 0xe8f3ff),
-            pal.accent.alpha(64.0 / 255.0),
-            tone(0x7ebfff, 0x146cd6),
+            CheckButtonKind::Checking,
             u.checking,
             "about-check-refresh",
             ICON_UPDATE_REFRESH,
         ),
         CheckVisual::UpToDate => (
-            tone(0x17372e, 0xe6f7f1),
-            tone(0x17372e, 0xe6f7f1),
-            pal.mint.alpha(64.0 / 255.0),
-            tone(0x58dab2, 0x0e8363),
+            CheckButtonKind::UpToDate,
             u.up_to_date,
             "about-check-check",
             ICON_UPDATE_CHECK,
         ),
         CheckVisual::Available => (
-            pal.primary_fill,
-            tone(0x3096ff, 0x1e84f0),
-            tone(0x284e78, 0x1677e6),
-            pal.on_primary,
+            CheckButtonKind::Available,
             u.found,
             "about-check-download",
             ICON_UPDATE_DOWNLOAD,
         ),
         CheckVisual::Downloading => (
-            tone(0x1c334d, 0xe8f3ff),
-            tone(0x233f5e, 0xd8ebff),
-            pal.accent.alpha(64.0 / 255.0),
-            tone(0x7ebfff, 0x146cd6),
+            CheckButtonKind::Downloading,
             u.progress,
             "about-check-refresh",
             ICON_UPDATE_REFRESH,
         ),
         CheckVisual::Verifying => (
-            tone(0x1c334d, 0xe8f3ff),
-            tone(0x1c334d, 0xe8f3ff),
-            pal.accent.alpha(64.0 / 255.0),
-            tone(0x7ebfff, 0x146cd6),
+            CheckButtonKind::Verifying,
             u.verifying,
             "about-check-refresh",
             ICON_UPDATE_REFRESH,
         ),
         CheckVisual::Ready => (
-            tone(0x17372e, 0xe6f7f1),
-            tone(0x1d4338, 0xd6efe5),
-            pal.mint.alpha(64.0 / 255.0),
-            tone(0x58dab2, 0x0e8363),
+            CheckButtonKind::Ready,
             u.downloaded,
             "about-check-check",
             ICON_UPDATE_CHECK,
         ),
         CheckVisual::Error => (
-            tone(0x45282b, 0xfdebec),
-            tone(0x543034, 0xfadadd),
-            pal.danger.alpha(64.0 / 255.0),
-            tone(0xffada5, 0xc83741),
+            CheckButtonKind::Error,
             u.retry,
             "about-check-refresh",
             ICON_UPDATE_REFRESH,
         ),
     };
+    let tones = check_button_tones(kind, app.status.prefs.accent);
+    let bg = Color::hex(tones.bg.pick(dark));
+    let hover_bg = Color::hex(tones.hover_bg.pick(dark));
+    let border_c = {
+        let base = Color::hex(tones.border.pick(dark));
+        if tones.border_alpha == 255 {
+            base
+        } else {
+            base.alpha(f32::from(tones.border_alpha) / 255.0)
+        }
+    };
+    let fg = Color::hex(tones.fg.pick(dark));
     let clickable = !dev_build
         && matches!(
             visual,

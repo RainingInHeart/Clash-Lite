@@ -1,4 +1,5 @@
 use super::*;
+mod ui_revisions;
 use sha2::{Digest, Sha256};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -1179,10 +1180,7 @@ fn android_checksums_follow_the_matching_apk_when_latest_is_desktop_only() {
     assert_eq!(worker.github_api(), API);
     worker.beta = is_preview_version(&Version::parse(env!("CARGO_PKG_VERSION")).unwrap());
     worker.android = android_build("arm64-v8a");
-    assert_eq!(
-        worker.github_api(),
-        "https://api.github.com/repos/ClashLite/Clash-Lite/releases?per_page=8"
-    );
+    assert_eq!(worker.github_api(), RELEASES_API);
     let api = format!("{}/releases?per_page=8", worker.repository);
     let Ok(State::Available(pkg)) = worker.check(dir.path(), &api) else {
         panic!("no apk");

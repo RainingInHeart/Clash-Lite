@@ -1019,8 +1019,8 @@ pub(super) fn with_overlays(
             }
         });
 
-        let card_bg = tone(0x1f2228, 0xffffff);
-        let card_edge = tone(0x363b45, 0xe2e6ed);
+        let card_bg = surface();
+        let card_edge = edge();
 
         view()
             .absolute()
@@ -1200,10 +1200,8 @@ fn sidebar_overlay(page: Signal<Page>, anim: SidebarAnim, inputs: Inputs) -> imp
                 .left(px(0.))
                 .right(px(0.))
                 .h(px(38.))
-                .rounded(px(SUBCARD_RADIUS))
-                .bg(tone(0x1f3654, 0xd8e8ff))
-                .border_1()
-                .border_color(with_alpha(accent(), 36))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(press_fill())
                 .pointer_events(PointerEvents::None)
                 .opacity(visible)
                 .scale(if visible > 0. { 1. } else { 0.96 })
@@ -1246,10 +1244,8 @@ fn sidebar_overlay(page: Signal<Page>, anim: SidebarAnim, inputs: Inputs) -> imp
                 .left(px(0.))
                 .right(px(0.))
                 .h(px(38.))
-                .rounded(px(SUBCARD_RADIUS))
-                .bg(tone(0x1f3654, 0xd8e8ff))
-                .border_1()
-                .border_color(with_alpha(accent(), 36))
+                .rounded(px(CONTROL_RADIUS))
+                .bg(press_fill())
                 .pointer_events(PointerEvents::None)
                 .opacity(if active { 1_f32 } else { 0_f32 })
                 .scale(if active { 1. } else { 0.96 })
@@ -1392,7 +1388,7 @@ fn window_buttons() -> impl IntoElement {
                 .hover(move |s| {
                     let s = s.bg(hover);
                     if close {
-                        s.text_color(on_primary())
+                        s.text_color(fixed(crate::ui_shared::theme_custom::ON_FILLED_WHITE))
                     } else {
                         s.text_color(ink())
                     }

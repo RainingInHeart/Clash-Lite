@@ -1095,11 +1095,7 @@ fn detail_row(
 }
 
 fn chain_circle_colors(pal: &Palette) -> (Color, Color) {
-    if pal.dark {
-        (Color::hex(0x252830), Color::hex(0x333742))
-    } else {
-        (Color::hex(0xedeff3), Color::hex(0xe0e3ea))
-    }
+    (pal.surface_alt, pal.edge)
 }
 
 fn chain_node_icon(ui: &mut Ui<'_>, app: &mut CpuiApp, pal: &Palette, node: &ChainNode, size: f32) {
@@ -1178,16 +1174,7 @@ fn chain_circle(
             clicked = c::overlay_click(ui, label, true);
         });
     } else {
-        c::hover_look(
-            container,
-            if pal.dark {
-                Color::hex(0x2f333e)
-            } else {
-                Color::hex(0xe3e6ec)
-            },
-            Some(tokens::PRESSED_OPACITY),
-        )
-        .children(|ui| {
+        c::hover_look(container, pal.hover_fill, Some(tokens::PRESSED_OPACITY)).children(|ui| {
             chain_node_icon(ui, app, pal, node, size);
         });
     }

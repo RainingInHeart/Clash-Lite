@@ -15,6 +15,9 @@ pub mod motion;
 pub mod network;
 #[cfg(feature = "ui-common")]
 pub mod raster;
+/// Fork warm paper & terracotta theme tokens shared by NSH and CPUI.
+#[allow(dead_code)]
+pub mod theme_custom;
 /// Tokens are consumed by both frontends; a frontend not compiled into
 /// this binary leaves some tones unused.
 #[allow(dead_code)]

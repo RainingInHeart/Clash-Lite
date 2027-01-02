@@ -1,11 +1,9 @@
 use super::*;
 use crate::ui::features::Tab;
 
-const THEME_LIGHT_SVG: &str = include_str!("../../../../assets/settings/theme-light.svg");
-const THEME_DARK_SVG: &str = include_str!("../../../../assets/settings/theme-dark.svg");
-const THEME_SYSTEM_SVG: &str = include_str!("../../../../assets/settings/theme-system.svg");
-const ABOUT_SCENE_LIGHT: &str = include_str!("../../../../assets/settings/about-scene-light.svg");
-const ABOUT_SCENE_DARK: &str = include_str!("../../../../assets/settings/about-scene-dark.svg");
+use crate::ui_shared::theme_custom::{
+    ABOUT_SCENE_DARK, ABOUT_SCENE_LIGHT, THEME_DARK_SVG, THEME_LIGHT_SVG, THEME_SYSTEM_SVG,
+};
 
 const ICON_CHECK: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 13 4 4L19 7"/></svg>"#;
 const ICON_FOLDER_COLORED: &str = r##"<svg viewBox="0 0 24 24" fill="none"><path d="M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z" fill="#4895df"/><rect x="3" y="8" width="18" height="9" rx="1" fill="#dcf3ff"/><rect x="1.5" y="9" width="21" height="11.4" rx="2" fill="#78c4fa"/></svg>"##;
@@ -157,7 +155,7 @@ fn accent_control(current: Option<u32>, i: Inputs) -> impl IntoElement {
         let swatch = button()
             .w(px(24.))
             .h(px(24.))
-            .rounded(px(CARD_RADIUS))
+            .rounded(px(PILL_RADIUS))
             .items_center()
             .justify_center()
             .border(px(if selected { 1.5 } else { 0. }))
@@ -175,7 +173,13 @@ fn accent_control(current: Option<u32>, i: Inputs) -> impl IntoElement {
                     .bg(color)
                     .items_center()
                     .justify_center()
-                    .when(selected, |v| v.child(symbol(ICON_CHECK, 12., on_primary()))),
+                    .when(selected, |v| {
+                        v.child(symbol(
+                            ICON_CHECK,
+                            12.,
+                            fixed(crate::ui_shared::theme_custom::ON_FILLED_WHITE),
+                        ))
+                    }),
             );
         swatches = swatches.child(swatch);
     }
@@ -184,7 +188,7 @@ fn accent_control(current: Option<u32>, i: Inputs) -> impl IntoElement {
     let custom_ring = button()
         .w(px(22.))
         .h(px(22.))
-        .rounded(px(SUBCARD_RADIUS))
+        .rounded(px(PILL_RADIUS))
         .border(px(2.5))
         .border_color(accent())
         .bg(surface())
@@ -1080,8 +1084,8 @@ pub(super) fn advanced_sections(
 
 /// Wide enough for the longest page and language names in every locale.
 const SETTING_CHOICE_WIDTH: f32 = 160.;
-const SOURCE_URL: &str = "https://github.com/ClashLite/Clash-Lite";
-const RELEASES_URL: &str = "https://github.com/ClashLite/Clash-Lite/releases";
+const SOURCE_URL: &str = crate::ui_shared::theme_custom::SOURCE_URL;
+const RELEASES_URL: &str = crate::ui_shared::theme_custom::RELEASES_URL;
 const WEBSITE_URL: &str = "https://clashlite.github.io/ClashLite-web/";
 const COMMUNITY_URL: &str = "https://t.me/+aDylVteIMMJhZGU1";
 /// Bundled programs and assets whose licenses ask to be credited where users can see them.
@@ -1260,97 +1264,70 @@ pub(super) fn about_hero(i: Inputs) -> AnyElement {
             } else {
                 check_button_visual(state.as_ref(), hold_up_to_date.get())
             };
-            let (bg, hover_bg, border, fg, label, icon_svg, clickable, spins, check_pop) =
-                match visual {
-                    CheckVisual::Idle => (
-                        primary_fill(),
-                        tone(0x3096ff, 0x1e84f0),
-                        tone(0x284e78, 0x1677e6),
-                        on_primary(),
-                        u.check,
-                        REFRESH,
-                        true,
-                        false,
-                        false,
-                    ),
-                    CheckVisual::Checking => (
-                        tone(0x1c334d, 0xe8f3ff),
-                        tone(0x1c334d, 0xe8f3ff),
-                        with_alpha(accent(), 64),
-                        tone(0x7ebfff, 0x146cd6),
-                        u.checking,
-                        REFRESH,
-                        false,
-                        true,
-                        false,
-                    ),
-                    CheckVisual::UpToDate => (
-                        tone(0x17372e, 0xe6f7f1),
-                        tone(0x17372e, 0xe6f7f1),
-                        with_alpha(mint(), 64),
-                        tone(0x58dab2, 0x0e8363),
-                        u.up_to_date,
-                        CHECK,
-                        false,
-                        false,
-                        true,
-                    ),
-                    CheckVisual::Available => (
-                        primary_fill(),
-                        tone(0x3096ff, 0x1e84f0),
-                        tone(0x284e78, 0x1677e6),
-                        on_primary(),
-                        u.found,
-                        DOWNLOAD,
-                        true,
-                        false,
-                        false,
-                    ),
-                    CheckVisual::Downloading => (
-                        tone(0x1c334d, 0xe8f3ff),
-                        tone(0x233f5e, 0xd8ebff),
-                        with_alpha(accent(), 64),
-                        tone(0x7ebfff, 0x146cd6),
-                        u.progress,
-                        REFRESH,
-                        true,
-                        true,
-                        false,
-                    ),
-                    CheckVisual::Verifying => (
-                        tone(0x1c334d, 0xe8f3ff),
-                        tone(0x1c334d, 0xe8f3ff),
-                        with_alpha(accent(), 64),
-                        tone(0x7ebfff, 0x146cd6),
-                        u.verifying,
-                        REFRESH,
-                        false,
-                        true,
-                        false,
-                    ),
-                    CheckVisual::Ready => (
-                        tone(0x17372e, 0xe6f7f1),
-                        tone(0x1d4338, 0xd6efe5),
-                        with_alpha(mint(), 64),
-                        tone(0x58dab2, 0x0e8363),
-                        u.downloaded,
-                        CHECK,
-                        true,
-                        false,
-                        true,
-                    ),
-                    CheckVisual::Error => (
-                        tone(0x45282b, 0xfdebec),
-                        tone(0x543034, 0xfadadd),
-                        with_alpha(danger_color(), 64),
-                        tone(0xffada5, 0xc83741),
-                        u.retry,
-                        REFRESH,
-                        true,
-                        false,
-                        false,
-                    ),
-                };
+            use crate::ui_shared::theme_custom::{CheckButtonKind, check_button_tones};
+            let (kind, label, icon_svg, clickable, spins, check_pop) = match visual {
+                CheckVisual::Idle => (CheckButtonKind::Idle, u.check, REFRESH, true, false, false),
+                CheckVisual::Checking => (
+                    CheckButtonKind::Checking,
+                    u.checking,
+                    REFRESH,
+                    false,
+                    true,
+                    false,
+                ),
+                CheckVisual::UpToDate => (
+                    CheckButtonKind::UpToDate,
+                    u.up_to_date,
+                    CHECK,
+                    false,
+                    false,
+                    true,
+                ),
+                CheckVisual::Available => (
+                    CheckButtonKind::Available,
+                    u.found,
+                    DOWNLOAD,
+                    true,
+                    false,
+                    false,
+                ),
+                CheckVisual::Downloading => (
+                    CheckButtonKind::Downloading,
+                    u.progress,
+                    REFRESH,
+                    true,
+                    true,
+                    false,
+                ),
+                CheckVisual::Verifying => (
+                    CheckButtonKind::Verifying,
+                    u.verifying,
+                    REFRESH,
+                    false,
+                    true,
+                    false,
+                ),
+                CheckVisual::Ready => (
+                    CheckButtonKind::Ready,
+                    u.downloaded,
+                    CHECK,
+                    true,
+                    false,
+                    true,
+                ),
+                CheckVisual::Error => {
+                    (CheckButtonKind::Error, u.retry, REFRESH, true, false, false)
+                }
+            };
+            let tones = check_button_tones(kind, custom_accent());
+            let bg = tone_of(tones.bg);
+            let hover_bg = tone_of(tones.hover_bg);
+            let border = if tones.border_alpha == 255 {
+                tone_of(tones.border)
+            } else {
+                with_alpha(tone_of(tones.border), tones.border_alpha)
+            };
+            let fg = tone_of(tones.fg);
 
             let icon_motion = motion();
             if spins && !reduce_motion() {

@@ -789,6 +789,9 @@ impl Catalog {
     pub(crate) fn active_id(&self) -> Option<u64> {
         self.active
     }
+    pub(crate) fn sources(&self) -> std::collections::BTreeMap<u64, usize> {
+        crate::fork::providers::catalog_sources(self.items.iter().map(|p| (p.id, p.path.as_path())))
+    }
     pub fn cards(&self) -> Vec<Card> {
         self.items
             .iter()
@@ -827,7 +830,7 @@ impl Catalog {
                 remote: matches!(p.source, Source::Remote(_)),
                 active: self.active == Some(p.id),
                 updated: p.updated,
-                nodes: p.nodes,
+                nodes: crate::fork::providers::card_nodes(p.nodes, &p.path),
                 usage: p.usage,
             })
             .collect()

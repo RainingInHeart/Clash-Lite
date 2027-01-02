@@ -56,24 +56,31 @@ jobs:
             "RUSTFLAGS=-C linker=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           }
 
-      - name: Packaging tests, formatting & Clippy
+      - name: Packaging tests, formatting, Clippy & pure-CPUI check
         if: matrix.task == 'lint'
         shell: bash
         run: |
           status=0
           python -m pip install --quiet Pillow fonttools
           python -m unittest scripts/test_packaging.py scripts/test_custom_release.py scripts/test_check.py || status=1
+          python scripts/check.py --ui-layer-check || status=1
           cargo fmt --check || status=1
           cargo clippy --locked --workspace --all-targets -- -D warnings || status=1
+          cargo check --locked --no-default-features --features ui-cpui --bin clashlite || status=1
           exit $status
 
       - uses: taiki-e/install-action@nextest
         if: matrix.task == 'test'
-      - name: Unit & layout tests
+      - name: Unit, layout & preview fixture tests
         if: matrix.task == 'test'
-        run: cargo nextest run --locked --workspace --no-fail-fast
+        shell: bash
+        run: |
+          status=0
+          cargo nextest run --locked --workspace --no-fail-fast || status=1
+          cargo test --locked --features ui-preview --bin clashlite ui::preview:: || status=1
+          exit $status
 
-      - name: Capture every page from synthetic data
+      - name: Capture NSH & CPUI pages from synthetic data
         if: matrix.task == 'screenshots'
         run: python scripts/custom_screenshots.py
       - uses: actions/upload-artifact@v6
@@ -96,6 +103,8 @@ jobs:
       # Without it the build calls itself "<time> dev" and never checks for updates.
       CLASHLITE_OFFICIAL_RELEASE: '1'
       GH_REPO: ${{ github.repository }}
+      SYNC_REPORT_PATH: ${{ runner.temp }}/sync-fuse-report.md
+      SYNC_META_PATH: ${{ runner.temp }}/sync-fuse-meta.json
     steps:
       - uses: actions/checkout@v5
         with:
@@ -115,20 +124,25 @@ jobs:
         if: steps.plan.outputs.build == 'true'
         with:
           cache-key: custom-release
-      - name: Packaging tests, formatting & Clippy
+      - name: Packaging tests, formatting, Clippy & pure-CPUI check
+        id: lint
         if: steps.plan.outputs.build == 'true'
         shell: bash
         run: |
           python -m pip install --quiet Pillow fonttools
-          python -m unittest scripts/test_packaging.py scripts/test_custom_release.py
+          python -m unittest scripts/test_packaging.py scripts/test_custom_release.py scripts/test_check.py
+          python scripts/check.py --ui-layer-check
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo check --locked --no-default-features --features ui-cpui --bin clashlite
       - uses: taiki-e/install-action@nextest
         if: steps.plan.outputs.build == 'true'
       - name: Unit & layout tests
+        id: test
         if: steps.plan.outputs.build == 'true'
         run: cargo nextest run --cargo-profile release-test --locked --workspace
       - name: Build & verify the portable ZIP
+        id: package
         if: steps.plan.outputs.build == 'true'
         shell: bash
         env:
@@ -146,6 +160,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
       - name: Build the installer
+        id: installer
         if: steps.plan.outputs.publish == 'true'
         shell: pwsh
         run: |
@@ -154,6 +169,7 @@ jobs:
           }
           python scripts/installer.py
       - name: Push, tag & publish
+        id: publish
         if: steps.plan.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -166,7 +182,15 @@ jobs:
         if: failure() && inputs.mode != 'preview'
         env:
           GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
           UPSTREAM: ${{ steps.plan.outputs.upstream }}
+          PREVIOUS: ${{ steps.plan.outputs.previous }}
           DETAIL: ${{ steps.plan.outputs.detail }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          TEST_OUTCOME: ${{ steps.test.outcome }}
+          PACKAGE_OUTCOME: ${{ steps.package.outcome }}
+          INSTALLER_OUTCOME: ${{ steps.installer.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python scripts/custom_release.py alert

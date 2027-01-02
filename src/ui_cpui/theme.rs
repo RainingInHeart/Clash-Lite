@@ -5,6 +5,7 @@
 //! deterministic preview screenshots and tests.
 
 use crate::ui_shared::motion;
+use crate::ui_shared::theme_custom;
 use crate::ui_shared::tokens;
 use cpui::{
     Appearance, Color, FontSet, FontSpec, FontWeight, GenericFamily, Motion, Spring, Theme,
@@ -46,6 +47,7 @@ pub struct Palette {
     pub surface_alt: Color,
     pub control: Color,
     pub edge: Color,
+    pub edge_strong: Color,
     pub ink: Color,
     pub muted: Color,
     pub accent: Color,
@@ -64,10 +66,14 @@ pub struct Palette {
     pub danger: Color,
     pub danger_fill: Color,
     pub hover_fill: Color,
+    pub press_fill: Color,
     pub rail_hover: Color,
     pub selected_fill: Color,
     pub selected_edge: Color,
+    pub segment_thumb: Color,
+    pub progress_track: Color,
     pub on_primary: Color,
+    pub on_filled_white: Color,
     /// NSH `toggle_track` off-state pieces (see `ui_shared::tokens`).
     pub toggle_off_track: Color,
     pub toggle_off_edge: Color,
@@ -86,6 +92,7 @@ impl Palette {
             surface_alt: tone(tokens::SURFACE_ALT),
             control: tone(tokens::CONTROL),
             edge: tone(tokens::EDGE),
+            edge_strong: tone(theme_custom::EDGE_STRONG),
             ink: tone(tokens::INK),
             muted: tone(tokens::MUTED),
             accent: Color::hex(tokens::accent_rgb(dark, custom)),
@@ -104,10 +111,14 @@ impl Palette {
             danger: tone(tokens::DANGER),
             danger_fill: tone(tokens::DANGER_FILL),
             hover_fill: tone(tokens::HOVER_FILL),
+            press_fill: tone(theme_custom::PRESS_FILL),
             rail_hover: tone(tokens::RAIL_HOVER),
             selected_fill: Color::hex(tokens::selected_fill_rgb(dark, custom)),
             selected_edge: Color::hex(tokens::selected_edge_rgb(dark, custom)),
+            segment_thumb: tone(theme_custom::SEGMENT_THUMB),
+            progress_track: tone(theme_custom::PROGRESS_TRACK),
             on_primary: tone(tokens::ON_PRIMARY),
+            on_filled_white: Color::hex(theme_custom::ON_FILLED_WHITE),
             toggle_off_track: tone(tokens::TOGGLE_TRACK_OFF),
             toggle_off_edge: tone(tokens::TOGGLE_TRACK_OFF_EDGE),
             toggle_grip: tone(tokens::TOGGLE_GRIP),
@@ -118,9 +129,9 @@ impl Palette {
     /// Palette for the theme the framework currently shows.
     pub fn from_theme(theme: &Theme, custom: Option<u32>) -> Self {
         let mut palette = Self::new(theme.is_dark(), custom);
-        // The framework theme already carries the accent; keep palette and
-        // theme in lockstep for custom accents.
-        palette.accent = theme.accent;
+        // The framework theme stores `primary_fill` in `theme.accent`; keep
+        // button fills in lockstep while preserving the distinct foreground
+        // `accent` tone (`tokens::accent_rgb`).
         palette.primary_fill = theme.accent;
         palette.accent_hover = theme.accent_hover;
         palette.accent_active = theme.accent_active;
@@ -159,7 +170,7 @@ impl Palette {
             muted: self.hover_fill,
             muted_foreground: self.muted,
             border: self.edge,
-            border_strong: self.edge,
+            border_strong: self.edge_strong,
             accent: self.primary_fill,
             accent_hover: self.accent_hover,
             accent_active: self.accent_active,
@@ -169,8 +180,8 @@ impl Palette {
             danger: self.danger_fill,
             danger_hover: self.danger_hover,
             danger_active: self.danger_active,
-            danger_foreground: self.on_primary,
-            scrim: Color::hex(0x000000).alpha(0.47),
+            danger_foreground: self.on_filled_white,
+            scrim: Color::hex(theme_custom::SCRIM_RGB).alpha(theme_custom::SCRIM_ALPHA),
             tooltip: self.surface_alt,
             tooltip_foreground: self.ink,
             disabled_opacity: tokens::DISABLED_OPACITY,
@@ -322,14 +333,26 @@ mod tests {
             assert_eq!(weight_semibold(), FontWeight::MEDIUM);
             assert_eq!(weight_medium(), FontWeight::NORMAL);
         }
-        // Toggle off-track tones are the NSH `toggle_track` values.
+        // Toggle off-track tones follow the shared tokens.
         let light = Palette::new(false, None);
-        assert_eq!(light.toggle_off_track, Color::hex(0xd4d9e0));
-        assert_eq!(light.toggle_off_edge, Color::hex(0xc3c9d1));
+        assert_eq!(
+            light.toggle_off_track,
+            Color::hex(tokens::TOGGLE_TRACK_OFF.light)
+        );
+        assert_eq!(
+            light.toggle_off_edge,
+            Color::hex(tokens::TOGGLE_TRACK_OFF_EDGE.light)
+        );
         let dark = Palette::new(true, None);
-        assert_eq!(dark.toggle_off_track, Color::hex(0x3a3e44));
-        assert_eq!(dark.toggle_off_edge, Color::hex(0x4a4f57));
-        assert_eq!(dark.toggle_ring, Color::hex(0x8b94a1));
+        assert_eq!(
+            dark.toggle_off_track,
+            Color::hex(tokens::TOGGLE_TRACK_OFF.dark)
+        );
+        assert_eq!(
+            dark.toggle_off_edge,
+            Color::hex(tokens::TOGGLE_TRACK_OFF_EDGE.dark)
+        );
+        assert_eq!(dark.toggle_ring, Color::hex(tokens::TOGGLE_RING.dark));
     }
 
     #[cfg(target_os = "macos")]
@@ -345,20 +368,52 @@ mod tests {
     #[test]
     fn button_hover_colors_match_nsh() {
         let (light, dark) = build_themes(None);
-        // NSH primary_action hover: tone(0x3695f8 dark, 0x1266c7 light).
-        assert_eq!(light.accent_hover, Color::hex(0x1266c7));
-        assert_eq!(dark.accent_hover, Color::hex(0x3695f8));
+        // Primary button hover & fills follow shared warm-terracotta tokens.
+        assert_eq!(
+            light.accent_hover,
+            Color::hex(tokens::PRIMARY_FILL_HOVER_DEFAULT.light)
+        );
+        assert_eq!(
+            dark.accent_hover,
+            Color::hex(tokens::PRIMARY_FILL_HOVER_DEFAULT.dark)
+        );
         assert_ne!(light.accent_active, light.accent_hover);
         assert_ne!(dark.accent_active, dark.accent_hover);
+        assert_eq!(
+            light.accent_foreground,
+            Color::hex(tokens::ON_PRIMARY.light)
+        );
+        assert_eq!(dark.accent_foreground, Color::hex(tokens::ON_PRIMARY.dark));
         // Outline/ghost hover paints `muted`; NSH hovers with hover_fill.
         assert_eq!(light.muted, Color::hex(tokens::HOVER_FILL.light));
         assert_eq!(dark.muted, Color::hex(tokens::HOVER_FILL.dark));
-        // Danger hover is the fixed NSH tone in both palettes.
-        assert_eq!(light.danger_hover, Color::hex(0xab2432));
-        assert_eq!(dark.danger_hover, Color::hex(0xab2432));
-        assert_eq!(light.danger, Color::hex(0xc73742));
-        assert_eq!(light.danger_foreground, Color::hex(0xffffff));
-        assert_eq!(dark.danger_foreground, Color::hex(0xffffff));
+        assert_eq!(
+            light.border_strong,
+            Color::hex(theme_custom::EDGE_STRONG.light)
+        );
+        assert_eq!(
+            dark.border_strong,
+            Color::hex(theme_custom::EDGE_STRONG.dark)
+        );
+        // Danger fills follow shared tokens with white foreground in both schemes.
+        assert_eq!(
+            light.danger_hover,
+            Color::hex(tokens::DANGER_FILL_HOVER.light)
+        );
+        assert_eq!(
+            dark.danger_hover,
+            Color::hex(tokens::DANGER_FILL_HOVER.dark)
+        );
+        assert_eq!(light.danger, Color::hex(tokens::DANGER_FILL.light));
+        assert_eq!(dark.danger, Color::hex(tokens::DANGER_FILL.dark));
+        assert_eq!(
+            light.danger_foreground,
+            Color::hex(theme_custom::ON_FILLED_WHITE)
+        );
+        assert_eq!(
+            dark.danger_foreground,
+            Color::hex(theme_custom::ON_FILLED_WHITE)
+        );
         assert_eq!(light.disabled_opacity, tokens::DISABLED_OPACITY);
         // Custom accent: hover lifts/darkens the custom fill, active steps down.
         let (clight, cdark) = build_themes(Some(0x00bcdf));
@@ -369,6 +424,13 @@ mod tests {
         assert_eq!(
             cdark.accent_active,
             Color::hex(tokens::primary_active_rgb(true, Some(0x00bcdf)))
+        );
+        // `from_theme` preserves distinct `accent` vs `primary_fill`.
+        let dark_pal = Palette::from_theme(&dark, None);
+        assert_eq!(dark_pal.accent, Color::hex(tokens::ACCENT_DEFAULT.dark));
+        assert_eq!(
+            dark_pal.primary_fill,
+            Color::hex(tokens::PRIMARY_FILL_DEFAULT.dark)
         );
     }
 

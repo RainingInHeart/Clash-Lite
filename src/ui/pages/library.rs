@@ -763,7 +763,10 @@ pub(in crate::ui) fn files(
         } else {
             p.nodes.filter(|n| *n > 0)
         };
-        let nodes_text = nodes.map_or_else(String::new, |n| f.nodes(n));
+        let nodes_text = nodes
+            .map(|n| f.nodes(n))
+            .or_else(|| s.library.node_summary(p))
+            .unwrap_or_default();
         let age_text = age(p.updated);
         let pending = e.pending_op.get();
         let card_errors = e.card_errors.get();

@@ -225,24 +225,9 @@ fn nav_item(
         .h(38.0)
         .gap(12.0)
         .items_center()
-        .rounded(tokens::SUBCARD_RADIUS)
-        .bg(if selected {
-            if pal.dark {
-                Color::hex(0x1f3654)
-            } else {
-                Color::hex(0xd8e8ff)
-            }
-        } else {
-            pal.rail
-        })
-        .border(
-            1.0,
-            if selected {
-                pal.accent.alpha(36.0 / 255.0)
-            } else {
-                pal.rail
-            },
-        );
+        .rounded(tokens::CONTROL_RADIUS)
+        .bg(if selected { pal.press_fill } else { pal.rail })
+        .border(1.0, if selected { pal.press_fill } else { pal.rail });
     style = if collapsed {
         style.justify_center()
     } else {

@@ -1,5 +1,7 @@
 #[path = "build/flags.rs"]
 mod flags;
+#[path = "build/fork.rs"]
+mod fork;
 #[path = "build/i18n.rs"]
 mod i18n;
 #[path = "build/macos.rs"]
@@ -24,6 +26,7 @@ fn main() {
     );
     println!("cargo:rustc-env=CLASHLITE_BUILD_TIME={build_time}");
     println!("cargo:rustc-env=CLASHLITE_DISPLAY_VERSION={display_version}");
+    fork::emit_updater_env();
 
     println!("cargo:rerun-if-changed=scripts/concord.lock");
     println!("cargo:rerun-if-changed=scripts/concord-android.lock");
@@ -78,10 +81,10 @@ fn main() {
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=icons/icon.ico");
-        winresource::WindowsResource::new()
-            .set_icon("icons/icon.ico")
-            .compile()
-            .unwrap();
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("icons/icon.ico");
+        fork::winresource_version(&mut res);
+        res.compile().unwrap();
     }
 }
 

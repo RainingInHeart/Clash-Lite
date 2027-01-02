@@ -1213,32 +1213,34 @@ fn group_keycap(
             gt.node_count(g.members.len())
         )
     };
-    // NSH keycap tones: stamp (chosen) / rim (unchosen) micro-indicator.
-    // `pal.edge` is near-invisible in dark mode, so pin the exact NSH
-    // 11x2 top-left dash colors: 0x84bdfd/0x1c67ca chosen, 0x464d59/0xd7dce4 idle.
-    let stamp = Color::hex(if pal.dark { 0x84bdfd } else { 0x1c67ca });
-    let rim = Color::hex(if pal.dark { 0x464d59 } else { 0xd7dce4 });
     let tint = if chosen { pal.accent } else { pal.muted };
     let icon = app.assets.bitmap(&g.name, keycap_icon(g), 32, Some(tint));
     let cap = Style::row()
         .gap(8.0)
         .items_center()
         .justify_center()
-        .rounded(tokens::SUBCARD_RADIUS)
+        .rounded(tokens::CONTROL_RADIUS)
         .bg(if chosen {
             pal.selected_fill
         } else {
             pal.surface
         })
-        .border(1.0, if chosen { pal.selected_edge } else { pal.edge });
+        .border(
+            1.0,
+            if chosen {
+                pal.selected_edge
+            } else {
+                pal.edge_strong
+            },
+        );
     let cap = if fixed_w {
         cap.w(150.0).h(38.0)
     } else {
         cap.w_fill().h(38.0)
     };
     let mut response = None;
-    // NSH keycap: unchosen caps hover with `hover_fill`; the chosen cap
-    // keeps its selected fill (hover only fades via the pressed look).
+    // Flat paper group tab: unchosen tabs hover with `hover_fill`; the chosen
+    // tab keeps its selected fill.
     let container = ui.container(cap);
     let container = if chosen {
         container
@@ -1246,18 +1248,6 @@ fn group_keycap(
         c::hover_fill_look(container, pal)
     };
     container.children(|ui| {
-        // NSH keycap top-left micro indicator dash.
-        ui.container(
-            Style::default()
-                .absolute()
-                .left(9.0)
-                .top(7.0)
-                .w(11.0)
-                .h(2.0)
-                .rounded(3.0)
-                .bg(if chosen { stamp } else { rim }),
-        )
-        .children(|_| {});
         if let Some(bitmap) = &icon {
             ui.image(bitmap).size(16.0, 16.0).alt(g.name.clone());
         }

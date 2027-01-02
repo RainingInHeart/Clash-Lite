@@ -25,46 +25,13 @@ impl Tone {
     }
 }
 
-pub const RAIL: Tone = Tone::new(0x111214, 0xf3f4f6);
-pub const BACKDROP: Tone = Tone::new(0x16171a, 0xf7f8fa);
-pub const SURFACE: Tone = Tone::new(0x1d1f23, 0xffffff);
-pub const SURFACE_ALT: Tone = Tone::new(0x25272c, 0xf1f2f5);
-pub const CONTROL: Tone = Tone::new(0x141518, 0xf6f7f9);
-pub const EDGE: Tone = Tone::new(0x2c2f36, 0xe4e6eb);
-pub const INK: Tone = Tone::new(0xf2f3f5, 0x16181d);
-pub const MUTED: Tone = Tone::new(0x989da8, 0x5c6270);
-pub const UPLOAD_TINT: Tone = Tone::new(0x66c2e8, 0x0a789c);
-pub const MINT: Tone = Tone::new(0x38c99b, 0x0e8363);
-pub const WARN: Tone = Tone::new(0xeab348, 0xb06a00);
-pub const DANGER: Tone = Tone::new(0xf06e6e, 0xc83741);
-pub const HOVER_FILL: Tone = Tone::new(0x2a2d33, 0xeceef2);
-pub const RAIL_HOVER: Tone = Tone::new(0x1f2126, 0xe8eaef);
-pub const DANGER_SOFT: Tone = Tone::new(0x3a2a30, 0xfde8ea);
-pub const WARN_SOFT: Tone = Tone::new(0x342f25, 0xfff7e5);
-pub const INVERSE_FILL: Tone = Tone::new(0xf1f3f6, 0x2b3037);
-pub const INVERSE_FILL_HOVER: Tone = Tone::new(0xe2e6ec, 0x414855);
-pub const INVERSE_EDGE: Tone = Tone::new(0xdfe3e9, 0x242932);
-pub const INVERSE_FG: Tone = Tone::new(0x181a20, 0xffffff);
-pub const ON_PRIMARY: Tone = Tone::fixed(0xffffff);
-/// NSH `toggle_track` off-state track fill and 1px edge (`tone` in
-/// `src/ui/components.rs`): dark `0x3a3e44`/`0x4a4f57`, light `0xd4d9e0`/`0xc3c9d1`.
-pub const TOGGLE_TRACK_OFF: Tone = Tone::new(0x3a3e44, 0xd4d9e0);
-pub const TOGGLE_TRACK_OFF_EDGE: Tone = Tone::new(0x4a4f57, 0xc3c9d1);
-/// NSH thumb grip bars and the off-state `○` ring (`tone(0xadb4be, 0xbbc1c9)` /
-/// fixed `0x8b94a1` in `toggle_track`).
-pub const TOGGLE_GRIP: Tone = Tone::new(0xadb4be, 0xbbc1c9);
-pub const TOGGLE_RING: Tone = Tone::fixed(0x8b94a1);
-pub const DANGER_FILL: Tone = Tone::fixed(0xc73742);
-pub const DANGER_FILL_HOVER: Tone = Tone::fixed(0xab2432);
-
-/// Default (no custom accent) accent text/fill tones.
-pub const ACCENT_DEFAULT: Tone = Tone::new(0x53a6ff, 0x146cd6);
-pub const PRIMARY_FILL_DEFAULT: Tone = Tone::new(0x1f87f5, 0x1677e6);
-/// NSH `primary_action` hover fill (`tone(0x3695f8, 0x1266c7)` in
-/// `src/ui/components.rs`); the pressed state darkens it a further step.
-pub const PRIMARY_FILL_HOVER_DEFAULT: Tone = Tone::new(0x3695f8, 0x1266c7);
-pub const SELECTED_FILL_DEFAULT: Tone = Tone::new(0x1d2b3d, 0xeaf3ff);
-pub const SELECTED_EDGE_DEFAULT: Tone = Tone::new(0x2d4b73, 0xbad7fc);
+pub use super::theme_custom::{
+    ACCENT_DEFAULT, BACKDROP, CONTROL, DANGER, DANGER_FILL, DANGER_FILL_HOVER, DANGER_SOFT, EDGE,
+    HOVER_FILL, INK, INVERSE_EDGE, INVERSE_FG, INVERSE_FILL, INVERSE_FILL_HOVER, MINT, MUTED,
+    ON_PRIMARY, PRIMARY_FILL_DEFAULT, PRIMARY_FILL_HOVER_DEFAULT, RAIL, RAIL_HOVER,
+    SELECTED_EDGE_DEFAULT, SELECTED_FILL_DEFAULT, SURFACE, SURFACE_ALT, TOGGLE_GRIP, TOGGLE_RING,
+    TOGGLE_TRACK_OFF, TOGGLE_TRACK_OFF_EDGE, UPLOAD_TINT, WARN, WARN_SOFT,
+};
 
 /// Linear blend of two `0xRRGGBB` colors; `weight` 0 keeps `base`, 1 takes `target`.
 pub fn blend_rgb(base: u32, target: u32, weight: f32) -> u32 {
@@ -103,21 +70,9 @@ pub fn primary_fill_rgb(dark: bool, custom: Option<u32>) -> u32 {
     }
 }
 
-/// Hover fill of a primary button: the fixed NSH tone for the default
-/// accent; for a custom accent, lifted toward white on dark (mirroring
-/// [`accent_rgb`]) and darkened on light.
+/// Hover fill of a primary button (delegated to `theme_custom`).
 pub fn primary_hover_rgb(dark: bool, custom: Option<u32>) -> u32 {
-    match custom {
-        Some(rgb) => {
-            let rgb = rgb & 0x00ff_ffff;
-            if dark {
-                blend_rgb(rgb, 0xffffff, 0.22)
-            } else {
-                blend_rgb(rgb, 0x000000, 0.10)
-            }
-        }
-        None => PRIMARY_FILL_HOVER_DEFAULT.pick(dark),
-    }
+    super::theme_custom::primary_hover_rgb(dark, custom)
 }
 
 /// Pressed fill of a primary button: one step darker than its hover fill
@@ -164,12 +119,10 @@ pub const TEXT_BODY: f32 = 13.5;
 pub const TEXT_TITLE: f32 = 15.0;
 pub const TEXT_PAGE: f32 = 20.0;
 
-// Radius gradient.
-pub const CHIP_RADIUS: f32 = 6.0;
-pub const CONTROL_RADIUS: f32 = 8.0;
-pub const SUBCARD_RADIUS: f32 = 10.0;
-pub const CARD_RADIUS: f32 = 12.0;
-pub const PILL_RADIUS: f32 = 999.0;
+// Radius gradient (delegated to `theme_custom`).
+pub use super::theme_custom::{
+    CARD_RADIUS, CHIP_RADIUS, CONTROL_RADIUS, PILL_RADIUS, SUBCARD_RADIUS,
+};
 
 // Control metrics.
 pub const BTN_H: f32 = 32.0;
@@ -208,9 +161,9 @@ mod tests {
 
     #[test]
     fn accent_defaults_match_shared_tones() {
-        assert_eq!(accent_rgb(false, None), 0x146cd6);
-        assert_eq!(accent_rgb(true, None), 0x53a6ff);
-        assert_eq!(primary_fill_rgb(false, None), 0x1677e6);
+        assert_eq!(accent_rgb(false, None), ACCENT_DEFAULT.light);
+        assert_eq!(accent_rgb(true, None), ACCENT_DEFAULT.dark);
+        assert_eq!(primary_fill_rgb(false, None), PRIMARY_FILL_DEFAULT.light);
         assert_eq!(accent_rgb(false, Some(0x00bcdf)), 0x00bcdf);
         assert_eq!(selected_fill_rgb(false, None), SELECTED_FILL_DEFAULT.light);
     }

@@ -691,7 +691,7 @@ pub(super) fn node(
     let select_bottom_group = Arc::clone(&group);
     let select_bottom_id = Arc::clone(&id);
     let card_hover = if selected {
-        tone(0x23354c, 0xdeecff)
+        selected_hover()
     } else {
         hover_fill()
     };
@@ -823,7 +823,7 @@ pub(super) fn node_row(
     let select_group = Arc::clone(&group);
     let select_id = Arc::clone(&id);
     let row_hover = if selected {
-        tone(0x23354c, 0xdeecff)
+        selected_hover()
     } else {
         hover_fill()
     };

@@ -1555,7 +1555,7 @@ pub fn inspect(
     let (need_site, need_mmdb) = profile_geo_needs(&v);
     crate::geo::stage_needed(exe, dir, need_site, need_mmdb)?;
     validated(exe, dir, &v)?;
-    Ok(v["proxies"].as_sequence().map_or(0, Vec::len))
+    Ok(crate::fork::providers::profile_counts(&v).0)
 }
 
 const REDACTED: &str = "<REDACTED>";

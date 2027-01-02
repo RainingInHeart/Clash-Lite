@@ -17,7 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const API: &str = "https://api.github.com/repos/ClashLite/Clash-Lite/releases/latest";
+mod fork;
+
+const API: &str = fork::API;
 const DISCARD: u8 = 1;
 const EXIT: u8 = 2;
 // Failures the transfer logic matches on are fixed codes; describe() words them.
@@ -26,13 +28,13 @@ const RANGE: &str = "range";
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 const CHECK_EVERY: Duration = Duration::from_secs(3 * 3600);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
-const RELEASES_API: &str = "https://api.github.com/repos/ClashLite/Clash-Lite/releases?per_page=8";
+const RELEASES_API: &str = fork::RELEASES_API;
 const RELEASES_PER_PAGE: usize = 8;
 const MAX_RELEASE_PAGES: usize = 4;
 #[cfg(not(target_os = "android"))]
-const LATEST_PAGE: &str = "https://github.com/ClashLite/Clash-Lite/releases/latest";
+const LATEST_PAGE: &str = fork::LATEST_PAGE;
 // Published with the website. GitHub stays the fallback whenever it is missing or has no match.
-const MANIFEST: &str = "https://clashlite.github.io/ClashLite-web/update.json";
+const MANIFEST: &str = fork::MANIFEST;
 const IO: &str = "io";
 const NETWORK: &str = "network";
 const BAD_FILE: &str = "bad-file";
@@ -224,6 +226,7 @@ fn filename(version: &str, installer: bool) -> Result<String> {
             Err(t().updater.arch)
         };
     }
+    let version = fork::asset_version(version);
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -425,11 +428,12 @@ fn release_rank(version: &Version) -> Option<(u8, u64)> {
 /// A `-fix` build follows the stable release with the same core version, which
 /// semver precedence alone would order before it.
 fn cmp_version(a: &Version, b: &Version) -> std::cmp::Ordering {
-    if let (Some((ra, na)), Some((rb, nb))) = (release_rank(a), release_rank(b)) {
+    let release = if let (Some((ra, na)), Some((rb, nb))) = (release_rank(a), release_rank(b)) {
         (a.major, a.minor, a.patch, ra, na).cmp(&(b.major, b.minor, b.patch, rb, nb))
     } else {
         a.cmp_precedence(b)
-    }
+    };
+    release.then_with(|| fork::cmp_ui_revision(a, b))
 }
 
 fn select(body: &[u8], current: &str) -> Result<State> {
@@ -1147,10 +1151,7 @@ impl Worker {
         dir: &Path,
         tag: &str,
     ) -> Option<std::collections::BTreeMap<String, String>> {
-        let url = format!(
-            "{}/releases/download/{tag}/SHA256SUMS.txt",
-            self.repository.trim_end_matches('/')
-        );
+        let url = fork::release_url(&self.repository, tag, "SHA256SUMS.txt");
         let tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
         if self.fetch(&url, tmp.path(), None, 0, false).ok()? != 200 {
             return None;
@@ -1232,11 +1233,7 @@ impl Worker {
             Ok(page) => page,
             Err(_) => return Ok(None),
         };
-        let Some(tag) = page
-            .split("/tag/")
-            .nth(1)
-            .map(|s| s.trim_end_matches('/').to_owned())
-        else {
+        let Some(tag) = page.split("/tag/").nth(1).map(fork::decode_redirect_tag) else {
             return Ok(None);
         };
         let Some(sums) = self.checksums(dir, &tag) else {
@@ -1251,10 +1248,7 @@ impl Worker {
         let Some(name) = name else {
             return Ok(None);
         };
-        let url = format!(
-            "{}/releases/download/{tag}/{name}",
-            self.repository.trim_end_matches('/')
-        );
+        let url = fork::release_url(&self.repository, &tag, &name);
         let Ok(size) = self.content_length(&url) else {
             return Ok(None);
         };
@@ -1384,12 +1378,10 @@ impl Worker {
     }
 
     fn download(&self, dir: &Path, p: &Package) -> Result<State> {
-        let base = self.repository.trim_end_matches('/');
-        let direct = format!(
-            "{}/releases/download/{}/{}",
-            base,
-            p.tag,
-            filename(&p.version, p.installer)?
+        let direct = fork::release_url(
+            &self.repository,
+            &p.tag,
+            &filename(&p.version, p.installer)?,
         );
         // Only the large binary package goes through the acceleration mirror;
         // manifests and digests stay on official endpoints so SHA-256 verification

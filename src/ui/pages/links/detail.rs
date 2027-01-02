@@ -7,7 +7,8 @@ use crate::ui::components::{
     COPY, DISABLED_OPACITY, EARTH, LAPTOP, LAYERS, MOTION_TAP, PILL_RADIUS, PRESSED_OPACITY,
     PRESSED_SCALE, TEXT_BODY, TEXT_CAPTION, TEXT_SMALL, UNLINK, WIN_CLOSE, accent, accent_hex,
     danger_color, danger_soft, edge, group_rule, hover_fill, icon_tooltip, ink, mint, muted,
-    on_primary, primary_fill, surface, surface_alt, symbol, tone, weight_semibold, with_alpha,
+    on_primary, primary_fill, primary_hover, surface, surface_alt, symbol, weight_semibold,
+    with_alpha,
 };
 use crate::ui::feedback::copy_glyph;
 use crate::ui::flags::flag_badge_sized;
@@ -302,15 +303,15 @@ fn section_enter_spec(delay_ms: f32) -> MotionSpec {
 }
 
 fn chain_circle_bg() -> AdaptiveColor {
-    tone(0x252830, 0xedeff3)
+    surface_alt()
 }
 
 fn chain_circle_border() -> AdaptiveColor {
-    tone(0x333742, 0xe0e3ea)
+    edge()
 }
 
 fn chain_circle_hover() -> AdaptiveColor {
-    tone(0x2f333e, 0xe3e6ec)
+    hover_fill()
 }
 
 fn copy_icon_button(
@@ -1219,7 +1220,7 @@ pub(super) fn connection_detail_modal(
     let host_domain = clashlite::routing::domain(host_only(&flow.host));
     let proc_name = (!flow.process.is_empty()).then(|| flow.process.clone());
     let has_rule_target = host_domain.is_some() || proc_name.is_some();
-    let primary_hover = tone(0x3695f8, 0x1266c7);
+    let primary_hover = primary_hover();
     let rule_menu_trigger = view()
         .test_id("flow-detail-new-rule")
         .h(px(34.))

@@ -233,11 +233,8 @@ fn mask_ip(ip: std::net::IpAddr) -> String {
 }
 
 fn sleeping_cat_svg(is_dark: bool) -> String {
-    let (pen, wire, cat, shade, line) = if is_dark {
-        ("#9bb0cb", "#738aa9", "#303f54", "#3c506b", "#393e46")
-    } else {
-        ("#6783a6", "#849cba", "#f7faff", "#dce6f3", "#e3e6eb")
-    };
+    let (pen, wire, cat, shade, line) =
+        crate::ui_shared::theme_custom::sleeping_cat_colors(is_dark);
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 244 106" fill="none" stroke="{pen}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 <ellipse cx="145" cy="87" rx="85" ry="4" fill="{shade}" stroke="none"/>
@@ -732,16 +729,8 @@ fn empty_jump_card(
     let strings = clashlite::i18n::t();
     // NSH `empty_subscription_jump_card`: 112px tinted hero, whole-card
     // button to Subscriptions, accent import prompt with arrow, cat right.
-    let jump_bg = if pal.dark {
-        Color::hex(0x242e3e)
-    } else {
-        Color::hex(0xedf2f9)
-    };
-    let jump_hover = if pal.dark {
-        Color::hex(0x2a364a)
-    } else {
-        Color::hex(0xe4edf8)
-    };
+    let jump_bg = pal.selected_fill;
+    let jump_hover = pal.press_fill;
     let mut clicked = false;
     c::hover_look(
         ui.container(
@@ -1165,11 +1154,7 @@ fn world_map(ui: &mut Ui<'_>, pal: &Palette, pin_code: Option<&str>) {
         let lat_max = (lat + span_lat * 0.60).clamp(WORLD_LAT_MIN + span_lat, WORLD_LAT_MAX);
         let pin_x = ((lon - lon_min) / span_lon * MAP_W).clamp(24.0, MAP_W - 72.0);
         let pin_y = ((lat_max - lat) / span_lat * MAP_H).clamp(18.0, MAP_H - 18.0);
-        let ring = if pal.dark {
-            Color::hex(0x1d1f23)
-        } else {
-            Color::hex(0xffffff)
-        };
+        let ring = pal.surface;
         ui.container(Style::default().w(MAP_W).h(MAP_H))
             .children(|ui| {
                 ui.canvas(MAP_W, MAP_H).paint(move |p| {

@@ -7,7 +7,7 @@
 //! of state updates.
 
 use crate::ui_cpui::theme::{self, Palette, weight_medium, weight_semibold};
-use crate::ui_shared::tokens;
+use crate::ui_shared::{theme_custom, tokens};
 use cpui::{Bitmap, Color, Container, CursorIcon, Place, Rect, Response, Sizing, Style, Ui};
 use std::collections::HashMap;
 
@@ -693,9 +693,11 @@ fn segmented_bar_inner(
         acc += width + 2.0;
     }
     let target = (*value).min(items.len() - 1);
-    // Sliding pill springs (shared NSH pill spring). A new key starts at
+    // Sliding thumb springs (shared NSH pill spring). A new key starts at
     // its target and motion-off snaps, keeping preview/tests exact.
-    let pill_fill = pal.primary_fill;
+    let pill_fill = pal.segment_thumb;
+    let pill_edge = pal.edge_strong.alpha(160.0 / 255.0);
+    let thumb_radius = tokens::CONTROL_RADIUS - 1.0;
     let pill_x = ui.spring_with(("seg-x", aria_label), offsets[target], theme::pill_spring());
     let pill_w = ui
         .spring_with(("seg-w", aria_label), widths[target], theme::pill_spring())
@@ -709,13 +711,13 @@ fn segmented_bar_inner(
         Style::row()
             .gap(2.0)
             .p(track_pad)
-            .rounded(tokens::PILL_RADIUS)
-            .bg(pal.control)
-            .border(1.0, pal.edge)
+            .rounded(tokens::CONTROL_RADIUS + 1.0)
+            .bg(pal.press_fill)
+            .border(1.0, pal.edge.alpha(140.0 / 255.0))
             .items_center(),
     )
     .children(|ui| {
-        // Sliding pill behind the stops: a passive (pointer-events-none)
+        // Sliding raised thumb behind the stops: a passive (pointer-events-none)
         // canvas covering the whole track, first in paint order so the
         // stops' transparent fills and hover highlights draw over it.
         ui.container(Style::default().absolute().inset(0.0))
@@ -725,33 +727,44 @@ fn segmented_bar_inner(
                     .paint(move |p| {
                         p.rounded(
                             Rect::new(pill_left, pill_top, pill_w, stop_h),
-                            tokens::PILL_RADIUS,
+                            thumb_radius,
+                            pill_edge,
+                        );
+                        p.rounded(
+                            Rect::new(
+                                pill_left + 1.0,
+                                pill_top + 1.0,
+                                (pill_w - 2.0).max(0.0),
+                                (stop_h - 2.0).max(0.0),
+                            ),
+                            (thumb_radius - 1.0).max(0.0),
                             pill_fill,
                         );
                     });
             });
         for (i, (label, icon)) in items.iter().enumerate() {
             let selected = *value == i;
-            let fg = if selected { pal.on_primary } else { pal.muted };
+            let fg = if selected { pal.ink } else { pal.muted };
+            let icon_fg = if selected { pal.accent } else { pal.muted };
             let bitmap = match (assets.as_deref_mut(), icon) {
-                (Some(cache), Some((key, svg))) => cache.bitmap(key, svg, 28, Some(fg)),
+                (Some(cache), Some((key, svg))) => cache.bitmap(key, svg, 28, Some(icon_fg)),
                 _ => None,
             };
             let gap = if icon.is_some() { 6.0 } else { 8.0 };
-            // No selected fill here: the sliding pill behind the stop
-            // paints `primary_fill`; the stop itself stays transparent
+            // No selected fill here: the sliding thumb behind the stop
+            // paints `segment_thumb`; the stop itself stays transparent
             // (hover/pressed looks below still apply on top of it).
             let style = Style::row()
                 .w(widths[i])
                 .h(stop_h)
                 .gap(gap)
                 .px(if icon.is_some() { 10.0 } else { 12.0 })
-                .rounded(tokens::PILL_RADIUS)
+                .rounded(thumb_radius)
                 .items_center()
                 .justify_center();
             let container = ui.container(style);
             let container = if selected {
-                hover_look(container, pal.primary_fill, Some(tokens::PRESSED_OPACITY))
+                hover_look(container, pal.segment_thumb, Some(tokens::PRESSED_OPACITY))
             } else {
                 hover_fill_look(container, pal)
             };
@@ -851,7 +864,8 @@ pub fn toggle(ui: &mut Ui<'_>, pal: &Palette, label: &str, on: &mut bool, enable
         .clamp(0.0, 1.0);
     let track = pal.toggle_off_track.mix(pal.primary_fill, t);
     let track_edge = pal.toggle_off_edge.mix(pal.primary_fill, t);
-    let thumb = pal.on_primary;
+    let bar_mark = pal.on_primary;
+    let thumb = pal.on_filled_white;
     let grip = pal.toggle_grip;
     let ring = pal.toggle_ring;
     let fade = if enabled {
@@ -873,11 +887,19 @@ pub fn toggle(ui: &mut Ui<'_>, pal: &Palette, label: &str, on: &mut bool, enable
         ui.canvas(40.0, 22.0).paint(move |p| {
             let at = |c: Color| c.alpha(fade);
             // Track: 1px edge ring around the fill.
-            p.rounded(Rect::new(0.0, 0.0, 40.0, 22.0), 8.0, at(track_edge));
-            p.rounded(Rect::new(1.0, 1.0, 38.0, 20.0), 7.0, at(track));
+            p.rounded(
+                Rect::new(0.0, 0.0, 40.0, 22.0),
+                tokens::CONTROL_RADIUS,
+                at(track_edge),
+            );
+            p.rounded(
+                Rect::new(1.0, 1.0, 38.0, 20.0),
+                tokens::CONTROL_RADIUS - 1.0,
+                at(track),
+            );
             if t > 0.0 {
                 // Left vertical bar mark, fading in with the spring.
-                p.rounded(Rect::new(8.0, 6.5, 1.6, 7.0), 1.0, thumb.alpha(fade * t));
+                p.rounded(Rect::new(8.0, 6.5, 1.6, 7.0), 1.0, bar_mark.alpha(fade * t));
             }
             if t < 1.0 {
                 // Right hollow circle mark, fading out with the spring.
@@ -886,10 +908,14 @@ pub fn toggle(ui: &mut Ui<'_>, pal: &Palette, label: &str, on: &mut bool, enable
             // Thumb shadow, then the 19×18 white thumb with 3 grip bars.
             p.rounded(
                 Rect::new(thumb_x, 2.0, 19.0, 18.0),
-                6.0,
+                tokens::CHIP_RADIUS,
                 Color::hex(0x000000).alpha(0.18 * fade),
             );
-            p.rounded(Rect::new(thumb_x, 1.0, 19.0, 18.0), 6.0, at(thumb));
+            p.rounded(
+                Rect::new(thumb_x, 1.0, 19.0, 18.0),
+                tokens::CHIP_RADIUS,
+                at(thumb),
+            );
             for n in 0..3 {
                 let gx = thumb_x + 6.0 + (n as f32) * 3.0;
                 p.rounded(Rect::new(gx, 7.0, 1.0, 6.0), 1.0, at(grip));
@@ -1249,7 +1275,7 @@ pub fn overlay_panel(
     ui.overlay(Place::Fill)
         .w(Sizing::FILL)
         .h(Sizing::FILL)
-        .bg(Color::hex(0x000000).alpha(0.47))
+        .bg(Color::hex(theme_custom::SCRIM_RGB).alpha(theme_custom::SCRIM_ALPHA))
         .items_center()
         .justify_center()
         .p(24.0)
@@ -1260,8 +1286,8 @@ pub fn overlay_panel(
                     .max_h(max_h)
                     .p(20.0)
                     .gap(16.0)
-                    .rounded(tokens::CARD_RADIUS)
-                    .bg(pal.surface)
+                    .rounded(tokens::CARD_RADIUS + 2.0)
+                    .bg(pal.backdrop)
                     .border(1.0, pal.edge),
             )
             .children(|ui| {
@@ -1292,7 +1318,7 @@ pub fn overlay_panel_with_header(
     ui.overlay(Place::Fill)
         .w(Sizing::FILL)
         .h(Sizing::FILL)
-        .bg(Color::hex(0x000000).alpha(0.47))
+        .bg(Color::hex(theme_custom::SCRIM_RGB).alpha(theme_custom::SCRIM_ALPHA))
         .items_center()
         .justify_center()
         .p(24.0)
@@ -1303,8 +1329,8 @@ pub fn overlay_panel_with_header(
                     .max_h(max_h)
                     .p(20.0)
                     .gap(16.0)
-                    .rounded(tokens::CARD_RADIUS)
-                    .bg(pal.surface)
+                    .rounded(tokens::CARD_RADIUS + 2.0)
+                    .bg(pal.backdrop)
                     .border(1.0, pal.edge),
             )
             .children(|ui| {
@@ -1339,7 +1365,7 @@ pub fn overlay_panel_sized(
     ui.overlay(Place::Fill)
         .w(Sizing::FILL)
         .h(Sizing::FILL)
-        .bg(Color::hex(0x000000).alpha(0.47))
+        .bg(Color::hex(theme_custom::SCRIM_RGB).alpha(theme_custom::SCRIM_ALPHA))
         .items_center()
         .justify_center()
         .p(16.0)
@@ -1351,8 +1377,8 @@ pub fn overlay_panel_sized(
                     .max_h(panel_h)
                     .p(20.0)
                     .gap(12.0)
-                    .rounded(tokens::CARD_RADIUS)
-                    .bg(pal.surface)
+                    .rounded(tokens::CARD_RADIUS + 2.0)
+                    .bg(pal.backdrop)
                     .border(1.0, pal.edge)
                     .overflow_hidden(),
             )

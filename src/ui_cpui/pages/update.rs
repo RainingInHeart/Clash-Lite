@@ -14,7 +14,7 @@ use clashlite::updater::{Action as UpdateAction, Package, State};
 use cpui::{Color, Gradient, Place, Rect, Sizing, Style, Ui};
 
 const LOGO: &str = include_str!("../../../icons/icon.svg");
-const UPDATE_WAVE: &str = include_str!("../../../assets/settings/about-scene-light.svg");
+const UPDATE_WAVE: &str = crate::ui_shared::theme_custom::ABOUT_SCENE_LIGHT;
 
 pub fn bytes(n: u64) -> String {
     match n {

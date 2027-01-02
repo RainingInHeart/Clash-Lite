@@ -36,6 +36,7 @@ pub mod desktop_agent;
 pub mod diagnose;
 pub mod dns;
 pub mod features;
+pub mod fork;
 pub mod geo;
 pub mod i18n;
 pub mod ipinfo;

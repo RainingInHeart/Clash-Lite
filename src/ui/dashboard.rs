@@ -503,7 +503,10 @@ fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
     let mut body = view().gap_2().child(header);
     if let Some(c) = current {
         let source = if c.remote { d.remote } else { d.local };
-        let nodes = c.nodes.map_or(String::new(), |n| d.nodes(n));
+        let nodes = s
+            .library
+            .node_summary(c)
+            .map_or(String::new(), |text| format!("  ·  {text}"));
         let refresh_btn = c.remote.then(|| {
             let id = c.id;
             let refreshing = s.library.refreshing == Some(id);

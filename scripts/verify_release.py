@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 from release_matrix import ANDROID_ABIS, FORMATS, TARGETS, expected_suffixes, suffix
 from changelog import VERSION, read_log
 
+RELEASE_VERSION = re.compile(rf"{VERSION.pattern}(?:\+ui\.[1-9]\d*)?")
 EXPECTED_SUFFIXES = tuple(expected_suffixes())
 
 MAGIC_BY_EXT = {
@@ -171,8 +172,13 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def asset_version(version):
+    """GitHub stores release assets with `+` rewritten to `.`, so name them that way up front."""
+    return version.replace("+", ".")
+
+
 def expected_filenames(version):
-    return [f"ClashLite-{version}-{suffix}" for suffix in EXPECTED_SUFFIXES]
+    return [f"ClashLite-{asset_version(version)}-{suffix}" for suffix in EXPECTED_SUFFIXES]
 
 
 def verify_artifact_file(path, *, min_size=1024 * 1024):
@@ -205,14 +211,15 @@ def verify_artifact_file(path, *, min_size=1024 * 1024):
 
 def collect_artifacts(jobs, directory, version):
     """Do not merge runner directories blindly. A duplicate must never replace a verified package."""
-    if not VERSION.fullmatch(version):
+    if not RELEASE_VERSION.fullmatch(version):
         raise ValueError("Invalid package version")
+    asset = asset_version(version)
     groups = {
         f"ClashLite-{t['platform']}-{t['arch']}": {
-            f"ClashLite-{version}-{suffix(t, fmt)}" for fmt in FORMATS[t["platform"]]
+            f"ClashLite-{asset}-{suffix(t, fmt)}" for fmt in FORMATS[t["platform"]]
         } for t in TARGETS
     }
-    groups["ClashLite-android"] = {f"ClashLite-{version}-android-{abi}.apk" for abi in ANDROID_ABIS}
+    groups["ClashLite-android"] = {f"ClashLite-{asset}-android-{abi}.apk" for abi in ANDROID_ABIS}
     if {d.name for d in jobs.iterdir()} != set(groups):
         raise ValueError("Missing or unexpected release jobs")
     selected = {}
@@ -240,7 +247,7 @@ def verify_release(
     write_sums=None,
     min_size=1024 * 1024,
 ):
-    if not tag.startswith("v") or not VERSION.fullmatch(tag[1:]):
+    if not tag.startswith("v") or not RELEASE_VERSION.fullmatch(tag[1:]):
         raise ValueError(f"Release tag must start with 'v': {tag!r}")
     version = tag[1:]
     if check_version:

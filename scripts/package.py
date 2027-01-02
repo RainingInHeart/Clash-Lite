@@ -43,7 +43,7 @@ TAG = VERSION.replace("+", "%2B")
 GEO_SOURCE = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/ad186cc553e5e0a9158cc2cb0174d50696516b9d"
 GEO = [tuple(line.split()) for line in (ROOT / "scripts/geodata.lock").read_text(encoding="utf-8").splitlines()]
 
-from verify_release import cargo_version
+from verify_release import asset_version, cargo_version
 
 APP_VERSION = cargo_version(ROOT)
 OS_NAME = "macos" if SYSTEM == "darwin" else SYSTEM
@@ -71,7 +71,7 @@ def artifact_version(env=None, *, official_version=APP_VERSION, now=None):
 def artifact_stem(os_name=OS_NAME, arch_name=ARCH_NAME, env=None, *, official_version=APP_VERSION, now=None):
     """Filename stem without colons or spaces: `<ver>` for releases, `<YYYY-MM-DD-HHMM>-dev` otherwise."""
     if is_official_release(env):
-        return f"ClashLite-{official_version}-{os_name}-{arch_name}"
+        return f"ClashLite-{asset_version(official_version)}-{os_name}-{arch_name}"
     stamp = time.strftime("%Y-%m-%d-%H%M", now) if now is not None else time.strftime("%Y-%m-%d-%H%M")
     return f"ClashLite-{stamp}-dev-{os_name}-{arch_name}"
 

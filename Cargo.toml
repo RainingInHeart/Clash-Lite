@@ -3,7 +3,7 @@ name = "clashlite"
 version.workspace = true
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
-repository = "https://github.com/ClashLite/Clash-Lite"
+repository = "https://github.com/RainingInHeart/Clash-Lite"
 
 [workspace]
 members = [
@@ -20,7 +20,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.0+ui.1"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 
