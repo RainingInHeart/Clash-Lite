@@ -25,13 +25,38 @@ impl Tone {
     }
 }
 
-pub use super::theme_custom::{
-    ACCENT_DEFAULT, BACKDROP, CONTROL, DANGER, DANGER_FILL, DANGER_FILL_HOVER, DANGER_SOFT, EDGE,
-    HOVER_FILL, INK, INVERSE_EDGE, INVERSE_FG, INVERSE_FILL, INVERSE_FILL_HOVER, MINT, MUTED,
-    ON_PRIMARY, PRIMARY_FILL_DEFAULT, PRIMARY_FILL_HOVER_DEFAULT, RAIL, RAIL_HOVER,
-    SELECTED_EDGE_DEFAULT, SELECTED_FILL_DEFAULT, SURFACE, SURFACE_ALT, TOGGLE_GRIP, TOGGLE_RING,
-    TOGGLE_TRACK_OFF, TOGGLE_TRACK_OFF_EDGE, UPLOAD_TINT, WARN, WARN_SOFT,
-};
+pub const RAIL: Tone = super::theme_custom::RAIL;
+pub const BACKDROP: Tone = super::theme_custom::BACKDROP;
+pub const SURFACE: Tone = super::theme_custom::SURFACE;
+pub const SURFACE_ALT: Tone = super::theme_custom::SURFACE_ALT;
+pub const CONTROL: Tone = super::theme_custom::CONTROL;
+pub const EDGE: Tone = super::theme_custom::EDGE;
+pub const INK: Tone = super::theme_custom::INK;
+pub const MUTED: Tone = super::theme_custom::MUTED;
+pub const UPLOAD_TINT: Tone = super::theme_custom::UPLOAD_TINT;
+pub const MINT: Tone = super::theme_custom::MINT;
+pub const WARN: Tone = super::theme_custom::WARN;
+pub const DANGER: Tone = super::theme_custom::DANGER;
+pub const HOVER_FILL: Tone = super::theme_custom::HOVER_FILL;
+pub const RAIL_HOVER: Tone = super::theme_custom::RAIL_HOVER;
+pub const DANGER_SOFT: Tone = super::theme_custom::DANGER_SOFT;
+pub const WARN_SOFT: Tone = super::theme_custom::WARN_SOFT;
+pub const INVERSE_FILL: Tone = super::theme_custom::INVERSE_FILL;
+pub const INVERSE_FILL_HOVER: Tone = super::theme_custom::INVERSE_FILL_HOVER;
+pub const INVERSE_EDGE: Tone = super::theme_custom::INVERSE_EDGE;
+pub const INVERSE_FG: Tone = super::theme_custom::INVERSE_FG;
+pub const ON_PRIMARY: Tone = super::theme_custom::ON_PRIMARY;
+pub const TOGGLE_TRACK_OFF: Tone = super::theme_custom::TOGGLE_TRACK_OFF;
+pub const TOGGLE_TRACK_OFF_EDGE: Tone = super::theme_custom::TOGGLE_TRACK_OFF_EDGE;
+pub const TOGGLE_GRIP: Tone = super::theme_custom::TOGGLE_GRIP;
+pub const TOGGLE_RING: Tone = super::theme_custom::TOGGLE_RING;
+pub const DANGER_FILL: Tone = super::theme_custom::DANGER_FILL;
+pub const DANGER_FILL_HOVER: Tone = super::theme_custom::DANGER_FILL_HOVER;
+pub const ACCENT_DEFAULT: Tone = super::theme_custom::ACCENT_DEFAULT;
+pub const PRIMARY_FILL_DEFAULT: Tone = super::theme_custom::PRIMARY_FILL_DEFAULT;
+pub const PRIMARY_FILL_HOVER_DEFAULT: Tone = super::theme_custom::PRIMARY_FILL_HOVER_DEFAULT;
+pub const SELECTED_FILL_DEFAULT: Tone = super::theme_custom::SELECTED_FILL_DEFAULT;
+pub const SELECTED_EDGE_DEFAULT: Tone = super::theme_custom::SELECTED_EDGE_DEFAULT;
 
 /// Linear blend of two `0xRRGGBB` colors; `weight` 0 keeps `base`, 1 takes `target`.
 pub fn blend_rgb(base: u32, target: u32, weight: f32) -> u32 {
@@ -120,9 +145,11 @@ pub const TEXT_TITLE: f32 = 15.0;
 pub const TEXT_PAGE: f32 = 20.0;
 
 // Radius gradient (delegated to `theme_custom`).
-pub use super::theme_custom::{
-    CARD_RADIUS, CHIP_RADIUS, CONTROL_RADIUS, PILL_RADIUS, SUBCARD_RADIUS,
-};
+pub const CHIP_RADIUS: f32 = super::theme_custom::CHIP_RADIUS;
+pub const CONTROL_RADIUS: f32 = super::theme_custom::CONTROL_RADIUS;
+pub const SUBCARD_RADIUS: f32 = super::theme_custom::SUBCARD_RADIUS;
+pub const CARD_RADIUS: f32 = super::theme_custom::CARD_RADIUS;
+pub const PILL_RADIUS: f32 = super::theme_custom::PILL_RADIUS;
 
 // Control metrics.
 pub const BTN_H: f32 = 32.0;
