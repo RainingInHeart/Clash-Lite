@@ -64,16 +64,146 @@ def repository():
             os.chdir(before)
 
 
+class PlatformNoteTests(unittest.TestCase):
+    def test_scope_required_only_for_new_or_revised_entries(self):
+        old = {"旧条目": (False, "不动历史")}
+        changelog.check_scopes(old, old)
+        for title in ("未标分类", "桌面·旧写法", "Android·", "Android、Android·重复",
+                      "Windows、macOS、Linux·应写桌面端", "macOS、Linux、Windows、Android·应写全平台"):
+            with self.subTest(title=title), self.assertRaisesRegex(ValueError, "platform"):
+                changelog.check_scopes({title: (False, "new")}, old)
+        with self.assertRaisesRegex(ValueError, "platform"):
+            changelog.check_scopes({"旧条目": (False, "新改动")}, old)
+
+    def test_baseline_compares_ci_commit_and_uncommitted_work(self):
+        with repository():
+            current = changelog.read_log()["Unreleased"]
+            self.assertEqual(changelog.previous_unreleased(""), current)
+            LOG.write_text(BASE + "- **A**：one\n- **未分类**：bad\n", encoding="utf-8")
+            git("commit", "-qam", "Unscoped")
+            with self.assertRaisesRegex(ValueError, "platform"):
+                changelog.check_scopes(changelog.read_log()["Unreleased"], changelog.previous_unreleased("HEAD~1"))
+
+    def test_brackets_inline_blocks_and_archive_roundtrip(self):
+        with repository():
+            LOG.write_text(BASE + "[macos]:1.优化托盘 2.兼容 13.2\n[windows]：\n1. **窗口**：记忆位置\n"
+                           "[桌面端]:\n2. 通用操作\n[Android]:修复节点列表\n", encoding="utf-8")
+            entries = changelog.read_log()["Unreleased"]
+            self.assertEqual(list(entries), ["macOS·优化托盘", "macOS·兼容 13.2", "Windows·窗口",
+                                              "桌面端·通用操作", "Android·修复节点列表"])
+            changelog.check_scopes(entries)
+            changelog.archive("v1.0.1", DAY)
+            self.assertEqual(changelog.read_log()["v1.0.1"], entries)
+            for invalid in ("[Windos]:1.拼写", "[macOS]:", "[Android]:\n[Linux]:1.空组"):
+                LOG.write_text(BASE + invalid, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    changelog.read_log()
+
+    def test_number_across_visible_sections_only(self):
+        notes = ("[macos]:1.支持 13.2 2.菜单\n[Android]:1.手机\n"
+                 "[桌面端]:1. 窗口\n[全平台]:1. 通用\n2.0.1 说明")
+        self.assertEqual(changelog.platform_notes(notes, "macos"), "1.支持 13.2\n2.菜单\n3. 窗口\n4. 通用\n2.0.1 说明")
+        self.assertEqual(changelog.platform_notes(notes, "android"), "1.手机\n2. 通用\n2.0.1 说明")
+        self.assertEqual(changelog.platform_notes("5. 旧说明", "linux"), "5. 旧说明")
+
+    def test_platform_filter_compact_input_and_version_numbers(self):
+        notes = "[macos]:1.修复 13.2 2.新增菜单\n[Windows]：1.文件\n[桌面端]:共用\n[android]:手机"
+        self.assertEqual(changelog.platform_notes(notes, "macos"), "1.修复 13.2\n2.新增菜单\n共用")
+        self.assertEqual(changelog.platform_notes(notes, "windows"), "1.文件\n共用")
+        self.assertEqual(changelog.platform_notes(notes, "android"), "手机")
+
+    def test_grouping_keeps_full_archive_keys_and_legacy_text(self):
+        changes = {"桌面端·窗口": (False, "还原"), "Android·测速": (False, "手动"),
+                   "macOS、Linux·托盘": (False, "更新"), "Android·预览": (True, "撤销"),
+                   "全平台·版本": (False, "说明")}
+        changelog.check_scopes(changes)
+        output = changelog.render_release(changes)
+        self.assertEqual(output.count("### [Android]:"), 1)
+        self.assertIn("### [桌面端]:", output)
+        self.assertIn("### [macOS、Linux]:", output)
+        self.assertIn("**撤销·预览**", output)
+        self.assertIn("**Android·测速**", changelog.render(changes))
+        self.assertEqual(changelog.render_release({"旧条目": (False, "原样")}), "1. **旧条目**：原样")
+        self.assertEqual(changelog.render_release({}), "")
+
+
 class ReleaseTests(unittest.TestCase):
+    def test_draft_assets_match_exactly_before_publication(self):
+        import json
+
+        tag = "v1.0.1"
+        digest = "sha256:" + "a" * 64
+        apk = dict(name="test.apk", state="uploaded", size=21, digest=digest)
+        expected = {apk["name"]: (21, digest)}
+        with patch("publish.gh") as gh:
+            for assets in ([apk], [], [apk, apk], [dict(apk, state="starter")],
+                           [dict(apk, digest="")], [dict(apk, size=20)], [apk, dict(apk, name="wrong")]):
+                gh.return_value = json.dumps([[], [dict(tag_name=tag, draft=True, assets=assets)]])
+                if assets == [apk]:
+                    publish.verify_draft(tag, expected)
+                else:
+                    with self.subTest(assets=assets), self.assertRaises(ValueError):
+                        publish.verify_draft(tag, expected)
+            gh.return_value = json.dumps([[dict(tag_name=tag, draft=False, assets=[apk])]])
+            with self.assertRaises(ValueError):
+                publish.verify_draft(tag, expected)
+
+    def test_publisher_rechecks_signatures_before_mutating_git(self):
+        from release_matrix import filenames
+        from verify_release import sha256_file
+
+        with repository(), patch("publish.gh", return_value="[]") as gh:
+            git("push", "-q", "origin", "main")
+            original = git("rev-parse", "HEAD")
+            prepare("1.0.1")
+            changelog.archive("v1.0.1", DAY)
+            directory = Path("artifacts")
+            directory.mkdir()
+            sums = directory / "SHA256SUMS.txt"
+            lines = []
+            for name in filenames("1.0.1"):
+                path = directory / name
+                path.write_bytes(name.encode())
+                lines.append(f"{sha256_file(path)}  {name}")
+            sums.write_text("\n".join(lines) + "\n", encoding="utf8")
+            with patch("publish.verify_release"), patch("android_release.verify") as verify:
+                verify.side_effect = ValueError("wrong certificate")
+                with self.assertRaisesRegex(ValueError, "certificate"):
+                    publish.publish(MAIN, original, "v1.0.1", "publish", "")
+                self.assertEqual(verify.call_count, 1)
+                self.assertEqual(git("rev-parse", "HEAD"), original)
+                self.assertFalse(git("tag", "--list", "v1.0.1"))
+                self.assertTrue(all(c.args[:2] == ("release", "list") for c in gh.call_args_list))
+                verify.side_effect = None
+                assets = publish.verified_assets("v1.0.1", directory)
+                self.assertEqual(len(assets), 18)
+                self.assertEqual(assets[sums.name], (sums.stat().st_size, "sha256:" + sha256_file(sums)))
+                path.write_bytes(b"changed after preflight")
+                with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+                    publish.verified_assets("v1.0.1", directory)
+                self.assertEqual(verify.call_count, 2)
+
+    def test_missing_assets_never_reserve_a_tag(self):
+        with repository(), patch("publish.gh", return_value="[]") as gh:
+            git("push", "-q", "origin", "main")
+            original = git("rev-parse", "HEAD")
+            prepare("1.0.1")
+            changelog.archive("v1.0.1", DAY)
+            with self.assertRaises((FileNotFoundError, ValueError)):
+                publish.publish(MAIN, original, "v1.0.1", "publish", "")
+            self.assertEqual(git("rev-parse", "HEAD"), original)
+            self.assertFalse(git("tag", "--list", "v1.0.1"))
+            self.assertTrue(all(c.args[:2] == ("release", "list") for c in gh.call_args_list))
+
     def test_versions(self):
         for old, bump, channel, expected in [
-            ("1.2.3", "major", "alpha", "2.0.0-alpha.1"),
-            ("1.2.3", "minor", "beta", "1.3.0-beta.1"),
+            ("1.2.3", "major", "rc", "2.0.0-rc.1"),
+            ("1.2.3", "minor", "rc", "1.3.0-rc.1"),
             ("1.2.3", "minor", "rc", "1.3.0-rc.1"),
             ("1.2.3", "patch", "stable", "1.2.4"),
-            ("1.2.3-alpha.9", "continue", "alpha", "1.2.3-alpha.10"),
-            ("1.2.3-alpha.10", "continue", "beta", "1.2.3-beta.1"),
-            ("1.2.3-beta.9", "continue", "beta", "1.2.3-beta.10"),
+            ("1.2.3-alpha.9", "continue", "rc", "1.2.3-rc.1"),
+            ("1.2.3-alpha.10", "continue", "rc", "1.2.3-rc.1"),
+            ("1.2.3-beta.9", "continue", "rc", "1.2.3-rc.1"),
             ("1.2.3-beta.10", "continue", "rc", "1.2.3-rc.1"),
             ("1.2.3-rc.9", "continue", "rc", "1.2.3-rc.10"),
             ("1.2.3-rc.10", "continue", "stable", "1.2.3"),
@@ -90,13 +220,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertLess(changelog.version_key("0.6.1"), changelog.version_key("0.6.1-fix"))
         with self.assertRaises(ValueError):
             next_version("0.6.0", "patch", "rc", "fix")
-        for old, channel in [
-            ("1.2.3-beta.1", "alpha"),
-            ("1.2.3-rc.1", "beta"),
-            ("1.2.3-rc.1", "alpha"),
-        ]:
+        for channel in ("alpha", "beta"):
             with self.assertRaises(ValueError):
-                next_version(old, "continue", channel)
+                next_version("1.2.3", "patch", channel)
         with self.assertRaises(ValueError):
             next_version("1.2.3", "continue", "stable")
         with self.assertRaises(ValueError):
@@ -235,16 +361,16 @@ class ReleaseTests(unittest.TestCase):
             data, notes = plan(MAIN, "all", "publish", "continue", "stable")
             self.assertNotIn("Experimental", notes)
             self.assertEqual(data["tag"], "v1.1.0")
-            self.assertEqual(plan(FEATURE, "all", "publish", "continue", "alpha")[0]["tag"],
-                             "v1.1.0-alpha.11")
-            # Main can still cut 1.0.x stable patches while 1.1.0-alpha.x previews exist.
+            self.assertEqual(plan(FEATURE, "all", "publish", "continue", "rc")[0]["tag"],
+                             "v1.1.0-rc.1")
+            # Main can still cut 1.0.x stable patches while rc previews exist.
             patch_plan, _ = plan(MAIN, "all", "publish", "patch", "stable")
             self.assertEqual(patch_plan["tag"], "v1.0.1")
             self.assertEqual(patch_plan["previous"], "1.0.0")
             git("tag", "v1.0.1")
             self.assertEqual(plan(MAIN, "all", "publish", "patch", "stable")[0]["tag"], "v1.0.2")
-            self.assertEqual(plan(FEATURE, "all", "publish", "continue", "alpha")[0]["tag"],
-                             "v1.1.0-alpha.11")
+            self.assertEqual(plan(FEATURE, "all", "publish", "continue", "rc")[0]["tag"],
+                             "v1.1.0-rc.1")
             self.assertEqual(len(plan(FEATURE, "macos", "build", "patch", "stable")[0]["matrix"]["include"]), 2)
             for ref, platform, mode, channel in [
                 (FEATURE, "all", "publish", "stable"), (FEATURE, "all", "draft", "stable"),
@@ -254,6 +380,8 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan(ref, platform, mode, "continue", channel)
 
+    @patch("publish.verify_draft", new=lambda tag, expected: None)
+    @patch("publish.verified_assets", new=lambda tag, directory: {})
     @patch("publish.gh")
     def test_stable_from_main_and_stale_checkout(self, gh):
         with repository():
@@ -266,13 +394,15 @@ class ReleaseTests(unittest.TestCase):
             publish.publish(MAIN, original, "v1.0.1", "publish", "")
             self.assertIn("--latest=true", gh.call_args.args)
             self.assertIn("--prerelease=false", gh.call_args.args)
-            self.assertEqual(len(gh.call_args_list[2].args[3:-1]), 17)
+            self.assertEqual(len(gh.call_args_list[2].args[3:-1]), 18)
             self.assertEqual(git("rev-parse", "v1.0.1"), git("rev-parse", "HEAD"))
             with self.assertRaises(ValueError):
                 plan(MAIN, "all", "publish", "patch", "stable")
             with self.assertRaisesRegex(ValueError, "Branch changed"):
                 publish.publish(MAIN, original, "v1.0.2", "publish", "")
 
+    @patch("publish.verify_draft", new=lambda tag, expected: None)
+    @patch("publish.verified_assets", new=lambda tag, directory: {})
     @patch("publish.gh")
     def test_interrupted_release_and_resume(self, gh):
         with repository():
@@ -290,10 +420,10 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(git("ls-remote", "origin", "refs/tags/" + tag).split()[0], released)
             self.assertIn(tag[1:], Path("Cargo.lock").read_text())
             with self.assertRaises(ValueError):
-                plan(MAIN, "all", "publish", "continue", "alpha", tag)
+                plan(MAIN, "all", "publish", "continue", "rc", tag)
             git("commit", "-q", "--allow-empty", "-m", "Later work")
             git("push", "-q", "origin", "feature")
-            data, notes = plan(FEATURE, "all", "publish", "continue", "alpha", tag)
+            data, notes = plan(FEATURE, "all", "publish", "continue", "rc", tag)
             self.assertEqual(data["source"], released)
             git("checkout", "-q", "--detach", data["source"])
             self.assertEqual(data["tag"], tag)
@@ -306,6 +436,8 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish.publish(FEATURE, released, tag, "publish", tag)
 
+    @patch("publish.verify_draft", new=lambda tag, expected: None)
+    @patch("publish.verified_assets", new=lambda tag, directory: {})
     @patch("publish.gh")
     def test_stable_patch_publishes_and_resumes_alongside_newer_preview(self, gh):
         with repository():
@@ -332,6 +464,12 @@ class ReleaseTests(unittest.TestCase):
             # Resume must also succeed on main while v1.1.0-alpha.2 exists.
             git("switch", "-q", "main")
             git("pull", "-q", "--ff-only", "origin", "main")
+            git("commit", "-q", "--allow-empty", "-m", "Repair signing workflow")
+            mobile, _ = plan(MAIN, "all", "android", "continue", "rc", "v1.0.1")
+            self.assertEqual((mobile["source"], mobile["tag"]), (released, "v1.0.1"))
+            for ref, tag in ((MAIN, ""), (FEATURE, "v1.0.1"), (MAIN, "v1.0.0"), (MAIN, "v1.0.1\n")):
+                with self.assertRaises(ValueError):
+                    plan(ref, "all", "android", "continue", "rc", tag)
             data, _ = plan(MAIN, "all", "publish", "patch", "stable", "v1.0.1")
             self.assertEqual(data["tag"], "v1.0.1")
             git("checkout", "-q", "--detach", data["source"])
@@ -344,6 +482,18 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("--latest=true", gh.call_args.args)
             self.assertIn("--prerelease=false", gh.call_args.args)
 
+    def test_stable_fix_continues_stable_line_beside_newer_preview(self):
+        with repository():
+            git("switch", "-qc", "feature")
+            git("commit", "-q", "--allow-empty", "-m", "Preview work")
+            git("tag", "v1.1.0-alpha.2")
+            git("switch", "-q", "main")
+            data, _ = plan(MAIN, "all", "preview", "continue", "stable", "", "fix")
+            self.assertEqual(data["tag"], "v1.0.0-fix")
+            self.assertEqual(data["previous"], "1.0.0")
+
+    @patch("publish.verify_draft", new=lambda tag, expected: None)
+    @patch("publish.verified_assets", new=lambda tag, directory: {})
     @patch("publish.gh")
     def test_stable_fix_suffix_publishes_as_latest(self, gh):
         with repository():

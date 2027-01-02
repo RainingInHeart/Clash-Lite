@@ -12,7 +12,7 @@ pub(super) fn editor(state: Signal<Option<Dashboard>>, draft: Dashboard) -> impl
     let d = &t().dashboard;
     let mut options = view()
         .test_id("card-options")
-        .child(title(d.customize))
+        .child(crate::ui::pages::title(d.customize))
         .child(subtle(d.customize_hint));
     macro_rules! option {
         ($label:expr,$key:ident) => {
@@ -85,7 +85,7 @@ pub(super) fn rate(value: u64) -> String {
 }
 
 /// Splits a formatted rate like `"8.42 MiB/s"` into `("8.42", "MiB/s")` for split-size display.
-fn split_metric(formatted: String) -> (String, String) {
+pub(super) fn split_metric(formatted: String) -> (String, String) {
     match formatted.split_once(' ') {
         Some((num, unit)) => (num.to_owned(), unit.to_owned()),
         None => (formatted, String::new()),
@@ -134,20 +134,24 @@ fn traffic(i: Inputs) -> View {
     let window = i.traffic_window;
     let initial = session::home_traffic();
     let totals = signal(Totals::of(&initial.traffic));
-    let chart_drawing = signal_with(
-        None::<nsh_core::canvas::Drawing>,
-        nsh_core::element::reactive::SignalEquals::Never,
-    );
-    let last_chart_key = std::rc::Rc::new(std::cell::RefCell::new(
-        None::<(bool, u32, usize, usize, bool)>,
-    ));
-    let last_chart_key_eff = last_chart_key.clone();
     effect(move || {
+        let _ = i.home_tick.get();
+        totals.set(Totals::of(&session::home_traffic().traffic));
+    });
+    // Fixed canvas updated in place: the memo repaints only when the drawing
+    // actually changes, and idle frames return the cached drawing so later
+    // idle ticks skip recomputation and repainting completely.
+    let last_chart = std::rc::Rc::new(std::cell::RefCell::new(
+        None::<(
+            (bool, u32, u32, u32, usize, usize, bool),
+            nsh_core::canvas::Drawing,
+        )>,
+    ));
+    let chart_drawing = nsh_core::element::computed(move || {
         let _ = i.home_tick.get();
         let is_dark = dark();
         let secs = window.get();
         let s = session::home_traffic();
-        totals.set(Totals::of(&s.traffic));
         let visible = secs.max(1) + 1;
         let visible_len = s.samples.len().min(visible);
         let all_zero = s
@@ -157,45 +161,41 @@ fn traffic(i: Inputs) -> View {
             .take(visible)
             .all(|&(d, u)| d == 0 && u == 0);
         let accent_rgb = accent_hex();
-        let cur_key = (is_dark, accent_rgb, secs, visible_len, all_zero);
-        {
-            let mut prev = last_chart_key_eff.borrow_mut();
-            // Without samples the chart is only its grid and baseline, and once
-            // the visible window is full of idle zero samples it is flat. Both
-            // stay pixel-identical under the same theme and accent, so later
-            // idle ticks skip redrawing to keep idle CPU and GPU churn at 0.
-            let idle = visible_len == 0 || (all_zero && visible_len == visible);
-            if idle && *prev == Some(cur_key) {
-                return;
-            }
-            *prev = Some(cur_key);
-        }
-        chart_drawing.set(Some(traffic_drawing(
-            &s.samples,
-            secs,
-            edge_hex(),
+        let edge_rgb = edge_hex();
+        let mint_rgb = mint_hex();
+        let key = (
+            is_dark,
             accent_rgb,
-            mint_hex(),
-        )));
+            edge_rgb,
+            mint_rgb,
+            secs,
+            visible_len,
+            all_zero,
+        );
+        // Without samples the chart is only its grid and baseline, and once
+        // the visible window is full of idle zero samples it is flat. Both
+        // stay pixel-identical under the same theme and colors, so later idle
+        // ticks skip redrawing to keep idle CPU and GPU churn at 0.
+        let idle = visible_len == 0 || (all_zero && visible_len == visible);
+        if idle
+            && let Some((prev_key, drawing)) = &*last_chart.borrow()
+            && *prev_key == key
+        {
+            return drawing.clone();
+        }
+        let drawing = traffic_drawing(&s.samples, secs, edge_rgb, accent_rgb, mint_rgb);
+        *last_chart.borrow_mut() = Some((key, drawing.clone()));
+        drawing
     });
     let chart = view()
         .test_id("home-traffic-chart")
         .w_full()
         .h(px(CHART_HEIGHT))
-        .child(dynamic(move || match chart_drawing.get() {
-            // Before the first tick the chart already sits in place, grid only.
-            None => canvas(traffic_drawing(
-                &Default::default(),
-                window.get_untracked(),
-                edge_hex(),
-                accent_hex(),
-                mint_hex(),
-            ))
-            .w_full()
-            .h_full()
-            .into_element(),
-            Some(drawing) => canvas(drawing).w_full().h_full().into_element(),
-        }));
+        .child(
+            canvas(move || chart_drawing.with(|drawing| drawing.clone()))
+                .w_full()
+                .h_full(),
+        );
     let d = &t().dashboard;
     let axis = |label: String| text(label).text_size(px(TEXT_CAPTION)).text_color(muted());
     let plot = view()
@@ -503,10 +503,7 @@ fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
     let mut body = view().gap_2().child(header);
     if let Some(c) = current {
         let source = if c.remote { d.remote } else { d.local };
-        let nodes = s
-            .library
-            .node_summary(c)
-            .map_or(String::new(), |text| format!("  ·  {text}"));
+        let nodes = c.nodes.map_or(String::new(), |n| d.nodes(n));
         let refresh_btn = c.remote.then(|| {
             let id = c.id;
             let refreshing = s.library.refreshing == Some(id);
@@ -630,23 +627,7 @@ fn subscription(page: Signal<Page>, s: &Status) -> AnyElement {
     card(body).test_id("home-subscription").into_element()
 }
 
-/// Follows the selection from the first visible group down to the server that carries traffic.
-pub(super) fn exit_node(
-    snapshot: &clashlite::proxy::Snapshot,
-    mode: clashlite::proxy::ProxyMode,
-) -> Option<(Vec<String>, String)> {
-    let first = snapshot.groups.iter().find(|g| g.shown(mode))?;
-    let mut path = vec![first.name.clone()];
-    let mut now = first.now.clone();
-    while let Some(next) = snapshot.groups.iter().find(|g| g.name == now) {
-        if path.len() > 8 || path.contains(&next.name) {
-            break;
-        }
-        path.push(next.name.clone());
-        now = next.now.clone();
-    }
-    (!now.is_empty()).then_some((path, now))
-}
+pub(super) use clashlite::proxy::exit_node;
 
 fn exit(running: bool, mode: clashlite::proxy::ProxyMode) -> Option<AnyElement> {
     let snapshot = session::groups().filter(|_| running)?;
@@ -813,7 +794,9 @@ impl IpLookup {
             return;
         }
         self.busy.set(true);
-        let generation = self.generation.get_untracked();
+        // A manual refresh supersedes a pending retry even on the same route.
+        let generation = self.generation.get_untracked().wrapping_add(1);
+        self.generation.set(generation);
         let fetch = self.fetch;
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -847,44 +830,30 @@ impl IpLookup {
 }
 
 fn mask_ip(ip: std::net::IpAddr) -> String {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(addr) => {
-            let [a, b, ..] = addr.octets();
-            format!("{a}.{b}.•••.•••")
-        }
-        std::net::IpAddr::V6(addr) => {
-            let [a, b, c, d, e, f, ..] = addr.segments();
-            format!("{a:x}:{b:x}:{c:x}:{d:x}:{e:x}:{f:x}:••••:••••")
-        }
-    }
+    mask_address(ip, false)
+}
+
+use clashlite::ipinfo::mask_address;
+
+pub(super) fn lookup_key(s: &Status) -> Option<String> {
+    clashlite::ipinfo::lookup_key(s, session::groups().as_deref())
 }
 
 fn sync_ip(i: Inputs, s: &Status) -> Option<Route> {
     let lookup = i.ip;
     let route = Route::current(s);
-    let key = route.map(|route| match route {
-        Route::Local => format!("local|{:?}|{:?}", s.phase, s.network),
-        Route::Proxy(port) => format!(
-            "{port}|{:?}|{}|{}|{:?}|{:?}",
-            s.network,
-            s.started_at,
-            s.yaml,
-            s.mode,
-            session::groups()
-                .and_then(|g| exit_node(&g, s.mode))
-                .map(|(_, node)| node)
-        ),
-    });
+    let key = lookup_key(s);
     if key != lookup.key.get_untracked() {
-        // A direct → proxy → direct switch can leave two requests for the same route.
-        lookup
-            .generation
-            .set(lookup.generation.get_untracked().wrapping_add(1));
         lookup.key.set(key);
         lookup.result.set(None);
         lookup.busy.set(false);
         if let Some(route) = route {
             lookup.refresh(i.owner, route);
+        } else {
+            // No replacement request will invalidate the previous route.
+            lookup
+                .generation
+                .set(lookup.generation.get_untracked().wrapping_add(1));
         }
     }
     route
@@ -1254,6 +1223,152 @@ pub(super) fn layout(
 #[cfg(test)]
 mod tests {
     use super::exit_node;
+    use super::*;
+
+    // Counts canvas Creates/Removes and per-id draws for the traffic chart.
+    fn chart_canvas_counts(
+        items: &[nsh_core::MountItem],
+    ) -> (usize, usize, Vec<(nsh_core::NodeId, usize)>) {
+        let mut canvas_ids: Vec<nsh_core::NodeId> = Vec::new();
+        let mut creates = 0usize;
+        let mut draws: Vec<(nsh_core::NodeId, usize)> = Vec::new();
+        for item in items {
+            match item {
+                nsh_core::MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Canvas,
+                } => {
+                    creates += 1;
+                    if !canvas_ids.contains(id) {
+                        canvas_ids.push(*id);
+                    }
+                }
+                nsh_core::MountItem::Canvas { id, .. } => {
+                    if !canvas_ids.contains(id) {
+                        canvas_ids.push(*id);
+                    }
+                    match draws.iter_mut().find(|(seen, _)| seen == id) {
+                        Some((_, count)) => *count += 1,
+                        None => draws.push((*id, 1)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        let removed = items
+            .iter()
+            .filter(|item| {
+                matches!(item, nsh_core::MountItem::Remove { id } | nsh_core::MountItem::Delete { id } if canvas_ids.contains(id))
+            })
+            .count();
+        (creates, removed, draws)
+    }
+
+    #[test]
+    fn traffic_canvas_updates_in_place_and_skips_idle_redraws() {
+        #[component]
+        fn ChartPreview() -> impl IntoElement {
+            let i = Inputs::new();
+            let push = move |zero: bool| {
+                let mut s = (*session::status()).clone();
+                let samples = std::sync::Arc::make_mut(&mut s.samples);
+                let &(last_down, _) = samples.back().unwrap_or(&(50_000, 30_000));
+                samples.pop_front();
+                samples.push_back(if zero {
+                    (0, 0)
+                } else {
+                    (last_down + 7_919, 30_000)
+                });
+                session::note_status(s);
+                i.home_tick.set(i.home_tick.get_untracked().wrapping_add(1));
+            };
+            view()
+                .flex_1()
+                .child(
+                    button()
+                        .on_press(move || push(false))
+                        .child(text("chart tick")),
+                )
+                .child(
+                    button()
+                        .on_press(move || push(true))
+                        .child(text("chart zero tick")),
+                )
+                .child(traffic(i))
+        }
+        let _session = crate::ui::tests::preview_session();
+        crate::ui::tests::install_demo_session();
+        let old = session::status();
+        let seeded: std::collections::VecDeque<(u64, u64)> =
+            (0..61u64).map(|k| (50_000 + k * 373, 30_000)).collect();
+        session::note_status(clashlite::service::Status {
+            phase: Phase::Running,
+            samples: std::sync::Arc::new(seeded),
+            ..Default::default()
+        });
+        let config = nsh_engine::EngineConfig {
+            ui_sets: vec![crate::ui::widget_registry()],
+            ..nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ChartPreview>())
+        };
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("id:home-traffic-chart").unwrap();
+        app.settle();
+        let observed_items = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = observed_items.clone();
+        app.observe(move |_, batch| {
+            sink.lock().unwrap().extend(batch.items.iter().cloned());
+        });
+        for _ in 0..3 {
+            app.press("chart tick").unwrap();
+            app.settle();
+        }
+        let (creates, removed, draws) = chart_canvas_counts(&observed_items.lock().unwrap());
+        let total_draws: usize = draws.iter().map(|(_, n)| n).sum();
+        eprintln!(
+            "CHART_ACTIVE creates={creates} removed={removed} ids={} draws={total_draws}",
+            draws.len()
+        );
+        assert_eq!(creates, 0, "chart canvas was recreated on active ticks");
+        assert_eq!(removed, 0, "chart canvas was removed on active ticks");
+        assert_eq!(draws.len(), 1, "active ticks redrew more than one canvas");
+        assert!(total_draws >= 3, "active ticks did not redraw the chart");
+
+        // Flush the visible window with zero samples, then idle ticks must
+        // not redraw at all.
+        for _ in 0..65 {
+            app.press("chart zero tick").unwrap();
+        }
+        app.settle();
+        let idle_base = chart_canvas_counts(&observed_items.lock().unwrap());
+        for _ in 0..3 {
+            app.press("chart zero tick").unwrap();
+            app.settle();
+        }
+        let (creates, removed, draws) = chart_canvas_counts(&observed_items.lock().unwrap());
+        let idle_draws: usize = draws.iter().map(|(_, n)| n).sum();
+        let base_draws: usize = idle_base.2.iter().map(|(_, n)| n).sum();
+        eprintln!(
+            "CHART_IDLE creates={creates} removed={removed} draws={idle_draws} base={base_draws}"
+        );
+        assert_eq!(creates, 0);
+        assert_eq!(removed, 0);
+        assert_eq!(idle_draws, base_draws, "idle ticks redrew the chart");
+        session::note_status((*old).clone());
+    }
+
+    #[test]
+    fn android_home_masks_both_address_families_with_stars() {
+        for addr in ["192.0.2.31", "::ffff:192.0.2.31"] {
+            assert_eq!(
+                super::mask_address(addr.parse().unwrap(), true),
+                "192.0.***.***"
+            );
+        }
+        assert_eq!(
+            super::mask_address("2001:db8::abcd:ef01".parse().unwrap(), true),
+            "2001:db8:0:0:0:0:****:****"
+        );
+    }
 
     #[test]
     fn mask_ip_hides_last_two_segments() {

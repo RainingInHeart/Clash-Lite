@@ -5,7 +5,11 @@ use clashlite::updater::{Action as Update, Package, State};
 pub(super) fn update_controls() -> impl IntoElement {
     let s = session::status();
     let u = &t().update;
-    if !clashlite::IS_RELEASE {
+    #[cfg(feature = "ui-preview")]
+    let release_ui = clashlite::IS_RELEASE || crate::ui::preview::enabled();
+    #[cfg(not(feature = "ui-preview"))]
+    let release_ui = clashlite::IS_RELEASE;
+    if !release_ui {
         return view()
             .min_h(px(32.))
             .pt(px(14.))
@@ -476,9 +480,7 @@ fn version_header(pkg: &Package) -> impl IntoElement {
                                 .text_size(px(TEXT_PAGE))
                                 .font_weight(weight_semibold()),
                         )
-                        .when(pkg.version.contains('-'), |v| {
-                            v.child(tag(u.beta, accent()))
-                        }),
+                        .when(pkg.is_preview(), |v| v.child(tag(u.beta, accent()))),
                 )
                 .child(subtle(format!(
                     "{} {}   ·   {}",

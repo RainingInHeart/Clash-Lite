@@ -1,8 +1,11 @@
 # Clash Lite 路线图
 
-正式版基线 **v0.5.6**，当前预览版本 **v0.6.0-rc.5**（`Dev`）。已完成且验证通过的项目打勾，未完成或待实机验证的项目保留预计版本。
+[![最新正式版](https://img.shields.io/github/v/release/ClashLite/Clash-Lite?logo=github&color=0969da&label=stable)](https://github.com/ClashLite/Clash-Lite/releases/latest)
+[![最新预览版](https://img.shields.io/github/v/release/ClashLite/Clash-Lite?include_prereleases&filter=v*-*.*&sort=semver&label=preview&color=7762dd)](https://github.com/ClashLite/Clash-Lite/releases)
 
-[首页与界面](#首页与界面) · [订阅与网络](#订阅与网络) · [内核与运行](#内核与运行) · [桌面平台](#桌面平台) · [更新、开发与架构](#更新开发与架构) · [后续规划](#后续规划)
+版本徽章跟随 GitHub Releases 更新。各平台的可下载版本以[发布附件](https://github.com/ClashLite/Clash-Lite/releases)为准。已验证的功能打勾，待发布改动见[更新日志](../ChangeLog.md#unreleased)。
+
+[首页与界面](#首页与界面) · [订阅与网络](#订阅与网络) · [内核与运行](#内核与运行) · [桌面平台](#桌面平台) · [更新、开发与架构](#更新开发与架构) · [Android](#android) · [后续规划](#后续规划)
 
 ## 首页与界面
 
@@ -34,7 +37,7 @@
 - [x] 持续按反馈补充地区别名与国旗识别
 - [x] 上千节点展开列表按行虚拟化（展开态无头测试覆盖远行不挂载）
 - [ ] `v0.7` 上千节点滚动帧率真机性能测试
-- [ ] `v0.9` 列表和卡片两种视图
+- [x] 列表和卡片两种视图
 
 ### 连接、规则与日志
 
@@ -210,16 +213,23 @@
 - [ ] `v0.8` 引入属性测试（Proptest）、并发模型检查（Loom）与恢复逻辑形式化验证（Kani），扩展依赖审计、Miri 与解析器 fuzz 检查
 - [ ] `v0.9` 评估并推进核心、网络、存储与桌面应用四 crate 拆分，CI 按 crate 独立缓存与测试
 
+## Android
+
+- [x] [真机验证](ANDROID.md#062-真机与构建复核) Concord、`VpnService`、应用接管与连接恢复
+- [x] [交叉编译验证](ANDROID.md#062-构建矩阵)共享核心与存储，采用 [Compose + Binder + Rust 服务](ARCHITECTURE.md#android-与桌面端的复用边界)
+- [x] 复核[三种架构的 API 28 构建](ANDROID.md#062-构建矩阵)及旧版更新的默认拦截
+- [x] [v0.6.2](https://github.com/ClashLite/Clash-Lite/releases/tag/v0.6.2) 提供 Android 9+ ARM64 正式签名 APK，后续更新转到主仓库
+- [x] [真机复测](ANDROID.md#验收记录)离线浏览节点、连接和切换出口时自动测速、在底部撤销删除
+- [x] [Android 真机性能记录](benchmarks/2026-12-31/README.md)覆盖 120 节点首页、1,200 节点完整分页、滚动及关窗后 VPN 持续转发
+- [ ] 按 [R06](ANDROID.md#发布前验收) 继续优化前台与后台内存，复测高刷新率滚动
+- [ ] 在正式签名版验证前台重入、后台通知、系统回收后的定时检查与关闭自动检查
+- [ ] 按 [Android 验收清单](ANDROID.md#发布前验收)复核 Android 9 真机与正式签名升级
+
 ## 后续规划
-
-### Android 调研
-
-- [ ] `v0.7` 评估 Concord 以库或子进程方式在 Android 运行及 `VpnService` 接入可行性
-- [ ] `v0.9` 验证内核与存储模块交叉编译，评估 NSH 移动端或原生界面方案并输出结论
 
 ### iOS 调研
 
-- [ ] `v0.9` 评估 Network Extension（Packet Tunnel）内存上限约束、上架要求与 TestFlight 流程，与 Android 一并排期
+- [ ] `v0.9` 评估 Network Extension（Packet Tunnel）内存上限约束、上架要求与 TestFlight 流程
 
 ### Web 管理面板
 

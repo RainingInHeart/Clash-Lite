@@ -33,32 +33,24 @@ fn blend_rgb(base: u32, target: u32, weight: f32) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-pub(super) const BTN_H: f32 = 32.;
-pub(super) const CHIP_RADIUS: f32 = 4.;
-pub(super) const CONTROL_RADIUS: f32 = 6.;
-pub(super) const SUBCARD_RADIUS: f32 = 8.;
-pub(super) const CARD_RADIUS: f32 = 10.;
-pub(super) const PILL_RADIUS: f32 = 999.;
-pub(super) const DISABLED_OPACITY: f32 = 0.5;
-pub(super) const PRESSED_OPACITY: f32 = 0.82;
+pub(super) const TAP_H: f32 = 36.;
 pub(super) use super::motion::{
-    MOTION_CONTROL, MOTION_MENU_IN, MOTION_MENU_OUT, MOTION_PAGE, MOTION_PANEL, MOTION_TAP,
-    PRESSED_SCALE, SIDEBAR_EASING, expand_enter_spec, pill_spring,
+    MOTION_CONTROL, MOTION_MENU_IN, MOTION_MENU_OUT, MOTION_PAGE, MOTION_TAP, PRESSED_SCALE,
+    expand_enter_spec, pill_spring,
+};
+pub(super) use super::motion::{MOTION_PANEL, SIDEBAR_EASING};
+pub(super) use crate::ui_shared::tokens::{
+    BTN_H, CARD_RADIUS, CHIP_RADIUS, CONTROL_RADIUS, DISABLED_OPACITY, PILL_RADIUS,
+    PRESSED_OPACITY, SUBCARD_RADIUS, TEXT_BODY, TEXT_CAPTION, TEXT_PAGE, TEXT_SMALL, TEXT_TITLE,
 };
 /// Hover, press and toggle feedback; long enough to see, short enough not to wait on.
 pub(super) const MOTION_FAST: f32 = MOTION_TAP;
 /// Content that appears after a page, tab or section change.
 pub(super) const MOTION_ENTER: f32 = MOTION_PAGE;
 
-// Type scale. Five steps tuned for compact desktop hierarchy.
-/// Tags, hints and secondary lines under a label.
-pub(super) const TEXT_CAPTION: f32 = 11.5;
-/// Controls, metadata and table cells.
-pub(super) const TEXT_SMALL: f32 = 12.5;
-pub(super) const TEXT_BODY: f32 = 13.5;
-/// Section and card headings.
-pub(super) const TEXT_TITLE: f32 = 15.;
-pub(super) const TEXT_PAGE: f32 = 20.;
+// Type scale comes from `ui_shared::tokens` (re-exported above).
+pub(super) const TEXT_CARD_TITLE: f32 = 16.5;
+pub(super) const TEXT_METRIC: f32 = 22.;
 
 /// Font weights tuned per platform UI font: macOS and Windows use the original
 /// weights; Linux steps down one notch for MiSans VF.
@@ -100,154 +92,166 @@ pub(super) fn fixed(hex: u32) -> AdaptiveColor {
 pub(super) fn with_alpha(color: AdaptiveColor, alpha: u8) -> AdaptiveColor {
     color.opacity(f32::from(alpha) / 255.)
 }
+fn tone_of(t: crate::ui_shared::tokens::Tone) -> AdaptiveColor {
+    tone(t.dark, t.light)
+}
 pub(super) fn rail() -> AdaptiveColor {
-    tone(0x171614, 0xf0eee6)
+    tone_of(crate::ui_shared::tokens::RAIL)
 }
 pub(super) fn backdrop() -> AdaptiveColor {
-    tone(0x1f1e1d, 0xfaf9f5)
+    tone_of(crate::ui_shared::tokens::BACKDROP)
 }
 pub(super) fn surface() -> AdaptiveColor {
-    tone(0x2a2927, 0xffffff)
+    tone_of(crate::ui_shared::tokens::SURFACE)
 }
 pub(super) fn surface_alt() -> AdaptiveColor {
-    tone(0x312f2c, 0xf3f1ea)
+    tone_of(crate::ui_shared::tokens::SURFACE_ALT)
 }
 pub(super) fn control() -> AdaptiveColor {
-    tone(0x242320, 0xffffff)
+    tone_of(crate::ui_shared::tokens::CONTROL)
 }
 pub(super) fn edge() -> AdaptiveColor {
-    tone(0x35332f, 0xe4e1d8)
-}
-/// Slightly firmer hairline for interactive controls, inputs, and buttons.
-pub(super) fn edge_strong() -> AdaptiveColor {
-    tone(0x4a4843, 0xd3cfc4)
+    tone_of(crate::ui_shared::tokens::EDGE)
 }
 pub(super) fn ink() -> AdaptiveColor {
-    tone(0xf6f4ee, 0x1a1917)
+    tone_of(crate::ui_shared::tokens::INK)
 }
 pub(super) fn muted() -> AdaptiveColor {
-    tone(0xb9b6ac, 0x615e56)
+    tone_of(crate::ui_shared::tokens::MUTED)
 }
 pub(super) fn accent() -> AdaptiveColor {
-    match custom_accent() {
-        Some(rgb) => tone(blend_rgb(rgb, 0xffffff, 0.22), rgb),
-        None => tone(0xe88c69, 0xbd5635),
-    }
+    tone(
+        crate::ui_shared::tokens::accent_rgb(true, custom_accent()),
+        crate::ui_shared::tokens::accent_rgb(false, custom_accent()),
+    )
 }
 pub(super) fn primary_fill() -> AdaptiveColor {
-    match custom_accent() {
-        Some(rgb) => tone(blend_rgb(rgb, 0xffffff, 0.08), rgb),
-        None => tone(0xd97757, 0xb04e2d),
-    }
+    tone(
+        crate::ui_shared::tokens::primary_fill_rgb(true, custom_accent()),
+        crate::ui_shared::tokens::primary_fill_rgb(false, custom_accent()),
+    )
 }
-/// Hover shade of `primary_fill()`, mixed 10% toward the paper backdrop.
 pub(super) fn primary_hover() -> AdaptiveColor {
     match custom_accent() {
         Some(rgb) => tone(
-            blend_rgb(blend_rgb(rgb, 0xffffff, 0.08), 0x1f1e1d, 0.10),
-            blend_rgb(rgb, 0xfaf9f5, 0.10),
+            blend_rgb(rgb, 0xffffff, 0.18),
+            blend_rgb(rgb, 0x000000, 0.12),
         ),
-        None => tone(0xc66e51, 0xb75f41),
+        None => tone(0x3695f8, 0x1266c7),
     }
 }
+pub(super) fn active_card_edge() -> AdaptiveColor {
+    match custom_accent() {
+        Some(rgb) => tone(
+            blend_rgb(0x1d1f23, rgb, 0.45),
+            blend_rgb(0xffffff, rgb, 0.48),
+        ),
+        None => tone(0x426da0, 0x80b6fc),
+    }
+}
+pub(super) fn progress_track() -> AdaptiveColor {
+    tone(0x353943, 0xe9ecf1)
+}
+pub(super) fn progress_muted_fill() -> AdaptiveColor {
+    tone(0x8092aa, 0x96a8be)
+}
+/// Subtle neutral fill for secondary action buttons placed inside a card surface.
+pub(super) fn card_action_fill() -> AdaptiveColor {
+    tone(0x24262b, 0xf7f8fa)
+}
 pub(super) fn upload_tint() -> AdaptiveColor {
-    tone(0x74b5a9, 0x266c62)
+    tone_of(crate::ui_shared::tokens::UPLOAD_TINT)
 }
 pub(super) fn mint() -> AdaptiveColor {
-    tone(0x5ec99a, 0x167855)
+    tone_of(crate::ui_shared::tokens::MINT)
 }
 pub(super) fn warn_color() -> AdaptiveColor {
-    tone(0xe8b65c, 0x9c620b)
+    tone_of(crate::ui_shared::tokens::WARN)
 }
 pub(super) fn danger_color() -> AdaptiveColor {
-    tone(0xffa08d, 0xa3301f)
+    tone_of(crate::ui_shared::tokens::DANGER)
 }
 /// Hex values for SVG plots, which redraw on appearance changes themselves.
 pub(super) fn edge_hex() -> u32 {
-    if dark() { 0x35332f } else { 0xe4e1d8 }
+    crate::ui_shared::tokens::EDGE.pick(dark())
 }
 pub(super) fn accent_hex() -> u32 {
-    match custom_accent() {
-        Some(rgb) => {
-            if dark() {
-                blend_rgb(rgb, 0xffffff, 0.22)
-            } else {
-                rgb
-            }
-        }
-        None => {
-            if dark() {
-                0xe88c69
-            } else {
-                0xbd5635
-            }
+    resolved_accent_hex(custom_accent(), dark())
+}
+
+#[test]
+fn plot_uses_the_desktop_accent_for_each_theme() {
+    for night in [false, true] {
+        for color in [0x000000, 0xff69b4, 0xffffff] {
+            assert_eq!(
+                resolved_accent_hex(Some(color), night),
+                if night {
+                    blend_rgb(color, 0xffffff, 0.22)
+                } else {
+                    color
+                }
+            );
         }
     }
 }
+
+fn resolved_accent_hex(custom: Option<u32>, night: bool) -> u32 {
+    crate::ui_shared::tokens::accent_rgb(night, custom)
+}
 pub(super) fn mint_hex() -> u32 {
-    if dark() { 0x5ec99a } else { 0x167855 }
+    crate::ui_shared::tokens::MINT.pick(dark())
 }
 /// Hover fill for anything sitting on a card or control surface.
 pub(super) fn hover_fill() -> AdaptiveColor {
-    with_alpha(tone(0xf3dfc4, 0x85582c), 14)
-}
-/// Stronger warm tint used for pressed states, active nav items, and segment tracks.
-pub(super) fn press_fill() -> AdaptiveColor {
-    with_alpha(tone(0xf3dfc4, 0x85582c), 26)
+    tone_of(crate::ui_shared::tokens::HOVER_FILL)
 }
 /// Hover fill for items on the darker sidebar rail.
 pub(super) fn rail_hover() -> AdaptiveColor {
-    with_alpha(tone(0xf3dfc4, 0x85582c), 15)
+    tone_of(crate::ui_shared::tokens::RAIL_HOVER)
 }
 /// Fill and border of a selected or switched-on item.
 pub(super) fn selected_fill() -> AdaptiveColor {
-    match custom_accent() {
-        Some(rgb) => tone(
-            blend_rgb(0x2a2927, rgb, 0.16),
-            blend_rgb(0xffffff, rgb, 0.10),
-        ),
-        None => tone(0x2d241d, 0xf6ece4),
-    }
+    tone(
+        crate::ui_shared::tokens::selected_fill_rgb(true, custom_accent()),
+        crate::ui_shared::tokens::selected_fill_rgb(false, custom_accent()),
+    )
 }
 pub(super) fn selected_edge() -> AdaptiveColor {
-    match custom_accent() {
-        Some(rgb) => tone(
-            blend_rgb(0x2a2927, rgb, 0.36),
-            blend_rgb(0xffffff, rgb, 0.30),
-        ),
-        None => tone(0x5a4236, 0xe8cfc0),
-    }
+    tone(
+        crate::ui_shared::tokens::selected_edge_rgb(true, custom_accent()),
+        crate::ui_shared::tokens::selected_edge_rgb(false, custom_accent()),
+    )
 }
 pub(super) fn danger_fill() -> AdaptiveColor {
-    tone(0xb84231, 0xa3301f)
+    fixed(crate::ui_shared::tokens::DANGER_FILL.dark)
 }
 fn danger_hover() -> AdaptiveColor {
-    tone(0xa23627, 0x8e2819)
+    fixed(crate::ui_shared::tokens::DANGER_FILL_HOVER.dark)
 }
-/// Foreground on the primary fill (white on dark light-mode terracotta, dark on warm dark-mode terracotta).
+/// Foreground on the primary (brand-blue) fill, identical in both palettes.
 pub(super) fn on_primary() -> AdaptiveColor {
-    tone(0x171614, 0xffffff)
+    fixed(crate::ui_shared::tokens::ON_PRIMARY.dark)
 }
 /// Faint red behind destructive icon buttons such as closing a connection.
 pub(super) fn danger_soft() -> AdaptiveColor {
-    tone(0x3a2522, 0xfbeae7)
+    tone_of(crate::ui_shared::tokens::DANGER_SOFT)
 }
 /// Inverted prominent-action palette (dark button on light theme, light on
 /// dark): the probes "run all" action and similar high-contrast inversions.
 pub(super) fn inverse_fill() -> AdaptiveColor {
-    tone(0xf0eee6, 0x242320)
+    tone_of(crate::ui_shared::tokens::INVERSE_FILL)
 }
 pub(super) fn inverse_fill_hover() -> AdaptiveColor {
-    tone(0xe2dfd5, 0x363430)
+    tone_of(crate::ui_shared::tokens::INVERSE_FILL_HOVER)
 }
 pub(super) fn inverse_edge() -> AdaptiveColor {
-    tone(0xd3cfc4, 0x1a1917)
+    tone_of(crate::ui_shared::tokens::INVERSE_EDGE)
 }
 pub(super) fn inverse_fg() -> AdaptiveColor {
-    tone(0x171614, 0xfaf9f5)
+    tone_of(crate::ui_shared::tokens::INVERSE_FG)
 }
 pub(super) fn warn_soft() -> AdaptiveColor {
-    tone(0x332c20, 0xfbf4e4)
+    tone_of(crate::ui_shared::tokens::WARN_SOFT)
 }
 
 /// Shared press feedback (pointer cursor, fast transition, opacity + subtle scale).
@@ -284,6 +288,7 @@ pub(super) const ARROW_UP: &str = include_str!("../../assets/ui/arrow-up.svg");
 pub(super) const ARROW_DOWN: &str = CHEVRON_DOWN;
 pub(super) const LOADER: &str = include_str!("../../assets/ui/loader-circle.svg");
 pub(super) const REFRESH: &str = include_str!("../../assets/ui/refresh.svg");
+#[cfg(test)]
 pub(super) const CALENDAR: &str = include_str!("../../assets/ui/calendar.svg");
 pub(super) const ZAP: &str = include_str!("../../assets/ui/zap.svg");
 pub(super) const SORT: &str = include_str!("../../assets/ui/arrow-up-down.svg");
@@ -366,7 +371,7 @@ pub(super) fn chevron(down: bool) -> impl IntoElement {
 }
 
 pub(super) fn add_button(enabled: bool, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
-    let hover = press_fill();
+    let hover = tone(0x263a54, 0xd8eaff);
     button()
         .w(px(28.))
         .h(px(28.))
@@ -546,15 +551,15 @@ pub(super) fn toggle_track(active: bool) -> impl IntoElement {
     let track_bg = if active {
         primary_fill()
     } else {
-        tone(0x3e3c38, 0xd3cfc4)
+        tone(0x3a3e44, 0xd4d9e0)
     };
     let track_edge = if active {
         primary_fill()
     } else {
-        tone(0x4a4843, 0xc3beb3)
+        tone(0x4a4f57, 0xc3c9d1)
     };
-    let grip = tone(0x9e9a90, 0xb8b3a8);
-    let ring = tone(0x87837a, 0x88847a);
+    let grip = tone(0xadb4be, 0xbbc1c9);
+    let ring = tone(0x8b94a1, 0x8b94a1);
     view()
         .w(px(40.))
         .h(px(22.))
@@ -601,7 +606,7 @@ pub(super) fn toggle_track(active: bool) -> impl IntoElement {
                 .w(px(19.))
                 .h(px(18.))
                 .rounded(px(CHIP_RADIUS))
-                .bg(fixed(0xffffff))
+                .bg(on_primary())
                 .shadow_sm()
                 .flex_row()
                 .items_center()
@@ -633,7 +638,7 @@ pub(super) fn card_tinted(
     content: impl IntoElement,
 ) -> View {
     view()
-        .p_4()
+        .p(px(16.))
         .rounded(px(CARD_RADIUS))
         .bg(bg)
         .border_1()
@@ -724,8 +729,6 @@ pub(super) fn modal_header_close(
     heading: impl Into<String>,
     close: impl Fn() + 'static,
 ) -> impl IntoElement {
-    let close_label = clashlite::i18n::t().common.close;
-    let hover = hover_fill();
     view()
         .flex_row()
         .items_start()
@@ -740,24 +743,28 @@ pub(super) fn modal_header_close(
                 .text_color(ink())
                 .number_of_lines(2),
         )
-        .child(
-            button()
-                .test_id("modal-close")
-                .flex_shrink(0.)
-                .w(px(28.))
-                .h(px(28.))
-                .items_center()
-                .justify_center()
-                .rounded(px(CONTROL_RADIUS))
-                .text_color(muted())
-                .cursor_pointer()
-                .tooltip(setting_tip(close_label))
-                .accessibility_label(close_label)
-                .hover(move |s| s.bg(hover).text_color(ink()))
-                .active(|s| s.opacity(PRESSED_OPACITY).scale(PRESSED_SCALE))
-                .on_press(close)
-                .child(svg(cached_svg(WIN_CLOSE)).w(px(16.)).h(px(16.))),
-        )
+        .child(modal_close(close))
+}
+
+pub(super) fn modal_close(close: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    let side = 28.;
+    let label = clashlite::i18n::t().common.close;
+    button()
+        .test_id("modal-close")
+        .flex_shrink(0.)
+        .w(px(side))
+        .h(px(side))
+        .items_center()
+        .justify_center()
+        .rounded(px(CONTROL_RADIUS))
+        .text_color(muted())
+        .cursor_pointer()
+        .accessibility_label(label)
+        .tooltip(setting_tip(label))
+        .hover(move |s| s.bg(hover_fill()).text_color(ink()))
+        .active(move |s| s.bg(hover_fill()).text_color(accent()).scale(PRESSED_SCALE))
+        .on_press(close)
+        .child(svg(cached_svg(WIN_CLOSE)).w(px(16.)).h(px(16.)))
 }
 
 pub(super) fn task_action(
@@ -816,7 +823,7 @@ pub(super) fn action(
         .justify_center()
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge_strong())
+        .border_color(edge())
         .bg(control())
         .text_color(ink())
         .text_size(px(TEXT_SMALL))
@@ -828,6 +835,38 @@ pub(super) fn action(
     }
     if label == clashlite::i18n::t().common.stop {
         danger_style(b)
+    } else {
+        interactive(b)
+    }
+}
+
+pub(super) fn action_icon(
+    icon: &'static str,
+    label: &str,
+    enabled: bool,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let b = button()
+        .disabled(!enabled)
+        .on_press(press)
+        .px_3()
+        .h(px(BTN_H))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(7.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(edge())
+        .bg(control())
+        .text_color(ink())
+        .text_size(px(TEXT_SMALL))
+        .transition()
+        .duration(MOTION_FAST)
+        .child(symbol(icon, 15., ink()))
+        .child(text(label.to_owned()).font_weight(FontWeight::MEDIUM));
+    if !enabled {
+        b.opacity(DISABLED_OPACITY)
     } else {
         interactive(b)
     }
@@ -890,7 +929,7 @@ fn danger_style(b: nsh_base::ButtonElement) -> nsh_base::ButtonElement {
     b.cursor_pointer()
         .bg(danger_fill())
         .border_color(danger_fill())
-        .text_color(fixed(0xffffff))
+        .text_color(on_primary())
         .hover(|s| s.bg(danger_hover()).border_color(danger_hover()))
         .active(|s| s.opacity(PRESSED_OPACITY).scale(PRESSED_SCALE))
 }
@@ -928,6 +967,73 @@ pub(super) fn ghost_action(
     }
     b.cursor_pointer()
         .hover(move |s| s.bg(hover).text_color(ink()))
+        .active(|s| s.opacity(PRESSED_OPACITY).scale(PRESSED_SCALE))
+}
+
+/// Low-emphasis icon + text toolbar button with transparent resting background.
+pub(super) fn ghost_icon_action(
+    label: &str,
+    icon: &'static str,
+    enabled: bool,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let hover = hover_fill();
+    let b = button()
+        .disabled(!enabled)
+        .on_press(press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .px(px(8.))
+        .h(px(BTN_H))
+        .rounded(px(CONTROL_RADIUS))
+        .text_color(muted())
+        .text_size(px(TEXT_SMALL))
+        .transition()
+        .duration(MOTION_FAST)
+        .child(svg(cached_svg(icon)).w(px(15.)).h(px(15.)))
+        .child(text(label.to_owned()).font_weight(FontWeight::MEDIUM));
+    if !enabled {
+        return b.opacity(DISABLED_OPACITY);
+    }
+    b.cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(ink()))
+        .active(|s| s.opacity(PRESSED_OPACITY).scale(PRESSED_SCALE))
+}
+
+/// Surface-backed secondary toolbar button with a leading icon.
+pub(super) fn surface_icon_action(
+    label: impl Into<String>,
+    icon: &'static str,
+    enabled: bool,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let hover = hover_fill();
+    let b = button()
+        .disabled(!enabled)
+        .on_press(press)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .h(px(BTN_H))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(edge())
+        .bg(surface())
+        .text_color(ink())
+        .text_size(px(TEXT_SMALL))
+        .transition()
+        .duration(MOTION_FAST)
+        .child(svg(cached_svg(icon)).w(px(15.)).h(px(15.)))
+        .child(text(label.into()).font_weight(FontWeight::MEDIUM));
+    if !enabled {
+        return b.opacity(DISABLED_OPACITY);
+    }
+    b.cursor_pointer()
+        .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(PRESSED_OPACITY).scale(PRESSED_SCALE))
 }
 
@@ -1016,13 +1122,9 @@ pub(super) fn chip_action(
         .px_3()
         .items_center()
         .justify_center()
-        .rounded(px(CONTROL_RADIUS))
+        .rounded(px(PILL_RADIUS))
         .border_1()
-        .border_color(if selected {
-            selected_edge()
-        } else {
-            edge_strong()
-        })
+        .border_color(if selected { selected_edge() } else { edge() })
         .bg(if selected { selected_fill() } else { control() })
         .text_size(px(TEXT_SMALL))
         .text_color(if selected { accent() } else { muted() })
@@ -1115,6 +1217,7 @@ pub(super) fn sliding_segmented(key: &'static str, items: Vec<SegmentSpec>) -> V
         items,
         weight_semibold(),
         weight_medium(),
+        None,
     )
 }
 
@@ -1123,7 +1226,14 @@ pub(super) fn home_segmented(
     size: SegmentSize,
     items: Vec<SegmentSpec>,
 ) -> View {
-    sliding_segmented_sized(key, size, items, weight_semibold(), FontWeight::NORMAL)
+    sliding_segmented_sized(
+        key,
+        size,
+        items,
+        weight_semibold(),
+        FontWeight::NORMAL,
+        None,
+    )
 }
 
 fn sliding_segmented_sized(
@@ -1132,26 +1242,55 @@ fn sliding_segmented_sized(
     items: Vec<SegmentSpec>,
     active_weight: FontWeight,
     inactive_weight: FontWeight,
+    track: Option<f32>,
 ) -> View {
     let seg_h = match size {
         SegmentSize::Default => BTN_H - 6.,
         SegmentSize::Large => 38.,
     };
+    let seg_h = if track.is_some() { 32. } else { seg_h };
+    let inset = if track.is_some() { 3. } else { 2. };
     let active_idx = items.iter().position(|it| it.active);
     let active_enabled = active_idx.is_some_and(|idx| items[idx].enabled);
-    let widths: Vec<f32> = items
+    let mut widths: Vec<f32> = items
         .iter()
         .map(|it| segment_width(&it.label, it.icon.is_some(), size))
         .collect();
+    let outer = 2. * (inset + 1.);
+    if let Some(available) = track.filter(|_| !widths.is_empty()) {
+        // Leave a glimpse of the next label as well as the edge chevron.
+        let required = widths.iter().sum::<f32>() + 2. * (widths.len() - 1) as f32 + outer;
+        let extra = if required <= available {
+            (available - required) / widths.len() as f32
+        } else {
+            let mut used = outer;
+            let mut fit = 0;
+            for w in &widths {
+                if used + w + 30. > available {
+                    break;
+                }
+                used += w + 2.;
+                fit += 1;
+            }
+            if fit == 0 {
+                0.
+            } else {
+                ((available - used - 30.) / fit as f32).clamp(0., 16.)
+            }
+        };
+        for width in &mut widths {
+            *width += extra;
+        }
+    }
     let (pill_left, pill_w, pill_visible) = match active_idx {
         Some(idx) => {
-            let left: f32 = 2. + widths[..idx].iter().sum::<f32>() + (idx as f32) * 2.;
+            let left: f32 = inset + widths[..idx].iter().sum::<f32>() + (idx as f32) * 2.;
             (left, widths[idx], 1_f32)
         }
         None => (2., 0., 0_f32),
     };
     let row_w: f32 = widths.iter().sum::<f32>() + (widths.len().saturating_sub(1) as f32) * 2.;
-    let bar_w = row_w + 6.;
+    let bar_w = row_w + outer;
 
     let mut row = view().flex_row().items_center().gap(px(2.));
     for (idx, item) in items.into_iter().enumerate() {
@@ -1167,7 +1306,7 @@ fn sliding_segmented_sized(
             .h(px(seg_h))
             .items_center()
             .justify_center()
-            .rounded(px(CONTROL_RADIUS - 1.))
+            .rounded(px(PILL_RADIUS))
             .text_size(px(if size == SegmentSize::Large {
                 TEXT_BODY
             } else {
@@ -1188,7 +1327,7 @@ fn sliding_segmented_sized(
                 .text_color(if active { accent() } else { muted() })
         } else if active {
             b.cursor_pointer()
-                .text_color(ink())
+                .text_color(on_primary())
                 .active(|s| s.scale(PRESSED_SCALE))
         } else {
             let hover = hover_fill();
@@ -1205,20 +1344,15 @@ fn sliding_segmented_sized(
     let pill = view()
         .key("pill")
         .absolute()
-        .top(px(2.))
+        .top(px(inset))
         .left(px(0.))
         .h(px(seg_h))
         .w(px(pill_w))
-        .rounded(px(CONTROL_RADIUS - 1.))
+        .rounded(px(PILL_RADIUS))
         .bg(if active_enabled {
-            tone(0x4a4843, 0xffffff)
+            primary_fill()
         } else {
             selected_fill()
-        })
-        .when(active_enabled, |v| {
-            v.border_1()
-                .border_color(with_alpha(edge_strong(), 160))
-                .shadow_sm()
         })
         .pointer_events(PointerEvents::None)
         .opacity(pill_visible)
@@ -1226,21 +1360,20 @@ fn sliding_segmented_sized(
         .ease_spring(pill_spring())
         .translate_x(px(pill_left));
 
-    view()
+    let bar = view()
         .key(key)
         .flex_row()
         .flex_shrink(0.)
-        .when(!widths.is_empty(), |v| v.w(px(bar_w)))
+        .when(!widths.is_empty(), |v| v.w(px(track.unwrap_or(bar_w))))
         .max_w_full()
         .min_w(px(0.))
         .items_center()
-        .p(px(2.))
-        .rounded(px(CONTROL_RADIUS + 1.))
-        .bg(press_fill())
+        .p(px(inset))
+        .rounded(px(PILL_RADIUS))
+        .bg(control())
         .border_1()
-        .border_color(with_alpha(edge(), 140))
-        .child(pill)
-        .child(row)
+        .border_color(edge());
+    bar.child(pill).child(row)
 }
 
 pub(super) fn segment_button(
@@ -1267,7 +1400,7 @@ pub(super) fn segment_button_with_icon(
         .h(px(BTN_H - 6.))
         .items_center()
         .justify_center()
-        .rounded(px(CONTROL_RADIUS - 1.))
+        .rounded(px(PILL_RADIUS))
         .text_size(px(TEXT_SMALL))
         .transition()
         .duration(MOTION_CONTROL)
@@ -1286,11 +1419,8 @@ pub(super) fn segment_button_with_icon(
     }
     if active {
         b.cursor_pointer()
-            .bg(tone(0x4a4843, 0xffffff))
-            .border_1()
-            .border_color(with_alpha(edge_strong(), 160))
-            .shadow_sm()
-            .text_color(ink())
+            .bg(primary_fill())
+            .text_color(on_primary())
             .active(|s| s.scale(PRESSED_SCALE))
     } else {
         let hover = hover_fill();
@@ -1772,8 +1902,6 @@ pub(super) fn info_row(
     )
 }
 
-/// Shared popup look + native entrance transition for menus and context menus.
-/// Right-edge triggers pass `align_end = true` so the popup scales from top-right.
 pub(super) fn menu_popup_style(
     s: nsh_core::element::StyleRefinement,
     min_width: f32,
@@ -1846,7 +1974,7 @@ pub(super) fn dropdown_state(
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge_strong())
+        .border_color(edge())
         .bg(control())
         .when(enabled, |v| v.cursor_pointer().hover(move |s| s.bg(hover)))
         .when(!enabled, |v| v.opacity(DISABLED_OPACITY))
@@ -1921,8 +2049,12 @@ pub(super) fn dropdown_state(
         .empty(text(clashlite::i18n::t().common.no_match).text_color(muted()))
 }
 
-pub(super) fn field(value: Signal<String>, hint: &'static str) -> impl IntoElement {
+pub(super) fn themed_input() -> nsh_base::Input {
     nsh_base::input()
+}
+
+pub(super) fn field(value: Signal<String>, hint: &'static str) -> impl IntoElement {
+    themed_input()
         .value(move || value.get())
         .on_change(move |v: &str| value.set(v.to_owned()))
         .placeholder(hint)
@@ -1930,9 +2062,34 @@ pub(super) fn field(value: Signal<String>, hint: &'static str) -> impl IntoEleme
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge_strong())
+        .border_color(edge())
         .bg(control())
         .px_3()
+}
+
+/// Full-width multi-line text field for list editors (bypass hosts, DNS servers).
+/// Grows from `min_h` and scrolls internally once content exceeds it.
+pub(super) fn multiline_field(
+    value: Signal<String>,
+    hint: &'static str,
+    min_h: f32,
+) -> impl IntoElement {
+    nsh_base::input()
+        .multiline(true)
+        .font_family("monospace")
+        .value(move || value.get())
+        .on_change(move |v: &str| value.set(v.to_owned()))
+        .placeholder(hint)
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(min_h))
+        .max_h(px(min_h * 3.))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(edge())
+        .bg(control())
+        .px_3()
+        .py_2()
 }
 
 pub(super) fn field_submit(
@@ -1940,7 +2097,7 @@ pub(super) fn field_submit(
     hint: &'static str,
     on_submit: impl Fn() + 'static,
 ) -> impl IntoElement {
-    nsh_base::input()
+    themed_input()
         .value(move || value.get())
         .on_change(move |v: &str| value.set(v.to_owned()))
         .on_key_press(move |k: &str| {
@@ -1953,13 +2110,13 @@ pub(super) fn field_submit(
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge_strong())
+        .border_color(edge())
         .bg(control())
         .px_3()
 }
 
 pub(super) fn masked_field(value: Signal<String>, hint: &'static str) -> impl IntoElement {
-    nsh_base::input()
+    themed_input()
         .masked(true)
         .value(move || value.get())
         .on_change(move |v: &str| value.set(v.to_owned()))
@@ -1969,7 +2126,7 @@ pub(super) fn masked_field(value: Signal<String>, hint: &'static str) -> impl In
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge_strong())
+        .border_color(edge())
         .bg(control())
         .px_3()
 }
@@ -1979,6 +2136,7 @@ pub(super) fn menu_item(
     enabled: bool,
     on_select: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let color = if enabled { ink() } else { muted() };
     let hover = hover_fill();
     nsh_base::menu_item()
         .disabled(!enabled)
@@ -1989,7 +2147,7 @@ pub(super) fn menu_item(
         .flex_row()
         .items_center()
         .text_size(px(TEXT_SMALL))
-        .text_color(if enabled { ink() } else { muted() })
+        .text_color(color)
         .when(!enabled, |m| m.opacity(DISABLED_OPACITY))
         .when(enabled, move |m| {
             m.cursor_pointer().hover(move |s| s.bg(hover))
@@ -2006,7 +2164,7 @@ pub(super) fn search_field(
     page: Signal<usize>,
     hint: &'static str,
 ) -> impl IntoElement {
-    nsh_base::input()
+    themed_input()
         .value(move || value.get())
         .on_change(move |q: &str| {
             value.set(q.to_owned());
@@ -2018,7 +2176,7 @@ pub(super) fn search_field(
         .h(px(BTN_H))
         .rounded(px(CONTROL_RADIUS))
         .border_1()
-        .border_color(edge_strong())
+        .border_color(edge())
         .bg(control())
         .px_3()
 }
@@ -2053,35 +2211,51 @@ pub(super) fn modal_frame(
         .animation(nsh_core::ModalAnimation::None)
         .on_close(on_close)
         .close_on_escape(escape_close)
+        .child(modal_panel(
+            max_width,
+            height,
+            escape_close,
+            on_close,
+            padded,
+            panel_content,
+        ))
+}
+
+pub(super) fn modal_panel(
+    max_width: f32,
+    height: Option<f32>,
+    backdrop_close: bool,
+    on_close: impl Fn() + Copy + 'static,
+    padded: bool,
+    panel_content: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .flex_1()
+        .p_5()
+        .items_center()
+        .justify_center()
         .child(
             view()
-                .flex_1()
-                .p_5()
-                .items_center()
-                .justify_center()
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(rgba(0x14141358))
-                        .test_id("modal-backdrop")
-                        .when(escape_close, |v| v.on_press(on_close)),
-                )
-                .child(
-                    view()
-                        .w_full()
-                        .max_w(px(max_width))
-                        .when_some(height, |v, h| v.h(relative(h)))
-                        .when(height.is_none(), |v| v.max_h(relative(0.92)))
-                        .bg(backdrop())
-                        .border_1()
-                        .border_color(edge())
-                        .text_color(ink())
-                        .rounded(px(CARD_RADIUS + 2.))
-                        .when(padded, |v| v.p_5().gap_3())
-                        .when(!padded, |v| v.overflow_hidden())
-                        .child(panel_content),
-                ),
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000078))
+                .test_id("modal-backdrop")
+                .when(backdrop_close, |v| v.on_press(on_close)),
+        )
+        .child(
+            view()
+                .w_full()
+                .max_w(px(max_width))
+                .when_some(height, |v, h| v.h(relative(h)))
+                .when(height.is_none(), |v| v.max_h(relative(0.92)))
+                .bg(surface())
+                .border_1()
+                .border_color(edge())
+                .text_color(ink())
+                .rounded(px(CARD_RADIUS))
+                .when(padded, |v| v.p_5().gap_3())
+                .when(!padded, |v| v.overflow_hidden())
+                .child(panel_content),
         )
 }
 

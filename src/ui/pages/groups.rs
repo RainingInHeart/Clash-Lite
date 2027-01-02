@@ -9,14 +9,17 @@ mod node_card;
 mod region_bar;
 
 use model::{
-    effective_delay, effective_delay_indexed, filtered_members, format_delay, group_index,
-    group_kind_label, group_regions,
+    SearchIndexCache, effective_delay, effective_delay_indexed, filtered_members_indexed,
+    format_delay, group_index, group_kind_label, group_regions,
 };
 pub(in crate::ui) use model::{node_columns, node_rows};
 use node_card::{
     ctx_menu_item, ctx_separator, direct_mode_view, no_subscription, node, node_detail_dialog,
-    providers_card,
+    node_row, providers_card,
 };
+
+const ICON_LAYOUT_GRID: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>"#;
+const ICON_LAYOUT_LIST: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/></svg>"#;
 
 const KEYCAP_MOTION_MS: f32 = 95.;
 pub(super) fn options_bar<T: Copy + PartialEq + 'static>(
@@ -107,7 +110,14 @@ fn mode_tabs_reactive(
         };
         let icon = view().child(dynamic(move || {
             let active = mode_sig.get() == m;
-            let color = if active { accent() } else { muted() };
+            let running = running_sig.get();
+            let color = if active && running {
+                on_primary()
+            } else if active {
+                accent()
+            } else {
+                muted()
+            };
             symbol(mode_icon(m), 15., color)
         }));
         let hover = hover_fill();
@@ -119,7 +129,7 @@ fn mode_tabs_reactive(
             .h(px(seg_h))
             .items_center()
             .justify_center()
-            .rounded(px(CONTROL_RADIUS - 1.))
+            .rounded(px(PILL_RADIUS))
             .text_size(px(TEXT_SMALL))
             .transition_colors()
             .duration(MOTION_CONTROL)
@@ -137,7 +147,7 @@ fn mode_tabs_reactive(
                 let active = mode_sig.get() == m;
                 let running = running_sig.get();
                 if active && running {
-                    ink()
+                    on_primary()
                 } else if active {
                     accent()
                 } else {
@@ -172,23 +182,14 @@ fn mode_tabs_reactive(
         .left(px(0.))
         .h(px(seg_h))
         .w(move || px(pill_metrics(mode_sig.get()).1))
-        .rounded(px(CONTROL_RADIUS - 1.))
+        .rounded(px(PILL_RADIUS))
         .bg(move || {
             if running_sig.get() {
-                tone(0x4a4843, 0xffffff)
+                primary_fill()
             } else {
                 selected_fill()
             }
         })
-        .border_1()
-        .border_color(move || {
-            if running_sig.get() {
-                with_alpha(edge_strong(), 160)
-            } else {
-                selected_edge()
-            }
-        })
-        .shadow_sm()
         .pointer_events(PointerEvents::None)
         .transition()
         .ease_spring(pill_spring())
@@ -204,10 +205,10 @@ fn mode_tabs_reactive(
         .min_w(px(0.))
         .items_center()
         .p(px(2.))
-        .rounded(px(CONTROL_RADIUS + 1.))
-        .bg(press_fill())
+        .rounded(px(PILL_RADIUS))
+        .bg(control())
         .border_1()
-        .border_color(with_alpha(edge(), 140))
+        .border_color(edge())
         .child(pill)
         .child(row)
 }
@@ -221,17 +222,21 @@ pub(in crate::ui) fn mode_bar_wide(mode: ProxyMode, running: bool) -> impl IntoE
             .into_iter()
             .map(|m| {
                 let active = m == mode;
-                let icon_color = if active { accent() } else { muted() };
                 let icon: AnyElement = match m {
-                    ProxyMode::Rule => view()
-                        .text_color(icon_color)
-                        .child(glyph(Page::Rules))
-                        .into_element(),
-                    ProxyMode::Global => view()
-                        .text_color(icon_color)
-                        .child(glyph(Page::Proxy))
-                        .into_element(),
-                    ProxyMode::Direct => symbol(ARROW_RIGHT, 15., icon_color).into_element(),
+                    ProxyMode::Rule => glyph(Page::Rules).into_element(),
+                    ProxyMode::Global => glyph(Page::Proxy).into_element(),
+                    ProxyMode::Direct => symbol(
+                        ARROW_RIGHT,
+                        15.,
+                        if active && running {
+                            on_primary()
+                        } else if active {
+                            accent()
+                        } else {
+                            muted()
+                        },
+                    )
+                    .into_element(),
                 };
                 SegmentSpec::new(m.label(), active, running, move || {
                     session::send(Message::Proxy(Request::Mode(m)))
@@ -266,9 +271,9 @@ fn toolset_icon_button(
     spinning: bool,
     press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    let tile_edge = edge_strong();
-    let hover_edge = with_alpha(accent(), 140);
-    let hover_bg = hover_fill();
+    let tile_edge = tone(0x3c424b, 0xdfe3e9);
+    let hover_edge = tone(0x5c6b7e, 0xb5c7dc);
+    let hover_bg = tone(0x2d3239, 0xebedf1);
     let glyph = svg(cached_svg(icon))
         .w(px(16.))
         .h(px(16.))
@@ -339,11 +344,11 @@ pub(in crate::ui) fn header_controls(i: Inputs, rev: Signal<u64>) -> impl IntoEl
         } else {
             t().custom.groups_title.to_owned()
         };
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(4.))
-            .mr(px(12.))
+        let tools = view().flex_row().items_center().gap(px(4.)).mr(px(12.));
+        if !has_active_profile(&status) {
+            return tools;
+        }
+        tools
             .child(
                 header_tool_button(LINK, &chains_label, true, move || {
                     i.proxy_modal.set(Some(0));
@@ -400,6 +405,10 @@ pub(in crate::ui) fn header_controls(i: Inputs, rev: Signal<u64>) -> impl IntoEl
         .items_center()
         .child(tools)
         .child(tabs)
+}
+
+fn has_active_profile(status: &clashlite::service::Status) -> bool {
+    status.library.cards.iter().any(|card| card.active)
 }
 
 fn proxy_management_modal(i: Inputs) -> impl IntoElement {
@@ -480,6 +489,10 @@ fn group_keycap_icon(g: &Group) -> &'static str {
     SELECT_CURSOR
 }
 
+fn empty_node_board() -> AnyElement {
+    card(subtle(t().groups.none)).into_element()
+}
+
 pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement {
     let s = session::status();
     let running = s.phase == Phase::Running;
@@ -488,34 +501,39 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
     let gt = &t().groups;
 
     if s.yaml.is_empty() {
-        return view().gap_4().child(no_subscription(page));
+        let empty = view().gap_4().child(no_subscription(page));
+        return empty;
     }
 
     if mode == ProxyMode::Direct {
+        let direct = direct_mode_view(running);
         return view()
             .gap_3()
-            .child(direct_mode_view(running))
+            .child(direct)
             .child(proxy_management_modal(i));
     }
 
     let mut out = view().gap_3();
+    let alert = |message: String| {
+        view()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded(px(CONTROL_RADIUS))
+            .bg(with_alpha(danger_color(), 22))
+            .child(view().flex_1().child(warning(message)))
+    };
+    if let Some(error) = session::provider_progress().error {
+        out = out.child(alert(error).child(compact(gt.reload, true, session::reload_providers)));
+    }
     if let Some(e) = session::error() {
         let stale = session::groups_stale();
-        let banner = if stale { t().groups.stale(e) } else { e };
-        out = out.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .rounded(px(CONTROL_RADIUS))
-                .bg(with_alpha(danger_color(), 22))
-                .child(view().flex_1().child(warning(banner)))
-                .when(stale, |v| {
-                    v.child(compact(t().common.refresh, true, || refresh(Page::Proxy)))
-                }),
-        );
+        let banner = if stale { gt.stale(e) } else { e };
+        out = out.child(alert(banner).when(stale, |v| {
+            v.child(compact(t().common.refresh, true, || refresh(Page::Proxy)))
+        }));
     }
 
     let synthetic_all = |snapshot: &Arc<Snapshot>| {
@@ -530,7 +548,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
         )
     };
 
-    let sources = running.then(providers_card).flatten();
+    let sources = (running).then(providers_card).flatten();
     // Keep one shared reactive pair for delay progress so 200ms ticks update
     // only each card's latency/spinner badge and the toolbar test button
     // without tearing down the scroll view, search box, or context menus.
@@ -578,14 +596,13 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
                     Some(source) => group_board(
                         i,
                         source,
-                        running,
                         s.clone(),
                         delay_snap,
                         delay_flags,
                         delay_settle_rev,
                     )
                     .into_element(),
-                    None => card(subtle(gt.none)).into_element(),
+                    None => empty_node_board(),
                 }),
             )
             .when_some(sources, |v, c| v.child(c))
@@ -611,7 +628,7 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
 
     out.child(view().child(dynamic(move || {
         if group_sources.is_empty() {
-            return card(subtle(gt.none)).into_element();
+            return empty_node_board();
         }
         let mine = custom::group_names();
         let picked_name = i.selected_group.get();
@@ -659,7 +676,6 @@ pub(in crate::ui) fn proxies(i: Inputs, page: Signal<Page>) -> impl IntoElement 
             .child(group_board(
                 i,
                 active_source,
-                running,
                 s.clone(),
                 delay_snap,
                 delay_flags,
@@ -722,13 +738,16 @@ fn group_keycap(
         )
     };
 
-    let face = surface();
-    let rim = edge_strong();
-    let recess = selected_fill();
-    let rec_edge = selected_edge();
-    let stamp = accent();
-    let hover_edge = with_alpha(accent(), 140);
+    let face = tone(0x343a43, 0xffffff);
+    let rim = tone(0x464d59, 0xd7dce4);
+    let side = tone(0x252a31, 0xe4e8ee);
+    let lip = tone(0x111418, 0xc6cdd7);
+    let recess = tone(0x243e60, 0xe2efff);
+    let rec_edge = tone(0x3f6897, 0xa6c8f6);
+    let stamp = tone(0x84bdfd, 0x1c67ca);
+    let hover_edge = tone(0x7595ba, 0x90aacc);
 
+    let (rec_edge, stamp, recess) = (rec_edge, stamp, recess);
     let select_name = g_name.clone();
     let icon_markup = group_keycap_icon(g);
     let cap_btn = button()
@@ -736,7 +755,7 @@ fn group_keycap(
         .w_full()
         .h(px(38.))
         .justify_center()
-        .rounded(px(CONTROL_RADIUS))
+        .rounded(px(SUBCARD_RADIUS))
         .border_1()
         .border_color(if chosen { rec_edge } else { rim })
         .bg(if chosen { recess } else { face })
@@ -745,13 +764,26 @@ fn group_keycap(
         .tooltip(icon_tooltip(tip))
         .transition()
         .duration(KEYCAP_MOTION_MS)
+        .translate_y(px(if chosen { 2. } else { 0. }))
         .when(!chosen, move |b| {
             b.hover(move |s| s.border_color(hover_edge).text_color(stamp))
         })
-        .active(|s| s.opacity(PRESSED_OPACITY))
+        .active(|s| s.translate_y(px(3.)))
         .on_press(move || {
             i.selected_group.set(select_name.clone());
         })
+        // Top-left micro indicator bar (no glow).
+        .child(
+            view()
+                .absolute()
+                .left(px(9.))
+                .top(px(7.))
+                .w(px(11.))
+                .h(px(2.))
+                .rounded(px(3.))
+                .bg(if chosen { stamp } else { rim })
+                .pointer_events(PointerEvents::None),
+        )
         .child(
             view()
                 .flex_row()
@@ -779,9 +811,23 @@ fn group_keycap(
         );
 
     let keycap = view()
-        .h(px(38.))
+        .h(px(41.))
         .when(scrollable, |v| v.min_w(px(128.)).flex_shrink(0.))
         .when(!scrollable, |v| v.flex_1().min_w(px(104.)))
+        // Bottom ~2px solid keycap thickness layer underneath the cap face.
+        .child(
+            view()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .top(px(3.))
+                .bottom(px(0.))
+                .rounded(px(SUBCARD_RADIUS))
+                .bg(if chosen { rec_edge } else { side })
+                .border_1()
+                .border_color(if chosen { rec_edge } else { lip })
+                .pointer_events(PointerEvents::None),
+        )
         .child(cap_btn);
 
     let test_id = g_name.clone();
@@ -789,7 +835,7 @@ fn group_keycap(
     let copy_now = g.now.clone();
     let edit_id = g_name.clone();
     let has_now = !g.now.is_empty();
-    let can_custom = !status.library.busy;
+    let can_custom = !status.library.busy && has_active_profile(&status);
 
     nsh_base::context_menu()
         .margin(px(8.))
@@ -798,56 +844,134 @@ fn group_keycap(
         .popup_starting_style(|s| menu_starting_style(s, false))
         .popup_ending_style(|s| menu_ending_style(s, false))
         .child(ctx_menu_item(
+            "group-menu-test-delay",
             gt.test_delay,
             can_test && !status.testing(),
             move || session::send(Message::Proxy(Request::Delay(test_id.clone()))),
         ))
         .when(g.fixed && running, |m| {
-            m.child(ctx_menu_item(gt.unpin, true, move || {
-                session::send(Message::Proxy(Request::Unpin(unpin_id.clone())))
-            }))
+            m.child(ctx_menu_item(
+                "group-menu-unpin",
+                gt.unpin,
+                true,
+                move || session::send(Message::Proxy(Request::Unpin(unpin_id.clone()))),
+            ))
         })
         .child(ctx_separator())
         .when(has_now, |m| {
-            m.child(ctx_menu_item(gt.copy_current_node, true, move || {
-                copy_node_name(i, copy_now.clone())
-            }))
+            m.child(ctx_menu_item(
+                "group-menu-copy-current-node",
+                gt.copy_current_node,
+                true,
+                move || copy_node_name(i, copy_now.clone()),
+            ))
         })
-        .child(ctx_menu_item(t().custom.new_group, can_custom, move || {
-            i.proxy_modal.set(Some(1));
-            custom::new_group(i, None)
-        }))
-        .child(ctx_menu_item(t().custom.new_chain, can_custom, move || {
-            i.proxy_modal.set(Some(0));
-            custom::new_chain(i)
-        }))
-        .when(is_custom, |m| {
-            m.child(ctx_menu_item(t().common.edit, can_custom, move || {
+        .child(ctx_menu_item(
+            "group-menu-new-group",
+            t().custom.new_group,
+            can_custom,
+            move || {
                 i.proxy_modal.set(Some(1));
-                custom::edit_group(i, &edit_id)
-            }))
+                custom::new_group(i, None)
+            },
+        ))
+        .child(ctx_menu_item(
+            "group-menu-new-chain",
+            t().custom.new_chain,
+            can_custom,
+            move || {
+                i.proxy_modal.set(Some(0));
+                custom::new_chain(i)
+            },
+        ))
+        .when(is_custom, |m| {
+            m.child(ctx_menu_item(
+                "group-menu-edit",
+                t().common.edit,
+                can_custom,
+                move || {
+                    i.proxy_modal.set(Some(1));
+                    custom::edit_group(i, &edit_id)
+                },
+            ))
         })
 }
 
-/// Memoized `(member fingerprint, region counts)` for [`group_board`].
-type RegionsCache = std::rc::Rc<std::cell::RefCell<Option<(u64, Vec<(String, usize)>)>>>;
+// Each board owns a fixed group. Keep only a weak reference so an old
+// delay snapshot cannot keep its node map alive between searches.
+#[derive(Default)]
+struct RegionsCache {
+    snapshot: std::sync::Weak<Snapshot>,
+    counts: Vec<(String, usize)>,
+}
+
+impl RegionsCache {
+    fn get(&mut self, snapshot: &Arc<Snapshot>, group: &Group) -> &[(String, usize)] {
+        let key = Arc::downgrade(snapshot);
+        if !self.snapshot.ptr_eq(&key) {
+            self.counts = group_regions(group, &snapshot.nodes).1;
+            self.snapshot = key;
+        }
+        &self.counts
+    }
+}
+
+#[test]
+fn region_counts_follow_snapshot_changes_between_searches() {
+    let group = Group {
+        members: (0..1000).map(|i| format!("HK-{i:04}")).collect(),
+        ..Default::default()
+    };
+    let mut snapshot = Arc::new(Snapshot {
+        nodes: group
+            .members
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    clashlite::proxy::Node {
+                        kind: "Shadowsocks".into(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let mut cache = RegionsCache::default();
+    let expected = group_regions(&group, &snapshot.nodes).1;
+    assert!(!expected.is_empty());
+    for _ in 0..50 {
+        assert_eq!(cache.get(&snapshot, &group), expected);
+    }
+    Arc::make_mut(&mut snapshot).nodes.insert(
+        group.members[0].clone(),
+        clashlite::proxy::Node {
+            kind: "Selector".into(),
+            ..Default::default()
+        },
+    );
+    let updated = group_regions(&group, &snapshot.nodes).1;
+    assert_ne!(expected, updated);
+    assert_eq!(cache.get(&snapshot, &group), updated);
+}
 
 fn group_board(
     i: Inputs,
     source: GroupSource,
-    running: bool,
     status: Arc<clashlite::service::Status>,
     delay_snap: Signal<Arc<Snapshot>>,
     delay_flags: Signal<(Option<String>, Option<String>)>,
     delay_settle_rev: Signal<u64>,
 ) -> impl IntoElement {
+    let running = status.phase == Phase::Running;
     let gt = &t().groups;
     let snapshot = Arc::clone(source.snapshot());
     let g = source.group();
     let g_name = g.name.clone();
     let has_members = !g.members.is_empty();
     let can_test = running && has_members && g.kind != gt.all_kind;
-    let tile_edge = edge_strong();
+    let tile_edge = tone(0x3c424b, 0xdfe3e9);
 
     let search_box = {
         let g_name = g_name.clone();
@@ -873,7 +997,7 @@ fn group_board(
                 .bg(surface())
                 .child(symbol(SEARCH, 15., muted()))
                 .child(
-                    nsh_base::input()
+                    crate::ui::components::themed_input()
                         .key(format!("proxy-node-search-{g_name}-{focus_rev}"))
                         .test_id("proxy-node-search")
                         .auto_focus(auto_focus)
@@ -977,6 +1101,32 @@ fn group_board(
         })
     };
 
+    let layout_btn = dynamic(move || {
+        let list_view = i.node_list_view.get();
+        toolset_icon_button(
+            if list_view {
+                ICON_LAYOUT_GRID
+            } else {
+                ICON_LAYOUT_LIST
+            },
+            if list_view {
+                gt.view_cards
+            } else {
+                gt.view_list
+            },
+            list_view,
+            false,
+            true,
+            false,
+            move || {
+                let next = !i.node_list_view.get_untracked();
+                i.node_list_view.set(next);
+                session::send(Message::Set(Change::NodeListView(next)));
+            },
+        )
+        .test_id("proxy-layout-toggle")
+    });
+
     let test_btn = {
         let name = g_name.clone();
         dynamic(move || {
@@ -1025,19 +1175,19 @@ fn group_board(
                 .child(fav_btn)
                 .child(sort_btn)
                 .child(hide_btn)
+                .child(layout_btn)
                 .child(view().w(px(1.)).h(px(17.)).bg(edge()).mx(px(4.)))
                 .child(test_btn),
         );
 
-    // Region counts depend only on member names/kinds, not on delays or
-    // filters, so memoize them by a member fingerprint: typing in the search
-    // box or toggling filters must not rescan every member on each keystroke.
-    let regions_cache: RegionsCache = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let regions_cache = std::cell::RefCell::new(RegionsCache::default());
+    let search_cache = std::cell::RefCell::new(SearchIndexCache::default());
     let region_state = region_bar::RegionBarState::new();
     let body = dynamic(move || {
         let g = source.group();
         let chains = custom::chain_names();
-        let cols = i.columns.get();
+        let list_view = i.node_list_view.get();
+        let cols = if list_view { 1 } else { i.columns.get() };
         let all = i.more.get();
         let by_delay = i.group_sort.get().contains(&g.name);
         let hide = i.group_hide_timeouts.get().contains(&g.name);
@@ -1056,29 +1206,7 @@ fn group_board(
             .get(&g.name)
             .map(|s| s.trim().to_lowercase())
             .unwrap_or_default();
-        let regions = {
-            use std::hash::{Hash, Hasher};
-            let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-            // Kinds participate because region detection reads them too.
-            for member in &g.members {
-                member.hash(&mut fingerprint);
-                current_snap
-                    .nodes
-                    .get(member)
-                    .map_or("", |v| v.kind.as_str())
-                    .hash(&mut fingerprint);
-            }
-            let fingerprint = fingerprint.finish();
-            let mut cache = regions_cache.borrow_mut();
-            match cache.as_ref() {
-                Some((cached, regions)) if *cached == fingerprint => regions.clone(),
-                _ => {
-                    let (_, regions) = group_regions(g, &current_snap.nodes);
-                    *cache = Some((fingerprint, regions.clone()));
-                    regions
-                }
-            }
-        };
+        let regions = regions_cache.borrow_mut().get(&current_snap, g).to_vec();
         let region = i
             .group_regions
             .get()
@@ -1086,16 +1214,21 @@ fn group_board(
             .filter(|r| regions.iter().any(|(code, _)| code == *r))
             .cloned();
 
-        let mut members = filtered_members(
-            g,
-            &current_snap.nodes,
-            "",
-            &group_q,
-            hide,
-            only_fav.then_some(&status.favorites),
-            region.as_deref(),
-            by_delay,
-        );
+        let mut members = {
+            let mut guard = search_cache.borrow_mut();
+            let search_texts = guard.texts(&current_snap, g);
+            filtered_members_indexed(
+                g,
+                &current_snap.nodes,
+                search_texts,
+                "",
+                &group_q,
+                hide,
+                only_fav.then_some(&status.favorites),
+                region.as_deref(),
+                by_delay,
+            )
+        };
         let total_filtered = members.len();
         let any_filter = !group_q.is_empty() || hide || only_fav || region.is_some();
 
@@ -1111,16 +1244,21 @@ fn group_board(
             ));
         }
 
-        let page_limit = cols * i.node_rows.get().max(2);
+        let page_limit = if list_view {
+            (i.node_rows.get().max(2) * 3 / 2).max(4)
+        } else {
+            cols * i.node_rows.get().max(2)
+        };
         let more = members.len() > page_limit;
         let expanded = all.contains(&g.name);
+        let mut grid_content = view().w_full();
         if !expanded {
             members.truncate(page_limit);
         }
 
         if members.is_empty() {
             let clear_name = g.name.clone();
-            body = body.child(
+            grid_content = grid_content.child(
                 view()
                     .w_full()
                     .items_center()
@@ -1139,10 +1277,10 @@ fn group_board(
             );
         } else if expanded {
             // Expanded lists can hold thousands of cards: virtualize by row
-            // so only rows near the viewport exist, reusing the page's outer
+            // so only rows near the viewport exist, reusing the enclosing
             // scroll view (`ListViewport::Parent`, as the rules page does).
             // Each list row is one visual row of `cols` cards at the fixed
-            // 60px card height plus the 8px row gap.
+            // 60px or 78px body, 2px border and 8px row gap.
             let names: std::rc::Rc<Vec<String>> =
                 std::rc::Rc::new(members.iter().map(|n| (*n).clone()).collect());
             let row_source = source.clone();
@@ -1162,6 +1300,23 @@ fn group_board(
                         return view().into_element();
                     };
                     let g = row_source.group();
+                    if list_view {
+                        let n = &chunk[0];
+                        return view()
+                            .pb(px(6.))
+                            .child(node_row(
+                                i,
+                                g,
+                                n,
+                                row_source.snapshot(),
+                                running,
+                                &row_status,
+                                row_chains.contains(n.as_str()),
+                                delay_snap,
+                                delay_flags,
+                            ))
+                            .into_element();
+                    }
                     let mut row = view().flex_row().gap(px(8.)).pb(px(8.));
                     for n in chunk {
                         row = row.child(node(
@@ -1184,9 +1339,25 @@ fn group_board(
             })
             .key_at(move |idx| key_names.get(idx * cols).cloned().unwrap_or_default())
             .viewport(nsh_core::ListViewport::Parent)
-            .estimated_item_size(px(68.))
+            .estimated_item_size(px(if list_view { 48. } else { 70. }))
             .w_full();
-            body = body.child(list);
+            grid_content = grid_content.child(list);
+        } else if list_view {
+            let mut list_col = view().gap(px(6.));
+            for n in members {
+                list_col = list_col.child(node_row(
+                    i,
+                    g,
+                    n,
+                    &snapshot,
+                    running,
+                    &status,
+                    chains.contains(n.as_str()),
+                    delay_snap,
+                    delay_flags,
+                ));
+            }
+            grid_content = grid_content.child(list_col);
         } else {
             let mut grid = view().gap(px(8.));
             for chunk in members.chunks(cols) {
@@ -1209,7 +1380,11 @@ fn group_board(
                 }
                 grid = grid.child(row);
             }
-            body = body.child(grid);
+            grid_content = grid_content.child(grid);
+        }
+
+        {
+            body = body.child(grid_content);
         }
 
         if more {
@@ -1223,58 +1398,63 @@ fn group_board(
 
         let now_flag = node_flag(&g.now, snapshot.nodes.get(&g.now).map(|v| v.kind.as_str()));
         let clear_for_now = g.name.clone();
-        let footer = view().mt(px(4.)).child(divider()).child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .h(px(40.))
-                .when(!g.now.is_empty(), |v| {
-                    let shown_now = if now_flag.is_some() {
-                        without_flag(&g.now).to_owned()
-                    } else {
-                        g.now.clone()
-                    };
-                    v.child(
-                        text(gt.current_node)
+        let footer = view()
+            .test_id("node-list-footer")
+            .mt(px(4.))
+            .child(divider())
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(40.))
+                    .when(!g.now.is_empty(), |v| {
+                        let shown_now = if now_flag.is_some() {
+                            without_flag(&g.now).to_owned()
+                        } else {
+                            g.now.clone()
+                        };
+                        v.child(
+                            text(gt.current_node)
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(muted()),
+                        )
+                        .child(
+                            button()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(CHIP_RADIUS))
+                                .bg(selected_fill())
+                                .text_color(accent())
+                                .cursor_pointer()
+                                .transition()
+                                .duration(MOTION_FAST)
+                                .on_press(move || {
+                                    set_map_value(i.group_queries, &clear_for_now, String::new());
+                                    set_map_value(i.group_regions, &clear_for_now, String::new());
+                                    set_remove(i.group_hide_timeouts, &clear_for_now);
+                                    set_remove(i.group_only_favorites, &clear_for_now);
+                                })
+                                .when_some(now_flag, |b, f| b.child(emoji(f, 12.)))
+                                .child(
+                                    text(shown_now)
+                                        .min_w(px(0.))
+                                        .text_size(px(TEXT_SMALL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1),
+                                ),
+                        )
+                    })
+                    .child(view().flex_1())
+                    .child(
+                        text(gt.nodes_ratio(total_filtered, g.members.len()))
                             .text_size(px(TEXT_SMALL))
                             .text_color(muted()),
-                    )
-                    .child(
-                        button()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.))
-                            .h(px(26.))
-                            .px(px(8.))
-                            .rounded(px(CHIP_RADIUS))
-                            .bg(selected_fill())
-                            .text_color(accent())
-                            .cursor_pointer()
-                            .transition()
-                            .duration(MOTION_FAST)
-                            .on_press(move || {
-                                set_map_value(i.group_queries, &clear_for_now, String::new());
-                                set_map_value(i.group_regions, &clear_for_now, String::new());
-                                set_remove(i.group_hide_timeouts, &clear_for_now);
-                                set_remove(i.group_only_favorites, &clear_for_now);
-                            })
-                            .when_some(now_flag, |b, f| b.child(emoji(f, 12.)))
-                            .child(
-                                text(shown_now)
-                                    .text_size(px(TEXT_SMALL))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .number_of_lines(1),
-                            ),
-                    )
-                })
-                .child(view().flex_1())
-                .child(
-                    text(gt.nodes_ratio(total_filtered, g.members.len()))
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(muted()),
-                ),
-        );
+                    ),
+            );
 
         body.child(footer)
     });

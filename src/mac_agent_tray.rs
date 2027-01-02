@@ -155,6 +155,7 @@ enum AgentAction {
     /// Resolved against a fresh status at click time, like the old closures.
     Command(String),
     Toggle(&'static str),
+    CopyEnv,
     ToggleSpeed,
     Quit,
 }
@@ -244,6 +245,15 @@ fn execute(action: &AgentAction) {
             }
             if let Some(msg) = commands::command(key, &s) {
                 session::send(msg);
+            }
+        }
+        AgentAction::CopyEnv => {
+            let s = session::status();
+            if s.phase == Phase::Running
+                && let Some(port) = s.http_port
+            {
+                let cmd = commands::proxy_env_command(port, s.prefs.env_type);
+                write_clipboard(&cmd);
             }
         }
         AgentAction::ToggleSpeed => {
@@ -355,6 +365,8 @@ fn build_spec(status: &Status) -> Vec<MenuSpec> {
             AgentAction::ShowChecks(Page::Test),
         )
         .disabled(!running || status.http_port.is_none()),
+        MenuSpec::item(tr.copy_env.to_owned(), AgentAction::CopyEnv)
+            .disabled(!running || status.http_port.is_none()),
         MenuSpec::separator(),
         MenuSpec::item(tr.show_speed.to_owned(), AgentAction::ToggleSpeed).checked(speed),
     ];
@@ -403,6 +415,18 @@ mod tests {
         assert!(spec[show_idx + 1].disabled);
         assert_eq!(spec[show_idx + 2].title, "5.0K/s↓");
         assert!(spec[show_idx + 2].disabled);
+        let copy_env = spec
+            .iter()
+            .find(|s| s.action == Some(AgentAction::CopyEnv))
+            .expect("copy env item");
+        assert!(copy_env.disabled, "disabled without an active http_port");
+        let mut with_port = status.clone();
+        with_port.http_port = Some(7890);
+        let copy_env_ready = build_spec(&with_port)
+            .into_iter()
+            .find(|s| s.action == Some(AgentAction::CopyEnv))
+            .expect("copy env item");
+        assert!(!copy_env_ready.disabled);
         assert_eq!(spec.last().unwrap().action, Some(AgentAction::Quit));
 
         // When menu bar speed view is enabled, duplicate lines are omitted.
@@ -426,20 +450,39 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-    NSVariableStatusItemLength,
+    NSApplicationTerminateReply, NSMenu, NSMenuDelegate, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSStatusBar, NSVariableStatusItemLength,
 };
+
+fn write_clipboard(text: &str) {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let value = NSString::from_str(text);
+    // SAFETY: `NSPasteboardTypeString` is a static Foundation constant valid for
+    // the lifetime of the process, and `write_clipboard` runs on the AppKit main thread.
+    let kind = unsafe { NSPasteboardTypeString };
+    let _ = pb.setString_forType(&value, kind);
+}
 use objc2_foundation::{NSLocale, NSObject, NSObjectProtocol, NSString};
 
 fn sync_language(status: &Status) {
     let langs = NSLocale::preferredLanguages();
     let system: Vec<String> = langs.iter().map(|s| s.to_string()).collect();
     crate::i18n::apply(status.prefs.language, system.iter().map(String::as_str));
+    LAST_LANG.with(|slot| slot.set(Some(status.prefs.language)));
+}
+
+fn sync_language_if_changed(status: &Status) {
+    if LAST_LANG.with(|slot| slot.get() != Some(status.prefs.language)) {
+        sync_language(status);
+    }
 }
 
 thread_local! {
     static ACTIONS: RefCell<Vec<AgentAction>> = const { RefCell::new(Vec::new()) };
     static TARGET: RefCell<Option<Retained<TrayTarget>>> = const { RefCell::new(None) };
+    static LAST_LANG: std::cell::Cell<Option<crate::i18n::Language>> = const { std::cell::Cell::new(None) };
+    static STARTUP_TRIM_TICKS: std::cell::Cell<u8> = const { std::cell::Cell::new(20) };
 }
 
 define_class!(
@@ -476,8 +519,17 @@ define_class!(
                 crate::mac_lite::show_helper(session::take_show_page(), false);
             }
             let status = session::status();
-            sync_language(&status);
+            sync_language_if_changed(&status);
             sync_speed(&status, false);
+            STARTUP_TRIM_TICKS.with(|rem| {
+                let n = rem.get();
+                if n > 0 {
+                    rem.set(n - 1);
+                    if n == 1 {
+                        crate::platform::trim_memory();
+                    }
+                }
+            });
         }
     }
 );
@@ -497,6 +549,15 @@ define_class!(
         fn menu_needs_update(&self, menu: &NSMenu) {
             let mtm = self.mtm();
             fill_menu(mtm, menu);
+        }
+
+        #[unsafe(method(menuDidClose:))]
+        fn menu_did_close(&self, _menu: &NSMenu) {
+            // Do not drop the items or the action table here: recent macOS
+            // dispatches the chosen item's action after the menu closes, so
+            // clearing either makes every tray item a no-op. fill_menu
+            // rebuilds both on the next open.
+            crate::platform::trim_memory();
         }
     }
 );
@@ -621,7 +682,6 @@ pub fn run() {
         NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     let menu = NSMenu::new(mtm);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*menu_delegate)));
-    fill_menu(mtm, &menu);
     status_item.setMenu(Some(&menu));
     if let Some(button) = status_item.button(mtm) {
         let tooltip = NSString::from_str("Clash Lite");
@@ -629,7 +689,8 @@ pub fn run() {
         button.setAccessibilityLabel(Some(&tooltip));
     }
 
-    let target = TARGET.with_borrow(|slot| slot.clone().expect("fill_menu made target"));
+    let target =
+        TARGET.with_borrow_mut(|slot| slot.get_or_insert_with(|| TrayTarget::make(mtm)).clone());
     // SAFETY: TrayTarget implements agentTick:; the timer retains its
     // target and TARGET keeps the same object alive regardless.
     unsafe {

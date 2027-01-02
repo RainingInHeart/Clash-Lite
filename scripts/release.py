@@ -7,8 +7,8 @@ from pathlib import Path
 import re
 import subprocess
 
-from changelog import VERSION, archive, changes, is_preview, read_log, render, version_key
-from release_matrix import matrix
+from changelog import VERSION, archive, changes, is_preview, read_log, render_release, version_key
+from release_matrix import ANDROID_ABIS, matrix
 from verify_release import (
     check_workspace_versions,
     replace_section_version,
@@ -23,6 +23,8 @@ def git(*args):
 def next_version(current, bump, channel, suffix=""):
     if suffix not in ("", "fix"):
         raise ValueError(f"Unsupported suffix: {suffix}")
+    if channel not in ("rc", "stable"):
+        raise ValueError("Only rc and stable releases are supported")
     if suffix == "fix" and channel != "stable":
         raise ValueError("The -fix suffix is only supported for stable releases")
     key = version_key(current)
@@ -52,7 +54,10 @@ def next_version(current, bump, channel, suffix=""):
 def plan(ref, platform, mode, bump, channel, resume="", suffix=""):
     if not ref.startswith("refs/heads/"):
         raise ValueError("Select a branch, not a tag")
-    publishing = mode in ("draft", "publish")
+    if mode == "android" and (ref != "refs/heads/main" or not resume.startswith("v")
+                              or not VERSION.fullmatch(resume[1:])):
+        raise ValueError("Android backfill requires main and an existing release tag")
+    publishing = mode in ("draft", "publish", "android")
     if publishing and platform != "all":
         raise ValueError("Every release requires all platforms")
     tags = [t[1:] for t in git("tag", "--list", "v*").splitlines() if VERSION.fullmatch(t[1:])]
@@ -74,9 +79,10 @@ def plan(ref, platform, mode, bump, channel, resume="", suffix=""):
         version = resume_latest
         items = sections[resume]
     else:
-        # Allow main to keep cutting 0.5.x stable patches while a newer 0.6.0-alpha.x
-        # preview line already exists on another branch.
-        if channel == "stable" and bump != "continue":
+        # Allow main to keep cutting stable patches while a newer rc preview
+        # line already exists on another branch. A -fix release likewise
+        # continues the latest stable line instead of promoting a newer preview.
+        if channel == "stable" and (bump != "continue" or suffix == "fix"):
             stable_tags = [t for t in tags if not is_preview(t)]
             base = max([local, *stable_tags], key=version_key)
         version = next_version(base, bump, channel, suffix)
@@ -89,7 +95,7 @@ def plan(ref, platform, mode, bump, channel, resume="", suffix=""):
         "version": version, "tag": f"v{version}", "previous": base, "source": source,
         "day": datetime.now(timezone.utc).date().isoformat(),
         "matrix": matrix(platform), "entries": len(items),
-    }, render(items)
+    }, render_release(items)
 
 
 def prepare(version):
@@ -124,13 +130,20 @@ if __name__ == "__main__":
     if args.command == "plan":
         data, notes = plan(env["GITHUB_REF"], env["PLATFORM"], env["MODE"],
                            env["BUMP"], env["CHANNEL"], env["RESUME"],
-                           env.get("SUFFIX", ""))
+                           "" if env.get("SUFFIX") == "none" else env.get("SUFFIX", ""))
         with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             for key, value in data.items():
                 print(f"{key}={json.dumps(value) if isinstance(value, dict) else value}", file=output)
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
             print(f"### {env['MODE']} · {data['previous']} → {data['tag']}", file=summary)
-            print(", ".join(t["name"] for t in data["matrix"]["include"]), file=summary)
+            if env["MODE"] != "android":
+                print(", ".join(t["name"] for t in data["matrix"]["include"]), file=summary)
+            else:
+                print(f"仅补打原标签提交 {data['source']}，不修改标签和发布页。", file=summary)
+            if env["MODE"] in {"draft", "publish", "android"} or (env["MODE"] == "preview" and env["PLATFORM"] == "all"):
+                print("\nAndroid · " + ", ".join(ANDROID_ABIS) + " · 正式签名", file=summary)
+            elif env["MODE"] == "build" and env.get("INCLUDE_ANDROID") == "true":
+                print("\nAndroid · arm64-v8a · Dev", file=summary)
             print(f"\n{data['entries']} 条更新\n\n{notes}", file=summary)
     else:
         prepare(env["VERSION"])

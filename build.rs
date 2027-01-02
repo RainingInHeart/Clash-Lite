@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rustc-env=CLASHLITE_DISPLAY_VERSION={display_version}");
 
     println!("cargo:rerun-if-changed=scripts/concord.lock");
+    println!("cargo:rerun-if-changed=scripts/concord-android.lock");
     let target = std::env::var("TARGET").unwrap();
     if target.ends_with("apple-darwin") {
         macos::build(
@@ -33,21 +34,31 @@ fn main() {
             &std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()),
         );
     }
-    let mut entries = include_str!("scripts/concord.lock").lines();
+    // armv7-linux-androideabi does not end with "android".
+    let android = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android");
+    let lock_text = if android {
+        include_str!("scripts/concord-android.lock")
+    } else {
+        include_str!("scripts/concord.lock")
+    };
+    let mut entries = lock_text.lines();
     let version = entries.next().unwrap();
     let suffix = if target.ends_with("windows-msvc") {
         ".exe"
     } else {
         ""
     };
-    let asset = format!("concord-{}-{target}{suffix}", version.replace('+', "."));
-    println!("cargo:rerun-if-env-changed=CLASHLITE_CONCORD_SHA256");
-    let (_, lock_sha) = entries
+    let ver_dot = version.replace('+', ".");
+    let exact_asset = format!("concord-{ver_dot}-{target}{suffix}");
+    let lock_sha = entries
         .filter_map(|line| line.split_once(' '))
-        .find(|(name, _)| *name == asset)
-        .expect("No bundled Concord for target");
+        .find_map(|(asset, sha)| (asset == exact_asset).then_some(sha));
+    println!("cargo:rerun-if-env-changed=CLASHLITE_CONCORD_SHA256");
     // macOS packaging may ad-hoc sign an unsigned upstream core before building;
     // embed that signed binary's digest so runtime verification matches the app bundle.
+    // Android packages always supply the digest of the actual NDK launcher.
+    // A standalone debug check has no engine. Its non-hex marker cannot match
+    // a real SHA-256 in verify_core. Never use a Linux ELF digest on Android.
     let sha = match std::env::var("CLASHLITE_CONCORD_SHA256") {
         Ok(raw) if !raw.trim().is_empty() => {
             let normalized = raw.trim().to_ascii_lowercase();
@@ -57,38 +68,20 @@ fn main() {
             );
             normalized
         }
-        _ => lock_sha.to_owned(),
+        _ if android && !is_release && std::env::var("PROFILE").as_deref() == Ok("debug") => {
+            "unpackaged".to_owned()
+        }
+        _ => lock_sha.expect("No bundled Concord for target").to_owned(),
     };
     println!("cargo:rustc-env=CONCORD_VERSION={version}");
     println!("cargo:rustc-env=CONCORD_SHA256={sha}");
     #[cfg(windows)]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=icons/icon.ico");
-        let mut res = winresource::WindowsResource::new();
-        res.set_icon("icons/icon.ico");
-        let part = |key| {
-            std::env::var(key)
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0)
-        };
-        let ui_rev = std::env::var("CARGO_PKG_VERSION")
-            .ok()
-            .and_then(|v| {
-                v.split_once('+')
-                    .and_then(|(_, meta)| meta.strip_prefix("ui."))
-                    .and_then(|n| n.split('.').next())
-                    .and_then(|n| n.parse::<u16>().ok())
-            })
-            .map(u64::from)
-            .unwrap_or(0);
-        let packed = (part("CARGO_PKG_VERSION_MAJOR") << 48)
-            | (part("CARGO_PKG_VERSION_MINOR") << 32)
-            | (part("CARGO_PKG_VERSION_PATCH") << 16)
-            | ui_rev;
-        res.set_version_info(winresource::VersionInfo::FILEVERSION, packed);
-        res.set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed);
-        res.compile().unwrap();
+        winresource::WindowsResource::new()
+            .set_icon("icons/icon.ico")
+            .compile()
+            .unwrap();
     }
 }
 

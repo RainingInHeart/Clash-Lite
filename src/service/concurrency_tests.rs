@@ -607,7 +607,7 @@ fn fixture(pre: &State) -> Fixture {
             epoch: CoreEpoch(u64::from(slot.stamp)),
             rx,
             cancel: cancel.clone(),
-            snapshot: Some(delay_snapshot()),
+            probed: Default::default(),
         });
         fix.delay_cancel = Some(cancel);
         fix.delay_tx = slot.alive.then_some(tx);
@@ -638,7 +638,7 @@ fn cross_check(pre: &State, action: Action, post: &State, delivery: Delivery) {
                         epoch: stamp,
                         rx,
                         cancel,
-                        snapshot: Some(delay_snapshot()),
+                        probed: Default::default(),
                     });
                     let queued = fix.tasks.delay.as_ref().unwrap();
                     assert_eq!(queued.epoch, stamp);
@@ -755,13 +755,14 @@ fn cross_check(pre: &State, action: Action, post: &State, delivery: Delivery) {
             let mut fix = fixture(pre);
             let real = match poll_delay_task(&mut fix.tasks.delay, fix.tasks.epoch) {
                 None => Delivery::Nothing,
-                Some(DelayPoll::Progress(snap)) => {
+                Some(DelayPoll::Progress(updates)) => {
+                    let snap = merge_delays(delay_snapshot(), updates).unwrap();
                     let nonce = pre.delay.unwrap().nonce;
                     assert_eq!(snap.nodes["N"].delay, Some(10 + u64::from(nonce)));
                     Delivery::Progress(nonce)
                 }
-                Some(DelayPoll::Done(Ok(()))) => panic!("fixture only queues Err done"),
-                Some(DelayPoll::Done(Err(message))) => {
+                Some(DelayPoll::Done(Ok(()), _)) => panic!("fixture only queues Err done"),
+                Some(DelayPoll::Done(Err(message), _)) => {
                     match message.strip_prefix("delay-").and_then(|r| r.parse().ok()) {
                         Some(nonce) => Delivery::Value(nonce),
                         // Worker-exit interruption text comes from the locale.

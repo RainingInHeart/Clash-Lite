@@ -9,8 +9,8 @@
 
 use super::components::{
     CHECK, CONTROL_RADIUS, DISABLED_OPACITY, LOADER, MOTION_FAST, PRESSED_OPACITY, PRESSED_SCALE,
-    TEXT_SMALL, control, edge, fixed, hover_fill, ink, mint, muted, on_primary, primary_fill,
-    primary_hover, symbol,
+    TEXT_SMALL, control, edge, hover_fill, ink, mint, muted, on_primary, primary_fill, symbol,
+    tone,
 };
 use super::toast::shake_duration;
 use clashlite::preferences::Page;
@@ -294,7 +294,7 @@ pub(super) fn save_feedback_button(
     min_width: f32,
     press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    let success_bg = AdaptiveColor::rgb(0x167855, 0x167855);
+    let success_bg = AdaptiveColor::rgb(0x11956C, 0x1B9C73);
     let fill = if saved {
         success_bg
     } else if enabled {
@@ -302,14 +302,16 @@ pub(super) fn save_feedback_button(
     } else {
         control()
     };
-    let fg = if saved {
-        fixed(0xffffff)
-    } else if enabled {
+    let fg = if saved || enabled {
         on_primary()
     } else {
         ink()
     };
-    let hover = if saved { success_bg } else { primary_hover() };
+    let hover = if saved {
+        success_bg
+    } else {
+        tone(0x3695f8, 0x1266c7)
+    };
     let border = if saved {
         success_bg
     } else if enabled {

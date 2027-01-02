@@ -6,7 +6,7 @@
 
 // Headless (agent) builds have no ui module consuming part of the shared
 // tree; keep dead-code warnings enabled for the default (desktop) build.
-#![cfg_attr(not(feature = "ui"), allow(dead_code))]
+#![cfg_attr(not(any(feature = "ui", feature = "ui-cpui")), allow(dead_code))]
 
 /// Data directory suffix for `--dev-host` launches, compared against the
 /// active data dir by the network and platform layers.
@@ -18,6 +18,7 @@ pub const DEV_DIR: &str = "app.clashlite.nsh.dev/core";
 pub const IS_RELEASE: bool = matches!(env!("CLASHLITE_IS_RELEASE").as_bytes(), b"1");
 pub const BUILD_TIME: &str = env!("CLASHLITE_BUILD_TIME");
 pub const DISPLAY_VERSION: &str = env!("CLASHLITE_DISPLAY_VERSION");
+pub const CONCORD_VERSION: &str = env!("CONCORD_VERSION");
 
 pub mod backup;
 pub mod bandwidth;
@@ -26,6 +27,12 @@ pub mod commands;
 pub mod connections;
 pub mod core;
 pub mod delay_cache;
+// Dead code on macOS test builds: the client half is only wired into
+// `session` on Windows/Linux (macOS uses `mac_lite`), but the module is
+// compiled under `cfg(test)` everywhere so its protocol tests run on any host.
+#[cfg(any(windows, target_os = "linux", test))]
+#[allow(dead_code)]
+pub mod desktop_agent;
 pub mod diagnose;
 pub mod dns;
 pub mod features;
@@ -40,9 +47,11 @@ pub mod mac_agent_tray;
 pub mod mac_lite;
 pub mod network;
 pub mod platform;
+pub mod portable;
 pub mod preferences;
+pub mod probes;
 pub mod proxy;
-#[cfg(feature = "ui")]
+#[cfg(feature = "qr")]
 pub mod qr;
 pub mod regions;
 pub mod routing;

@@ -1,6 +1,123 @@
-# Clash Lite 桌面界面设计指南
+# Clash Lite 界面设计指南
 
-适用于 Windows、macOS 和 Linux 的 NSH 原生桌面界面。**复用优先**：改动或新建任何界面前，必须先查[共享组件](src/ui/components.rs)和相近[页面](src/ui/pages)；能用已有组件、参数或组合实现的，**严禁在页面内重造同类控件或硬编码颜色、圆角和尺寸魔数**。颜色、尺寸、状态和交互均以共享实现为准。
+Android 使用 [Compose 组件](android/app/src/main/java/app/clashlite/ui)，Windows、macOS 和 Linux 使用 [NSH 组件](src/ui/components.rs)。先查同端的组件和相近页面。页面只组合控件，颜色、尺寸、状态和交互由共享实现统一定义。
+
+## Android 架构与设计要求
+
+[Android 功能清单](docs/ANDROID.md#功能验收)以[桌面业务功能](docs/ANDROID.md#桌面功能对照)为基准，按操作、存储和网络结果验收。手机端按可用宽度、系统能力和触摸操作排版。参见[验收记录](docs/ANDROID.md#验收记录)和[架构边界](docs/ARCHITECTURE.md#android-与桌面端的复用边界)。
+
+| 层次 | 复用 | Android 适配 |
+| --- | --- | --- |
+| 核心 | 主仓库 Rust 服务与业务 crate，关闭默认 UI 特性 | 通过独立动态库绑定目录、网络权限和系统回调 |
+| 系统版本 | 最低 Android 9（API 28），目标 API 36。三种 ABI 各一包，统一由 Concord 接管 TUN | Android 9 可按应用包含或排除。逐连接识别包名需 Android 10（API 29）及以上。缺少能力时提示限制并保护原规则，避免静默改变出口 |
+| 前台 | `android/app` 使用 Kotlin、单 Activity、Compose 和 Material 3 | UI 进程通过 Binder 发送命令、按需读取分页快照。解绑停止采样，重绑后重新读取，旧确认不能操作新连接 |
+| 后台 | 复用 Concord 调度、分流、测速、配置与日志 | `:vpn` 进程管理 VpnService、TUN、通知、磁贴和更新包的只读交接，应用名单和包名出口规则分开验证 |
+| 关闭界面 | 连接时从首页返回或移除任务，等窗口销毁后释放 UI 进程。二级页面、搜索和抽屉先处理自己的返回事件 | [UiExit](android/app/src/main/java/app/clashlite/android/UiExit.kt) 只在应用主进程生效。新窗口取消上次退出。退到桌面、锁屏、打开文件选择器和配置重建不触发退出。写入系统文档统一用 `writeDocument`，等输出流关闭后再释放 |
+
+### 主题与交互
+
+| 项目 | 统一规则 | 适配与例外 |
+| --- | --- | --- |
+| 色板 | 浅色画布 `#F5F7FA`、白卡、瓷蓝 `#1689FA`、标题 `#0F172A`。深色画布 `#0C121E`、卡片 `#172131`、主色 `#7AA6FF`、标题 `#EDF3FF` | 支持跟随系统。卡片圆角 22 dp，常规页面边距 20 dp。主题使用 [LiteTheme](android/app/src/main/java/app/clashlite/ui/Components.kt)，控件使用共享色板 |
+| 主题配色 | 「外观」只保留组件风格和主题。默认风格使用品牌蓝，液态玻璃使用库内置明暗色板。升级后清除旧的自选颜色，语言与自动查询出口 IP 放在「语言与首页」 | 工具栏与普通图标用浅色 `#555555`、深色 `#C4C4C4`。当前导航图标使用所属风格的主色。品牌图标、国旗、测速及状态保留各自语义 |
+| 组件外观 | 在「设置 → 常规 → 外观 → 组件风格」选择默认或液态玻璃。`LiteTheme` 注入 `ComponentStyle` 和对应的玻璃调色板。新老用户默认沿用现有外观，组件风格和明暗模式独立保存 | 在共享控件内适配组件库。页面继续持有表单状态、操作回调和校验规则，保留密码处理、系统窗口和导航语义。将导航状态存放在 `LiteTheme` 外。切换风格后保留当前页面，只在新窗口初次打开时读取启动页。不得逐页判断主题 |
+| 液态玻璃浮层 | 横向导航用 `GlassTabBar`，再次点击「更多」由 `onReselect` 打开菜单。宽屏侧栏保留竖向布局。首页节点、流量和电源共用 [HomeLens](android/app/src/main/java/app/clashlite/ui/GlassControls.kt)，沿用 `GlassButton` 的触控和动效，表面与 `GlassTabBar` 一起读取 `GlassTheme.surface`（默认 `Hybrid`）。用低对比度光晕呈现折射，不加装饰色块。保留节点展开语义、电源外圈触控范围与流量详情入口 | 「更多」复用导航已有背景层。首页只录入画布和光晕，标签在列表渐隐前取样。Android 9–11 和软件绘制使用静态材质，Android 12 使用模糊，Android 13 起支持折射 |
+| 液态玻璃控件 | [GlassControls.kt](android/app/src/main/java/app/clashlite/ui/GlassControls.kt) 适配库的 `GlassCard`、`GlassButton`、`GlassIconButton`、`GlassCheckbox` 和 `GlassLoader`。开关、搜索、普通输入分别走 `GlassSwitch`、`GlassSearch` 和 `GlassInput` | 使用库的明暗色板，延迟和风险采用独立语义色。长列表不逐行录制或模糊。代码及多行编辑保留原有输入与校验逻辑，通过 [GlassMaterials.kt](android/app/src/main/java/app/clashlite/ui/GlassMaterials.kt) 适配材质 |
+| 页面卡片 | 节点、订阅、规则和设置通过 `GlassPanel` 共用 `GlassCard`。未选中卡片只用白色或中性灰反光，选中态复用原版订阅卡的右上浅蓝渐变，亮色峰值不透明度 10%，深色 13%。两种风格的选中卡片均用品牌蓝 | Android 13 及以上可用硬件折射时，卡片仅采样当前窗口的一张静态背景。正文、嵌套控件、弹窗不进入采样源。其他环境保留静态材质与相同渐变 |
+| 明暗预览 | 「设置 → 常规 → 外观」用首页的点阵地球预览浅色、深色和跟随系统。跟随系统沿对角线拼接同一视角，三项保持相同尺寸和单选语义 | 共用 [Earth.kt](android/app/src/main/java/app/clashlite/home/Earth.kt) 的绘制与一份静态投影，不查询 IP、不运行动画、不读取用户节点 |
+| 玻璃标签与图标 | 单个状态统一用 `GlassTag`，订阅「使用中」用成功色圆点，版本与计数用中性色。分段切换用 [GlassStyle.kt](android/app/src/main/java/app/clashlite/ui/GlassStyle.kt) 的 `GlassTabs`。页面、标题栏和首页图标按钮设置 `framed = false`，保留点击区域、按压色与动效 | 提示、弹窗及抽屉保留关闭按钮底面。保留品牌图标和国旗。可滚动、禁用、图标未映射、无选中项或字号超过 120% 的分段切换使用原交互 |
+| 玻璃弹窗与菜单 | `LiteDialog` 使用 `GlassDialog`，关闭按钮放入 `titleTrailing`，操作使用 `GlassDialogButton`。普通单选用 `GlassSelect`。操作菜单用 [ActionMenu.kt](android/app/src/main/java/app/clashlite/ui/ActionMenu.kt) 的 `LiteActionMenu`，玻璃风格调用 `GlassDropdownMenu`。带搜索与分页的自定义菜单用它的内容插槽 | 沿用原来的 `DialogProperties` 和 `PopupProperties`。敏感窗口的 `SecureOn` 不可取消。长列表自己滚动时，外层菜单设 `scrollable = false`。菜单行共享 `glassMenuFeedback` 和点击事件源，按下立即着色，拖出或滚动取消，危险操作使用红色，禁用项不响应 |
+| 玻璃兼容提醒 | 手动选择液态玻璃时先判断静态磨砂、仅模糊、低内存设备和当前内存紧张四种情况。命中时先弹出说明，只有点「继续开启」才保存 | [GlassStyleSetting](android/app/src/main/java/app/clashlite/pages/ThemeChoices.kt) 统一判断。正常启动、关闭主题和预览均不写入额外偏好 |
+| 提示配色 | 信息、成功、警告、错误、危险和确认使用各自的语义色和图标，适配浅色与深色 | 颜色按事件类型选择，位置按[是否含操作按钮](#提示位置与交互)选择 |
+| 悬停与按压 | 菜单、下拉选项、抽屉和设置行共享 `glassMenuFeedback`，通过 `LocalGlassMenuHighlight` 取导航选中状态的中性底色，悬停使用其不透明度的 60%，按下使用 80% | 普通交互只叠一层中性底色。滚动取消反馈，危险操作保留红色 |
+| 调试预览 | 关于顶部头像和品牌名共享五连点入口，密码输入走安全弹窗。预览在离开页面或退到后台时失效 | [DebugGallery](android/app/src/main/java/app/clashlite/pages/DebugGallery.kt) 复用正式组件。进度、通知、撤销和更新状态由页面本地持有，禁止下载、安装、连接或修改订阅 |
+| 项目链接 | 点按打开网页，长按任意一行复制完整网址，结果在顶部提示。末行显示液态玻璃组件库和共创入口 | [ProjectLink](android/app/src/main/java/app/clashlite/pages/About.kt) 中每项只有一个 URL。普通点击和长按共用按压反馈，长按不能触发跳转 |
+| 抽屉 | `LiteSheet` 贴住底边，上端有拖动横条，右上角关闭。高度随内容变化，长列表在可用高度内滚动并显示滚动条 | `DialogButtons` 统一同行按钮的宽高。保存与取消在键盘上方。子级取消返回上一级，关闭整个流程才清除草稿 |
+| 选择器 | `SelectTrigger` 与 `LiteField` 使用相同底色，文字和箭头为中性色，无描边。按压、聚焦和展开时区分底色 | [下拉菜单](android/app/src/main/java/app/clashlite/ui/SelectDropdown.kt) 锚定触发器，按可用空间上下展开。应用分流的节点菜单可搜索，长名一行省略，列表可滚动 |
+| 宽屏页头 | 首页品牌和各页标题对齐窗口安全区起始边，工具靠末端。首页地球、电源和节点条、顶部提示与进度对齐窗口中线。窄窗先避让操作按钮 | 共用 `PageHeader`、`HomeHeader` 和 `PageFrame`。只有 `PageBody` 限宽，用剩余空间平衡侧栏和单侧挖孔。页头猫标宽高固定为 25 dp，侧栏模式为 30 dp。关于页对应 48 dp 和 56 dp，标题与更新按钮不得压缩图标 |
+| 默认导航底色 | 悬浮导航独立于卡片底色，浅色取近白 `#F8F8F9`，用半径 8 dp 的柔和投影区分白色卡片。深色取蓝灰 `#253449`。局部模糊可用时分别叠加 96% 和 91% 的底色，其余情况用实色 | 通过柔和投影分层，选中项无描边。滚动页面底部的窄缝淡出至页面背景，液态玻璃仍使用组件库的导航材质 |
+| 触摸与导航 | 底部悬浮导航展示首页、节点、订阅、规则和更多。列表允许滑过导航背景，末行能完整停在导航上方 | 处理状态栏、手势区、键盘与宽屏侧栏。标签溢出时露出相邻选项，选中项自动滚入可见范围。中英文及深浅色分别核对 |
+
+### Android 共享组件索引
+
+修改页面前先查下表和对应的实现。已有组件缺一种状态时，在原组件增加可选参数并保留默认行为。新增公共组件或变体时，在同一笔改动里补齐本表的入口、用途和复用边界。页面只传业务数据和事件，禁止复制控件外壳、另建相同用途的组件或自建计时器。
+
+| 用途 | 共享入口 | 使用规则 |
+| --- | --- | --- |
+| 页面、卡片与图标 | [Components.kt](android/app/src/main/java/app/clashlite/ui/Components.kt) 的 `PageHeader`、`Panel`、`ClickablePanel`、`EmptyHint`、`Glyph` | 使用统一标题、留白、触控区与图标颜色。首页由 `HomeHeader` 接入同一套任务标题 |
+| 组件材质 | [ComponentStyle.kt](android/app/src/main/java/app/clashlite/ui/ComponentStyle.kt) 的 `componentSurface` 和 [GlassStyle.kt](android/app/src/main/java/app/clashlite/ui/GlassStyle.kt) 的 `rememberSurfaceLayer`、`SurfaceOverlay` | 在共享组件中声明绘制区域。背景和取样控件分层，控件不能采样自己。未接入区域或未匹配的部位调用原绘制逻辑 |
+| 按钮与开关 | [Controls.kt](android/app/src/main/java/app/clashlite/ui/Controls.kt) 的 `LiteAction`、`LiteTool`、`IconTool`、`IconToggleTool`、`LiteSwitch`、`ModalClose` | 通过 `Tone`、禁用和加载状态选样式。确认与取消复用 `DialogFooter`、`DialogAction` 或 `ConfirmActions` |
+| 输入与搜索 | [Controls.kt](android/app/src/main/java/app/clashlite/ui/Controls.kt) 的 `LiteField`、`LiteCodeField` | 搜索用 `search`。订阅导入用 `inlineHint = true`，空值时提示从首行光标位置开始，单行左对齐，聚焦后不浮动，输入即消失，清空后恢复。输入内容左对齐，YAML 保留换行，其他字段继续用默认浮动标签 |
+| 输入框焦点 | 玻璃输入框和搜索共用 `GlassFieldStyle`。亮色使用深色光标，暗色使用浅色光标，外缘保留中性细线，校验失败使用危险色 | 多行和代码输入使用 `glassFieldFocus`。键盘只改变正文可用高度，底部导航保持窗口底部位置，不跟随输入法移动 |
+| 选择与标签 | [Controls.kt](android/app/src/main/java/app/clashlite/ui/Controls.kt) 的 `LiteSegments`、`ScrollableSegments`、`LiteFilter`、`StatusTag`、`ValueTag`、`NetworkTag`、`RegionBadge` | 等宽选项与可滚动分组分开使用。下拉选择由 `SelectTrigger` 配合 [SelectDropdown](android/app/src/main/java/app/clashlite/ui/SelectDropdown.kt) 处理锚点、可用高度和上下展开 |
+| 悬浮筛选栏 | [Common.kt](android/app/src/main/java/app/clashlite/pages/Common.kt) 的 `FloatingList`、`Feed` | 普通列表用 `Feed` 的 `floatingBar` 承载分组、搜索、筛选或批量操作。节点单列、双列和首页选节点复用 `FloatingList`，当前节点和计数留在列表外。首卡距操作栏 12 dp，滚动时从操作栏下方淡出。首页选择器使用面板底色，其他页面用页面底色。没有操作栏时用 `fadeTop` |
+| 设置与导航 | [Preferences.kt](android/app/src/main/java/app/clashlite/ui/Preferences.kt) 的 `SettingRow`、`SettingAction`、`SettingSelect`、`AdaptiveTabs` 和 [DockFrame](android/app/src/main/java/app/clashlite/ui/Dock.kt) | 右侧放操作项，空间不足再换行。卡片只在相邻行之间用 `SettingDivider`。底栏与侧栏共用导航状态 |
+| 设置列表反馈 | 整行操作用 `settingClick`，行开关用 `settingToggle`。两者共享 `SettingHighlight`，上下各离分割线 4 dp，左右各延伸到卡片内边距 8 dp | 保留整行至少 54 dp 的触控范围。按钮独立响应时行底色保持静止。下拉菜单使用 `GlassSize.Md`，常规单行选项最小高 40 dp，长文本和大字号允许增高。底栏「更多」使用 `isAction` 和 `onReselect`，已选中时仍可重新打开菜单 |
+| 抽屉、弹窗与菜单 | [Components.kt](android/app/src/main/java/app/clashlite/ui/Components.kt) 的 `LiteSheet`、`FormSheet`、`LiteDialog`、`ToolDialog`、`LitePopupMenu`，以及 [FloatingPicker](android/app/src/main/java/app/clashlite/ui/FloatingPicker.kt) | 表单复用 `FormSheet`。长列表复用 [scrollBar](android/app/src/main/java/app/clashlite/ui/ScrollBar.kt)，拖动把手用 `SheetGrip`。涉及订阅和凭据的表单保留安全窗口 |
+| 提示胶囊 | [Notice.kt](android/app/src/main/java/app/clashlite/ui/Notice.kt) 的 `NoticeHost`、`NoticeOverlay`、`NoticeTimeout`、`BottomMessage` 和 `UndoOverlay` | 页面复用根布局的提示层，独立弹窗复用同一安全区定位。页面不单独实现提示条、计时或定位 |
+| 持续任务 | [TaskProgress](android/app/src/main/java/app/clashlite/android/Notice.kt)、[HeaderTask 与 ProgressCapsule](android/app/src/main/java/app/clashlite/ui/Notice.kt) | 导入、刷新、迁移和 Geo 下载共享顶部进度。页面禁止另画加载胶囊或叠加第二个转圈。订阅额度使用 `Meter` |
+
+#### 提示位置与交互
+
+| 类型 | 位置 | 行为 |
+| --- | --- | --- |
+| 纯提示，无操作按钮 | **顶部居中**，避开状态栏和刘海 | 普通信息、成功、失败、保存校验和临时引导统一走 `NoticeOverlay`。沿用原配色和自动消失时间。弹窗切换时由当前焦点窗口接续显示，同一事件只计时一次 |
+| 带操作按钮的提示 | **底部居中**，悬浮在导航栏上方，避开手势区和键盘 | 删除订阅、草稿节点或分组后用 `UndoOverlay`。名称单行省略，右侧保留「撤销」和「×」。只响应本页刚确认的删除，同名对象按删除凭据区分 |
+| 任务进度 | **保留顶部原位** | 下载、刷新、迁移进度和完成对勾复用同一组件，见下节 |
+
+- 撤销提示最长显示 **60 秒**。点「撤销」恢复本次删除的内容，点「×」保留删除结果并关闭。切到其他页面、切换编辑器页签或退出编辑器时立即关闭，返回或重新进入不再显示。新的删除独立计时，旧操作不得作用于新记录。
+- 两种风格均由 `GlassNotifyHost` 和 `GlassToastHost` 承载左右滑动。短拖回弹，超过阈值或快速轻扫沿手势方向水平移出屏幕。滑动只收起消息，不执行撤销、确认或取消任务。液态玻璃用库的 `GlassNotify` 与 `GlassToast` 槽位。计时由 `NoticeTimeout` 和 `UndoWindow` 管理，切换弹窗不会续期。
+- 提示层不占用布局空间。点击和提交产生的临时反馈不在正文新增说明、按钮行或卡片，不推移筛选栏、搜索框和列表。编辑接管范围时，取消和保存复用标题栏操作区，空名单在点保存时才提示。
+
+#### 顶部任务进度
+
+- [ServiceClient](android/app/src/main/java/app/clashlite/android/ServiceClient.kt) 按前台快照更新 `LocalProgress`，只有进度组件订阅字节变化。普通页面在原有标题位置显示，保留猫标和工具按钮。迁移页与对话框使用同一个安全区内的悬浮组件。
+- 默认风格与液态玻璃共享排版、控件尺寸和操作顺序。普通组件保留白蓝配色、实色表面与明暗层次。常规与紧凑按钮的可见高度分别为 40 和 32 dp，单行输入框 48 dp，选择器 40 dp，触控区至少 48 dp。对话框用同一组等宽操作，底部提示的关闭按钮保留圆形底面。
+- 任务胶囊和版本下载弹窗统一使用一行「转圈、百分比、任务名」。两种风格共享 `GlassProgress` 的计算，普通版和弹窗使用 `TransferStatus`，玻璃胶囊使用 `GlassNotify`。下方不绘制进度线。GeoSite 和 GeoIP 标明文件及顺序，迁移按实际步骤计数。总量未知时仅显示已收大小和转圈。更新弹窗另列文件大小、速率和预计剩余时间。校验与无总量的常规加载只转圈，页面内复用 `BusyIndicator`。
+- 只有服务确认任务成功才显示完成状态。转圈用 180 ms 切换成对勾，同时收起数值。胶囊内层围绕短标题居中收窄，宽度过渡 210 ms，圆角跟随外层材质。不另加关闭按钮，滑走后同一任务不再反复弹出。保留完成状态约 1.55 秒再恢复标题。失败、取消和部分成功均不显示完成对勾。新任务可立即接替，旧计时不得清掉新任务。
+- 自动刷新期间可用已保存的订阅连接。自动 Geo 下载等 VPN 建立后再开始，校验成功后下次连接生效。手动更新仍沿用操作前的重载提示。任务进度不得包含订阅地址、请求头、文件路径或节点信息。
+
+### 页面与状态
+
+| 页面 | 布局与动作 | 数据与边界 |
+| --- | --- | --- |
+| 首页 | 首页只保留一种布局，不显示布局名称或切换入口。没有订阅时睡猫与添加按钮居中。有订阅时为当前节点保留固定位置，启动前后不挤动地球和电源。未连接时可浏览并预选支持手动切换的出口。节点列表在胶囊上方悬浮，不参与首页内容排版。断开时移除浮层及输入焦点。地图、IP、网速和电源位置固定。搜索时面板和导航栏一起上移。分组可见区域固定圆角，搜索框右侧的闪电按钮测试当前组。顶部横柄点击收起，下拉时面板等距跟手。短拖松手回弹，超过面板高度约三分之一或快速下甩收起。手势只作用于横柄区域，列表独立滚动，底部节点栏与导航位置固定。未知地区显示透明底的地球。点击网速查看流量详情，模式选择留在规则页 | 只展示真实会话数据。计时从后台连接时刻起算，IP 默认用星号遮蔽。其他页面保留业务内容 |
+| 图标与节点 | 各页独立操作图标保持透明底，按压与聚焦提供反馈。测速仅显示闪电，进行中显示可点击取消的进度圈 | 节点卡片按内容自然增高，双列优先接在较短列下方。加载更多横跨两列，当前节点和数量固定在导航栏上方 |
+| 节点长列表 | [MemberPager](android/app/src/main/java/app/clashlite/pages/MemberPager.kt) 按实际返回条数建立只读页索引，沿用节点原名作为稳定键。版本变化时丢弃旧页，加载失败保留已显示的页面 | 同一窗口的 `RegionBadge` 按资源 ID 复用最近 16 张国旗位图，语言、标签和可访问性描述随界面更新。卡片投影和圆角裁剪共用一层，悬停反馈沿用卡片裁剪。相同大小的测速图标在列表内共用主题提供的绘制器，卡片只接收测速和点击所需的状态 |
+| 节点与应用 | 分组首次打开显示第一个可见项，保留真实代理选择。分组按实际字宽加少量内边距，选中分组滚入可见区域。当前节点以主题主色标明。应用按包名异步加载本机图标 | 已移除或无权读取图标时显示通用标记。图标留在 UI 进程 |
+| 订阅 | 导入抽屉用 `FormSheet` 和 `LiteField`，左右各留 48 dp。左侧为链接图标，右侧 `trailing` 复用 `IconTool`，空值时粘贴，有内容时清空。输入框由一行增长到五行。底部 `ConfirmActions(fullWidth = true)` 等分取消和导入。扫码页同时保留图片入口。订阅更多菜单统一行高、图标、分隔线和危险操作颜色 | 仅点击粘贴才读取剪贴板，保留文本和二维码图片处理。扫码需主动进入，后台立即释放相机。只在内存中处理预览，识别结果进入导入草稿 |
+| 本地订阅 | [文件来源](android/app/src/main/java/app/clashlite/pages/FileSources.kt) 提供手机存储、下载、已挂载的可移除卷、系统选择器及其他管理器。小米入口仅在通用选择器可用时展示 | 起始目录由系统决定。只接受一次选择的单个 `content://` 文档。入口失效时回到系统选择器，取消或读取失败保留当前订阅 |
+| 公网 IP | 默认在首页可见且 VPN 已连接时静默查询，尊重用户已关闭的设置。断开后只接受主动刷新。同一条网络路径复用进行中的请求，手动刷新可跳过已完成的缓存。离开首页停止轮询，返回后继续使用同一个结果并重新遮蔽地址。查询失败后 30 秒内不自动重试 | 仅保留最近一次有效结果，15 分钟内可复用，按设备启动周期、网络和首页实际出口隔离。用 Android Keystore 加密，无法持久化时只保留进程内缓存。关闭自动查询清除缓存 |
+| 出口星图 | 未定位时每 45 秒转一圈。切换节点后沿短弧转向节点地区。查询时向同一方向匀速旋转，每圈 10 秒。拿到结果后地址先更新，地球平滑转到出口再亮起定位点和国旗。未查到出口时不显示节点地区标注 | 复用同一份 IP 查询，使用取整后的出口经纬度。旧缓存和缺少坐标的结果回退到国家或地区中心。查询失败不保留上个出口标注。动画不需要设备位置权限，界面不可见时暂停，系统关闭动画时直接到位 |
+| 首页绘制 | [GlobeMotion](android/app/src/main/java/app/clashlite/home/GlobeMotion.kt) 按经过的时间计算角度，慢转和呼吸灯每秒更新约 30 次，查询时自转约 60 次。转向出口与手势跟随系统刷新率 | [GlobeBatch](android/app/src/main/java/app/clashlite/home/GlobeBatch.kt) 复用坐标和笔触，分批绘制星点与线段。Android 9 和软件画布使用线段和点。动效只刷新绘制区域，进入后台、展开节点或显示流量面板时暂停 |
+| 版本更新 | 开启自动检查时每次回到前台检查一次，旋转屏幕和服务重绑不重查。后台有新版本时通过独立系统通知提示，同一版本仅提醒一次。点击进入应用查看更新内容 | 后台任务只查询元数据。通知权限关闭时保留应用内提示。用户确认后才下载和安装，正在下载、校验或等待确认的安装包不被前台检查覆盖 |
+| 切换更新通道 | 预览版切回稳定版时复用更新弹窗，用「可切换到稳定版」和两个版本名说明去向。按安装版本码判断能否覆盖安装 | 目标通道没有可安装的版本时，手动检查用顶部提示说明原因。保留原安装确认，不自动下载或卸载 |
+| 安卓设置 | 默认启动页从四个主页面中选择。开机提醒仅发通知。快捷磁贴仅显示一项操作。未添加或尚未确认时显示「添加」，系统确认添加后显示删除图标和「删除」。确认删除只停用本应用的磁贴，保留 VPN 和其他磁贴。系统可能保留原槽位。电池优化交由系统管理。断开 VPN 后可改 MTU。关于页离线查看主要组件的许可 | 开机提醒由用户主动开启，需系统通知与 VPN 授权。MTU 与应用范围共用现有 VPN 设置，单项保存保留其他选项 |
+| 分组与链式代理 | 列表按名称、策略或首尾节点、数量排列。编辑时节点名与节点卡片共用字重和行距，入口、中继和出口用次要文字标在名称下方。长列表滚动时保存及取消固定在键盘上方 | 排序、复制、编辑和移除共用紧凑操作菜单，按最长操作确定宽度。上移和下移沿用桌面线形箭头，首尾省略无效方向。危险操作与排序分隔并标红 |
+| 状态与参数 | 内核与 VPN 分开标记。运行、已连接和电池不受限用绿色，过渡用琥珀色，未连接与继承项用中性色。网络参数与已设置的路由目标使用主题色 | 标签保留文字，文案与底色对比度至少 4.5∶1。链接和编辑动作保留箭头，输入框不变 |
+| 应用分流 | 在同一份应用列表中设置规则与 VPN 接管范围，保留搜索和筛选。标题栏原位切换为取消、范围与数量、保存。空名单只在提交时提示，取消恢复先前选项 | VPN 范围全局生效，直连或代理规则按订阅保存。更改任一项不覆盖另一项，连接中锁定范围修改 |
+| 节点访问 | 首页与节点页优先展示有成员的手动分组，同类优先「选择代理节点」。未连接时按订阅保存预选，连接时由内核复核。自动选择、故障转移可固定与取消固定，负载均衡由内核管理 | 浏览、搜索和预选只读本地节点数据。点击闪电发起单节点或当前组的延迟测试，可取消。未连接时临时内核只加载目标及所需前置代理，不更新节点源、不开代理端口、不请求 VPN 授权。全局模式保留 GLOBAL 优先，不改写订阅和路由 |
+| 首页出口延迟 | VPN 连上后测一次实际出口。切换至没有有效延迟的节点时补测，测速中显示进度，完成后原位显示毫秒数或超时 | 由 VPN 服务共用现有测速任务。识别订阅、内核代次和最终出口，跳过直连、策略和未解析的组。切页、重组和通知刷新不重复测速 |
+| 网络测试 | 测速地址选择框与站点连通性列表复用离线品牌图标。按固定目标匹配，彩色标识保留品牌色，单色标识跟随明暗主题。内核和 VPN 状态用标签。分组标题最右侧为测速操作，下面选择全部节点或单个测速节点 | 复用内核地址、超时和组成员分页。测速选择不修改代理，切换订阅或分组重置选择。带宽确认额度与每个节点的样本量使用一致的二进制单位 |
+| 站点连通性 | 标题下保留一行测试线路选择器。跟随当前连接时显示实际路径。也可选择直连或通过本地代理。流媒体卡片只在行间使用分隔线 | 仅主动测试固定目标。选择仅在本页生效，不改系统 VPN、代理组和路由模式。换线路后清除站点结果，保留流媒体结果。代理不可用或切换中不降级直连。流媒体由本地内核检测 |
+| 更多 | 在底栏末项上方展开无阴影菜单。连接、网络测试、日志和设置共用主页面的猫标和标题。卡片标题与后续设置行使用统一的行距 | 打开菜单不切页，返回时恢复原页面和滚动位置。宽屏菜单靠侧栏放置 |
+
+### 测速颜色
+
+首页、节点卡片、节点编辑器与网络测试统一使用 `latencyColor` 和 `bandwidthColor`。按原始值分档，结果同时保留单位、超时或未测文字。切换组件风格不改变分档颜色。
+
+| 结果 | 延迟 | 带宽 | 浅色文字 | 深色文字 |
+| --- | --- | --- | --- | --- |
+| 绿 | 1–99 ms | ≥ 10 MiB/s | `#006B4B` | `#77E6B7` |
+| 蓝 | 100–299 ms | ≥ 5 且 < 10 MiB/s | `#155EB4` | `#9ACBFF` |
+| 橙 | 300–500 ms | ≥ 1 且 < 5 MiB/s | `#934C00` | `#FFCE85` |
+| 红 | > 500 ms 或超时 | < 1 MiB/s 或不可用 | `#B3263B` | `#FFB1BC` |
+
+负延迟表示未测，使用次要文字色。延迟 0 表示超时。页面离开前停止动画和采样，返回后从服务快照恢复。
+
+## 桌面 NSH 组件
+
+以下规范适用于 Windows、macOS 和 Linux。先查[相近页面](src/ui/pages)和[控件库](src/ui/components.rs)。Android 使用上面的 Compose 组件规范。
 
 ## 如何选择组件
 
@@ -62,7 +179,7 @@ let arrow = || symbol(ARROW_RIGHT, 14., muted());
 1. **严格复用已有组件。** 先检索上表与 [src/ui/components.rs](src/ui/components.rs)，再看相近页面如何组合。只要已有组件（`card`、`action`、`setting_row`、`sliding_segmented`、`field`、`tag`、`modal_shell` 等）能通过现有参数或组合完成，就直接调用，禁止在页面里手写一套样式相近的按钮、输入框、开关、标签、弹窗或卡片壳。多个页面需要同一新能力时，优先扩展共享组件并保持默认行为兼容；仅与单一页面强绑定的业务片段才放进该页私有模块。
 2. **划分职责。** Rust 文件和函数使用 `snake_case`，类型使用 `UpperCamelCase`。控件只接收展示数据、可用状态、忙碌状态和回调，返回可组合的 NSH 元素。页面负责业务绑定，服务层处理网络、内核与持久化。默认私有，按调用范围开放。
 3. **沿用共享 Token 与交互态。** 新控件必须复用 `components.rs` 的色彩函数、字号、圆角、间距和状态辅助（`pressable`、`interactive`、`hover_fill`、`selected_fill`、`DISABLED_OPACITY`、`PRESSED_OPACITY`）。确需新增通用颜色或尺寸时，统一收敛到 `components.rs` 按语义命名并提供亮暗主题值，避免各页复制样式。
-4. **接入导航。** 新增一级页面时，检查 [Page 枚举](src/preferences.rs)、[pages() 和 navigate()](src/ui.rs)、`glyph_markup`、[page_body 和滚动容器](src/ui/shell.rs) 及默认启动页选项。保留旧设置的兼容性，页面不可见时停止无用刷新。
+4. **接入导航。** 新增一级页面时，检查 [Page 枚举](src/preferences.rs)、[pages() 和 navigate()](src/ui/mod.rs)、`glyph_markup`、[page_body 和滚动容器](src/ui/shell.rs) 及默认启动页选项。保留旧设置的兼容性，页面不可见时停止无用刷新。
 5. **补齐验证。** 共享控件补充上方用法表和交互测试。至少检查可用与禁用行为，异步控件还需验证防重复触发和失败恢复。新页面检查入口、返回、折叠导航、滚动及中英文长文本。
 
 ## 布局与样式
@@ -86,7 +203,7 @@ let arrow = || symbol(ARROW_RIGHT, 14., muted());
 
 ### 窗口壳层与响应式断点
 
-- **全局尺寸锚点**（定义于 [src/ui.rs](src/ui.rs) 与 [src/ui/shell.rs](src/ui/shell.rs)）：最小窗口 `MIN_WINDOW_WIDTH`（740）× `MIN_WINDOW_HEIGHT`（520），顶部标题栏 `TITLE_BAR_HEIGHT`（40），侧栏展开 `SIDEBAR_WIDTH`（176） / 折叠 `SIDEBAR_COLLAPSED_WIDTH`（66），主内容区最大宽度 `CONTENT_MAX_WIDTH`（1160）居中排版。
+- **全局尺寸锚点**（定义于 [src/ui/mod.rs](src/ui/mod.rs) 与 [src/ui/shell.rs](src/ui/shell.rs)）：最小窗口 `MIN_WINDOW_WIDTH`（740）× `MIN_WINDOW_HEIGHT`（520），顶部标题栏 `TITLE_BAR_HEIGHT`（40），侧栏展开 `SIDEBAR_WIDTH`（176） / 折叠 `SIDEBAR_COLLAPSED_WIDTH`（66），主内容区最大宽度 `CONTENT_MAX_WIDTH`（1160）居中排版。
 - **窗口级断点**：窗口宽度 `< NARROW_WINDOW`（860px）时自动折叠侧栏，避免挤压主内容区。
 - **内容区离散断点**：页面布局切换统一由 [src/ui/shell.rs](src/ui/shell.rs) 的 `on_layout` 计算内容区可用宽度并写入离散 `Signal`（例如首页顶栏拆分 `>= 940`、规则宽列 `>= 980`、连接列档位 `600 / 1010`，以及 `is_two_columns` / `node_columns` / `profile_columns` / `site_columns`）。禁止在页面内部自行监听像素宽度导致拖拽窗口时高频重建。
 
@@ -190,6 +307,12 @@ let arrow = || symbol(ARROW_RIGHT, 14., muted());
 - **视觉自检（去模板化）**：每次改动界面后在亮/暗主题下核对：整页是否有唯一清晰的视觉焦点；去掉一半边框和彩色标签后信息是否反而更清楚；同一状态是否在同屏重复抢戏；是否有无信息量的装饰图形。
 
 [贡献指南](CONTRIBUTING.md) · [架构说明](docs/ARCHITECTURE.md) · [路线图](docs/ROADMAP.md)
+
+### 桌面高级 DNS 与 TUN
+
+- NSH 和 CPUI 共用 520 × 596 逻辑像素的弹窗尺寸上限，小窗留出边距。标题、DNS / TUN 页签和关键操作保持可见，正文独立滚动。切换页签只改变可见内容，保留草稿。
+- 出口网卡使用单选菜单。自动检测对应 `auto`，手动选择时同时关闭自动检测。已保存但当前不可用的名称仍需显示，由服务校验。搜索结果可滚动，完整名称用于提交，禁止用截断文本覆盖草稿。
+- 页签和菜单沿用前端现有焦点、悬停、按压反馈。筛选即时更新，菜单开合不推动其余字段，减少动态效果时仍通过选中标记识别当前项。
 
 ### 应用更新弹窗动效
 

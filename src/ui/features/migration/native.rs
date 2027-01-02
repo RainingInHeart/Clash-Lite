@@ -103,10 +103,23 @@ fn label(s: impl Into<String>) -> AnyElement {
         .into_element()
 }
 
-pub(crate) fn panel() -> AnyElement {
-    dynamic(move || content(with_ui(|ui| ui.remote))).into_element()
+pub(crate) fn panel(warn: impl Fn(&str) + Copy + 'static) -> AnyElement {
+    dynamic(move || content(with_ui(|ui| ui.remote), warn)).into_element()
 }
-fn content(remote: Signal<bool>) -> AnyElement {
+
+fn picked(
+    result: Result<Option<std::path::PathBuf>, String>,
+    warn: impl FnOnce(&str),
+    scan: impl FnOnce(String),
+) {
+    match result {
+        Ok(Some(path)) => scan(path.to_string_lossy().into_owned()),
+        Ok(None) => {}
+        Err(reason) => warn(&reason),
+    }
+}
+
+fn content(remote: Signal<bool>, warn: impl Fn(&str) + Copy + 'static) -> AnyElement {
     let snap = clashlite::features::migration::snapshot();
     let rev = snap["revision"].as_u64().unwrap_or(0);
     let busy = snap["busy"].as_bool().unwrap_or(false) || clashlite::session::status().library.busy;
@@ -207,6 +220,11 @@ fn content(remote: Signal<bool>) -> AnyElement {
                 ui.confirm_apply.set(false);
             }
         });
+        let scan = move |path: String| {
+            src_sig.set(path.clone());
+            confirm_sig.set(false);
+            send(rev, "scan", json!({"path": path}));
+        };
         let mut imp = view()
             .flex_col()
             .gap_3()
@@ -219,22 +237,12 @@ fn content(remote: Signal<bool>) -> AnyElement {
                     .gap_2()
                     .child(primary_action(&tr("ui.pick_source"), !busy, move || {
                         run_dialog(async move {
-                            if let Ok(Some(path)) = file_dialog().open_file().await {
-                                let s = path.to_string_lossy().into_owned();
-                                src_sig.set(s.clone());
-                                confirm_sig.set(false);
-                                send(rev, "scan", json!({"path": s}));
-                            }
+                            picked(crate::ui::platform_io::open_file(None).await, warn, scan);
                         });
                     }))
                     .child(action(&tr("ui.pick_source_folder"), !busy, move || {
                         run_dialog(async move {
-                            if let Ok(Some(path)) = file_dialog().open_folder().await {
-                                let s = path.to_string_lossy().into_owned();
-                                src_sig.set(s.clone());
-                                confirm_sig.set(false);
-                                send(rev, "scan", json!({"path": s}));
-                            }
+                            picked(crate::ui::platform_io::open_folder(None).await, warn, scan);
                         });
                     }))
                     .child(dynamic(move || {
@@ -742,7 +750,7 @@ mod tests {
     use super::*;
     #[component]
     fn MigrationPreview() -> impl IntoElement {
-        panel()
+        panel(|_| {})
     }
     #[test]
     fn import_and_webdav_are_separate() {

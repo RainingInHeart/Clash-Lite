@@ -1,4 +1,4 @@
-use super::Page;
+use super::{Inputs, Page};
 use crate::ui::components::{TEXT_TITLE, action, divider, ink, modal_shell};
 use clashlite::i18n::t;
 use nsh_core::prelude::*;
@@ -16,28 +16,44 @@ pub(super) enum Tab {
     Migration,
 }
 
+// Respect pending edits when the modal closes or the user navigates back.
+pub(super) fn back(selected: Signal<Option<Tab>>) -> bool {
+    let Some(tab) = selected.get_untracked() else {
+        return false;
+    };
+    // Inner overlays consume Back first: the interface picker menu, then
+    // Enhance's own editor stack. Only then does Back close the dialog.
+    let consumed = (tab == Tab::Enhance && enhance::handle_escape())
+        || (tab == Tab::Network && network::handle_escape());
+    if !consumed {
+        selected.set(None);
+    }
+    true
+}
+
 pub(super) fn section(
     parent: Page,
-    page: Signal<Page>,
+    inputs: Inputs,
     selected: Signal<Option<Tab>>,
     native: impl Fn() -> AnyElement + 'static,
 ) -> AnyElement {
-    let _ = (parent, page);
     let modal = dynamic(move || {
         let Some(tab) = selected.get() else {
             return view().into_element();
         };
         let close = move || selected.set(None);
-        if tab == Tab::Enhance {
-            // Enhance v4 renders its own fixed header, scrolling body, fixed footer,
-            // and layered Escape handling without a duplicate outer modal chrome.
+        if matches!(tab, Tab::Enhance | Tab::Network) {
+            // These editors provide their own pinned header, footer and Escape handling.
+            let panel = if tab == Tab::Network {
+                network::panel(close)
+            } else {
+                enhance::panel(close)
+            };
             return nsh_core::element::modal()
                 .animation(nsh_core::ModalAnimation::None)
                 .close_on_escape(false)
                 .on_cancel(move || {
-                    if !enhance::handle_escape(close) {
-                        close();
-                    }
+                    back(selected);
                 })
                 .on_close(close)
                 .child(
@@ -53,12 +69,10 @@ pub(super) fn section(
                                 .bg(rgba(0x00000078))
                                 .test_id("modal-backdrop")
                                 .on_press(move || {
-                                    if !enhance::handle_escape(close) {
-                                        close();
-                                    }
+                                    back(selected);
                                 }),
                         )
-                        .child(enhance::panel(close)),
+                        .child(panel),
                 )
                 .into_element();
         }
@@ -71,8 +85,8 @@ pub(super) fn section(
         let body = match tab {
             Tab::Nodes => nodes::panel(),
             Tab::Enhance => view().into_element(),
-            Tab::Network => network::panel(),
-            Tab::Migration => migration::panel(),
+            Tab::Network => view().into_element(),
+            Tab::Migration => migration::panel(move |reason| inputs.notify_warn(reason)),
         };
         modal_shell(
             860.,

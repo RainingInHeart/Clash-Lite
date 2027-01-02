@@ -1,9 +1,44 @@
 use std::{
+    collections::VecDeque,
     ffi::c_int,
+    io::Read,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+
+const STDERR_TAIL_LIMIT: usize = 4096;
+
+#[derive(Clone, Default)]
+struct StderrTail(Arc<Mutex<VecDeque<u8>>>);
+
+impl StderrTail {
+    fn push(&self, chunk: &[u8]) {
+        let Ok(mut buf) = self.0.lock() else {
+            return;
+        };
+        if chunk.len() >= STDERR_TAIL_LIMIT {
+            buf.clear();
+            buf.extend(&chunk[chunk.len() - STDERR_TAIL_LIMIT..]);
+            return;
+        }
+        let overflow = (buf.len() + chunk.len()).saturating_sub(STDERR_TAIL_LIMIT);
+        if overflow > 0 {
+            buf.drain(..overflow);
+        }
+        buf.extend(chunk);
+    }
+
+    fn snapshot(&self) -> String {
+        let Ok(buf) = self.0.lock() else {
+            return String::new();
+        };
+        let bytes: Vec<u8> = buf.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
 
 // POSIX `kill(2)`. `pid_t` is `c_int` on every Unix target this app supports.
 unsafe extern "C" {
@@ -65,6 +100,7 @@ pub struct Process {
     pub(super) session: Option<std::sync::Mutex<super::macos_tun::EmbeddedSession>>,
     #[cfg(target_os = "macos")]
     pub(super) privileged: bool,
+    stderr_tail: Option<StderrTail>,
     _group: ProcessGroup,
     #[cfg(target_os = "linux")]
     _watchdog: Option<Watchdog>,
@@ -90,9 +126,42 @@ impl Process {
     pub fn spawn(cmd: &mut Command) -> Result<Self, &'static str> {
         Self::spawn_with_input(cmd, Stdio::null())
     }
+    pub fn spawn_with_stderr_tail(cmd: &mut Command) -> Result<Self, &'static str> {
+        Self::spawn_with_input_and_stderr_tail(cmd, Stdio::null())
+    }
     pub(super) fn spawn_with_input(cmd: &mut Command, input: Stdio) -> Result<Self, &'static str> {
+        Self::spawn_inner(cmd, input, false)
+    }
+    pub(super) fn spawn_with_input_and_stderr_tail(
+        cmd: &mut Command,
+        input: Stdio,
+    ) -> Result<Self, &'static str> {
+        Self::spawn_inner(cmd, input, true)
+    }
+    pub(crate) fn stderr_tail(&self) -> String {
+        self.stderr_tail
+            .as_ref()
+            .map_or_else(String::new, StderrTail::snapshot)
+    }
+    pub(crate) fn wait_brief_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    fn spawn_inner(
+        cmd: &mut Command,
+        input: Stdio,
+        capture_stderr: bool,
+    ) -> Result<Self, &'static str> {
         let fail = crate::i18n::t().platform.unix_start;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let parent = std::process::id();
             // SAFETY: only async-signal-safe, allocation-free syscalls in the child.
@@ -109,17 +178,40 @@ impl Process {
                 });
             }
         }
-        let child = cmd
+        let mut child = cmd
             .process_group(0)
             .stdin(input)
-            .stderr(Stdio::null())
+            .stderr(if capture_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .map_err(|err| super::spawn_error(err, fail))?;
+        let stderr_tail = if capture_stderr {
+            child.stderr.take().map(|mut err| {
+                let tail = StderrTail::default();
+                let writer = tail.clone();
+                super::spawn_compact("core-stderr", 64 * 1024, move || {
+                    let mut buf = [0u8; 512];
+                    while let Ok(n) = err.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        writer.push(&buf[..n]);
+                    }
+                });
+                tail
+            })
+        } else {
+            None
+        };
         // `process_group(0)` makes the child pid its group id; std itself
         // represents pgid as i32, so this conversion cannot truncate.
         let pgid = c_int::try_from(child.id()).map_err(|_| fail)?;
         Ok(Self {
             child,
+            stderr_tail,
             _group: ProcessGroup { pgid },
             #[cfg(target_os = "macos")]
             session: None,
@@ -206,7 +298,7 @@ pub fn primary(
         std::fs::remove_file(&path)?
     }
     let socket = UnixDatagram::bind(path)?;
-    std::thread::spawn(move || {
+    super::spawn_compact("primary-wake", 128 * 1024, move || {
         let _lock = lock;
         while socket.recv(&mut [0]).is_ok() {
             wake()
@@ -221,33 +313,38 @@ pub fn primary(
 /// unhinted metrics on GTK's automatic setting. CJK horizontals then land on half
 /// pixels and fade out (全 reads as 仝). Settings set here belong to this process
 /// only; a desktop that already set `gtk-font-rendering=manual` keeps its choice.
-#[cfg(target_os = "linux")]
 pub fn hint_ui_text() {
-    use gtk4::glib::prelude::ObjectExt;
-    if gtk4::init().is_err() {
-        return;
+    // GTK is only linked into desktop Linux UI builds; Android also reports
+    // target_os = "linux" but has no gtk4 dependency.
+    #[cfg(all(target_os = "linux", not(target_os = "android"), feature = "ui"))]
+    {
+        use gtk4::glib::prelude::ObjectExt;
+        if gtk4::init().is_err() {
+            return;
+        }
+        let Some(settings) = gtk4::Settings::default() else {
+            return;
+        };
+        let Some(spec) = settings.find_property("gtk-font-rendering") else {
+            return;
+        };
+        let manual =
+            gtk4::glib::EnumValue::from_value(&settings.property_value("gtk-font-rendering"))
+                .is_some_and(|(_, v)| v.nick() == "manual");
+        let Some(value) = gtk4::glib::EnumClass::with_type(spec.value_type())
+            .and_then(|class| class.to_value_by_nick("manual"))
+        else {
+            return;
+        };
+        if manual {
+            return;
+        }
+        settings.set_property_from_value("gtk-font-rendering", &value);
+        settings.set_property("gtk-xft-antialias", 1);
+        settings.set_property("gtk-xft-hinting", 1);
+        settings.set_property("gtk-xft-hintstyle", "hintslight");
+        settings.set_property("gtk-hint-font-metrics", true);
     }
-    let Some(settings) = gtk4::Settings::default() else {
-        return;
-    };
-    let Some(spec) = settings.find_property("gtk-font-rendering") else {
-        return;
-    };
-    let manual = gtk4::glib::EnumValue::from_value(&settings.property_value("gtk-font-rendering"))
-        .is_some_and(|(_, v)| v.nick() == "manual");
-    let Some(value) = gtk4::glib::EnumClass::with_type(spec.value_type())
-        .and_then(|class| class.to_value_by_nick("manual"))
-    else {
-        return;
-    };
-    if manual {
-        return;
-    }
-    settings.set_property_from_value("gtk-font-rendering", &value);
-    settings.set_property("gtk-xft-antialias", 1);
-    settings.set_property("gtk-xft-hinting", 1);
-    settings.set_property("gtk-xft-hintstyle", "hintslight");
-    settings.set_property("gtk-hint-font-metrics", true);
 }
 
 #[cfg(test)]
@@ -350,5 +447,27 @@ mod tests {
             poll(|| (!signal_group(pgid, 0) && !alive(descendant)).then_some(())).is_some(),
             "descendant {descendant} outlived Process::drop; group {pgid} still exists"
         );
+    }
+
+    #[test]
+    fn spawn_with_stderr_tail_captures_only_last_bytes() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "printf '%*s' 6000 '' | tr ' ' a >&2; printf 'FINAL-ERR\\n' >&2; exit 42",
+        ])
+        .stdout(Stdio::null());
+        let mut process = Process::spawn_with_stderr_tail(&mut cmd).unwrap();
+        let status = process
+            .wait_brief_exit(Duration::from_secs(2))
+            .expect("child must exit");
+        assert_eq!(status.code(), Some(42));
+        let tail = poll(|| {
+            let text = process.stderr_tail();
+            text.contains("FINAL-ERR").then_some(text)
+        })
+        .expect("stderr tail must capture trailing marker");
+        assert!(tail.len() <= STDERR_TAIL_LIMIT);
+        assert!(tail.trim_end().ends_with("FINAL-ERR"));
     }
 }

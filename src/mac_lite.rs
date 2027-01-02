@@ -8,6 +8,7 @@ use crate::preferences::Page;
 use crate::service::Message;
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     io::{BufRead, BufReader, Write},
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
@@ -101,11 +102,63 @@ pub fn initial_checks() -> bool {
     env_checks()
 }
 
+fn encode_line<T: serde::Serialize, R>(
+    value: &T,
+    f: impl FnOnce(&[u8]) -> R,
+) -> serde_json::Result<R> {
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BUF.with_borrow_mut(|buf| {
+        buf.clear();
+        let out = match serde_json::to_writer(&mut *buf, value) {
+            Ok(()) => {
+                buf.push(b'\n');
+                Ok(f(buf))
+            }
+            Err(err) => Err(err),
+        };
+        // Snapshots routinely cross 64 KiB on a busy profile. Shrinking on
+        // every such write forces the next one to grow the same buffer again.
+        if buf.capacity() > 1024 * 1024 {
+            buf.clear();
+            buf.shrink_to(16 * 1024);
+        }
+        out
+    })
+}
+
 fn write_line<T: serde::Serialize>(writer: &Writer, value: &T) -> std::io::Result<()> {
-    let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
-    serde_json::to_writer(&mut *stream, value).map_err(std::io::Error::other)?;
-    stream.write_all(b"\n")?;
-    stream.flush()
+    encode_line(value, |bytes| {
+        let mut stream = writer.lock().unwrap_or_else(|e| e.into_inner());
+        stream.write_all(bytes)?;
+        stream.flush()
+    })
+    .map_err(std::io::Error::other)?
+}
+
+const MALLOC_SPACE_EFFICIENT: &str = "MallocSpaceEfficient";
+pub(crate) const AGENT_MALLOC_MARKER: &str = "CLASH_LITE_AGENT_MALLOC";
+const AGENT_MAX_MAGAZINES_MARKER: &str = "CLASH_LITE_AGENT_MAX_MAGAZINES";
+
+/// Injects space-efficient libmalloc mode for the agent unless the user set
+/// it (including `0`); the marker records that this program injected it.
+fn inject_agent_malloc(command: &mut Command, inherited: Option<&OsStr>) {
+    if inherited.is_none() {
+        command
+            .env(MALLOC_SPACE_EFFICIENT, "1")
+            .env(AGENT_MALLOC_MARKER, "1");
+    }
+}
+
+/// Removes space-efficient mode and its marker only when the marker shows
+/// this program injected them, leaving any user-set value untouched.
+pub(crate) fn remove_injected_agent_malloc(command: &mut Command, marker: Option<&OsStr>) {
+    if marker == Some(OsStr::new("1")) {
+        command
+            .env_remove(MALLOC_SPACE_EFFICIENT)
+            .env_remove(AGENT_MALLOC_MARKER);
+    }
 }
 
 fn spawn_process(executable: PathBuf, dir: &Path, role: &str, page: Option<Page>, checks: bool) {
@@ -116,6 +169,36 @@ fn spawn_process(executable: PathBuf, dir: &Path, role: &str, page: Option<Page>
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if role == "agent" {
+        // Keep libmalloc to a single magazine in the low-concurrency tray agent
+        // so Apple Silicon 16 KiB pages are not fragmented across per-CPU caches.
+        // Override any inherited `MallocMaxMagazines=2` from the app bundle's
+        // `LSEnvironment` so the agent stays on a single magazine.
+        command
+            .env("MallocMaxMagazines", "1")
+            .env(AGENT_MAX_MAGAZINES_MARKER, "1");
+        inject_agent_malloc(
+            &mut command,
+            std::env::var_os(MALLOC_SPACE_EFFICIENT).as_deref(),
+        );
+    } else if role == "helper" {
+        remove_injected_agent_malloc(
+            &mut command,
+            std::env::var_os(AGENT_MALLOC_MARKER).as_deref(),
+        );
+        // The agent overrides the app bundle's two-magazine setting for
+        // itself. Restore two for the UI helper it launches, unless the value
+        // was set outside our agent marker.
+        if helper_needs_two_magazines(
+            std::env::var_os("MallocMaxMagazines").as_deref(),
+            std::env::var_os(AGENT_MAX_MAGAZINES_MARKER).as_deref(),
+        ) {
+            // Cap the UI helper to two libmalloc magazines so heap bursts return
+            // pages faster without stalling concurrent UI/IPC threads.
+            command.env("MallocMaxMagazines", "2");
+        }
+        command.env_remove(AGENT_MAX_MAGAZINES_MARKER);
+    }
     if let Some(page) = page
         && let Ok(value) = serde_json::to_value(page)
         && let Some(page) = value.as_str()
@@ -126,6 +209,10 @@ fn spawn_process(executable: PathBuf, dir: &Path, role: &str, page: Option<Page>
         command.env("CLASH_LITE_CHECKS", "1");
     }
     let _ = command.spawn();
+}
+
+fn helper_needs_two_magazines(inherited: Option<&OsStr>, agent_marker: Option<&OsStr>) -> bool {
+    inherited.is_none() || agent_marker == Some(OsStr::new("1"))
 }
 
 /// Returns the sibling standalone agent executable when packaged beside the UI binary.
@@ -190,7 +277,7 @@ pub fn start_agent_server(dir: PathBuf, tx: Sender<Message>) {
         Err(_) => return,
     };
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    std::thread::spawn(move || {
+    crate::platform::spawn_compact("agent-ipc-accept", 256 * 1024, move || {
         accept_in_threads(listener, move |stream| serve_connection(&dir, stream));
     });
 }
@@ -199,7 +286,7 @@ fn accept_in_threads(listener: UnixListener, handle: impl Fn(UnixStream) + Send 
     let handle = Arc::new(handle);
     for stream in listener.incoming().flatten() {
         let handle = Arc::clone(&handle);
-        std::thread::spawn(move || handle(stream));
+        crate::platform::spawn_compact("agent-ipc-read", 512 * 1024, move || handle(stream));
     }
 }
 
@@ -226,20 +313,30 @@ fn serve_connection(_dir: &Path, stream: UnixStream) {
     crate::session::poke();
 
     let write_stream = Arc::clone(&writer);
-    std::thread::spawn(move || {
+    crate::platform::spawn_compact("agent-ipc-write", 512 * 1024, move || {
         send_channels(&write_stream);
         remove_connection(id);
     });
 
-    let reader = BufReader::new(stream);
-    for line in reader.lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<ClientReq>(&line) else {
-            continue;
-        };
-        handle_client_message(req, &writer);
+        if let Ok(req) = serde_json::from_str::<ClientReq>(trimmed) {
+            handle_client_message(req, &writer);
+        }
+        if line.capacity() > 64 * 1024 {
+            line.clear();
+            line.shrink_to(16 * 1024);
+        }
     }
     remove_connection(id);
 }
@@ -446,7 +543,7 @@ fn handle_client_message(req: ClientReq, writer: &Writer) {
                 return;
             }
             let writer = Arc::clone(writer);
-            std::thread::spawn(move || {
+            crate::platform::spawn_compact("agent-ipc-reply", 256 * 1024, move || {
                 if let Ok(result) = response.recv_blocking() {
                     send_reply(&writer, id, &result);
                 }
@@ -461,7 +558,7 @@ fn handle_client_message(req: ClientReq, writer: &Writer) {
                 return;
             }
             let writer = Arc::clone(writer);
-            std::thread::spawn(move || {
+            crate::platform::spawn_compact("agent-ipc-reply", 256 * 1024, move || {
                 if let Ok(result) = response.recv_blocking() {
                     send_reply(&writer, id, &result);
                 }
@@ -476,7 +573,7 @@ fn handle_client_message(req: ClientReq, writer: &Writer) {
                 return;
             }
             let writer = Arc::clone(writer);
-            std::thread::spawn(move || {
+            crate::platform::spawn_compact("agent-ipc-reply", 256 * 1024, move || {
                 if let Ok(result) = response.recv_blocking() {
                     send_reply(&writer, id, &result);
                 }
@@ -502,7 +599,7 @@ fn handle_client_message(req: ClientReq, writer: &Writer) {
                 return;
             }
             let writer = Arc::clone(writer);
-            std::thread::spawn(move || {
+            crate::platform::spawn_compact("agent-ipc-reply", 256 * 1024, move || {
                 if let Ok(result) = response.recv_blocking() {
                     send_reply(&writer, id, &result);
                 }
@@ -561,11 +658,11 @@ fn client_write<T: serde::Serialize>(value: &T) {
     let Some(client) = CLIENT.get() else {
         return;
     };
-    let mut stream = client.lock().unwrap_or_else(|e| e.into_inner());
-    if serde_json::to_writer(&mut *stream, value).is_ok() {
-        let _ = stream.write_all(b"\n");
+    let _ = encode_line(value, |bytes| {
+        let mut stream = client.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = stream.write_all(bytes);
         let _ = stream.flush();
-    }
+    });
 }
 
 fn next_request() -> u64 {
@@ -761,13 +858,23 @@ pub fn connect(dir: &Path) -> Result<(), String> {
             Ok(stream) => {
                 let writer = stream.try_clone().map_err(|error| error.to_string())?;
                 let _ = CLIENT.set(Mutex::new(writer));
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stream);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if line.trim().is_empty() {
-                            continue;
+                crate::platform::spawn_compact("agent-ipc-client", 512 * 1024, move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
                         }
-                        handle_server_message(&line);
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            handle_server_message(trimmed);
+                        }
+                        if line.capacity() > 64 * 1024 {
+                            line.clear();
+                            line.shrink_to(16 * 1024);
+                        }
                     }
                     // The agent closed its side or exited: do not leave a zombie window.
                     crate::session::request_local_quit();
@@ -791,6 +898,73 @@ pub fn connect(dir: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    fn explicit_env<'a>(command: &'a Command, name: &str) -> Option<Option<&'a OsStr>> {
+        command
+            .get_envs()
+            .find(|(key, _)| *key == OsStr::new(name))
+            .map(|(_, value)| value)
+    }
+
+    #[test]
+    fn agent_malloc_injected_only_when_space_efficient_unset() {
+        for (inherited, injected) in [
+            (None, true),
+            (Some("0"), false),
+            (Some("1"), false),
+            (Some(""), false),
+        ] {
+            let mut command = Command::new("agent");
+            inject_agent_malloc(&mut command, inherited.map(OsStr::new));
+            let expected = injected.then_some(Some(OsStr::new("1")));
+            assert_eq!(
+                explicit_env(&command, MALLOC_SPACE_EFFICIENT),
+                expected,
+                "inherited={inherited:?}"
+            );
+            assert_eq!(
+                explicit_env(&command, AGENT_MALLOC_MARKER),
+                expected,
+                "inherited={inherited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn injected_agent_malloc_removed_for_helper_only_when_marked() {
+        for (marker, removed) in [(Some("1"), true), (Some("0"), false), (None, false)] {
+            let mut command = Command::new("helper");
+            remove_injected_agent_malloc(&mut command, marker.map(OsStr::new));
+            let expected = removed.then_some(None);
+            assert_eq!(
+                explicit_env(&command, MALLOC_SPACE_EFFICIENT),
+                expected,
+                "marker={marker:?}"
+            );
+            assert_eq!(
+                explicit_env(&command, AGENT_MALLOC_MARKER),
+                expected,
+                "marker={marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_restores_two_magazines_after_the_agent_override() {
+        for (inherited, marker, expected) in [
+            (Some("1"), Some("1"), true),
+            (Some("1"), None, false),
+            (Some("3"), Some("1"), true),
+            (None, None, true),
+            (Some("2"), None, false),
+        ] {
+            assert_eq!(
+                helper_needs_two_magazines(inherited.map(OsStr::new), marker.map(OsStr::new)),
+                expected,
+                "inherited={inherited:?} marker={marker:?}"
+            );
+        }
+    }
 
     #[test]
     fn accepts_second_client_while_first_is_open() {

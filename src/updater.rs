@@ -2,11 +2,12 @@
 use crate::i18n::t;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_os = "android"))]
+use std::process::Stdio;
 use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -16,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const API: &str = "https://api.github.com/repos/RainingInHeart/Clash-Lite/releases/latest";
+const API: &str = "https://api.github.com/repos/ClashLite/Clash-Lite/releases/latest";
 const DISCARD: u8 = 1;
 const EXIT: u8 = 2;
 // Failures the transfer logic matches on are fixed codes; describe() words them.
@@ -25,10 +26,13 @@ const RANGE: &str = "range";
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 const CHECK_EVERY: Duration = Duration::from_secs(3 * 3600);
 const RETRY_AFTER: Duration = Duration::from_secs(600);
-const BETA_API: &str = "https://api.github.com/repos/RainingInHeart/Clash-Lite/releases?per_page=8";
-const LATEST_PAGE: &str = "https://github.com/RainingInHeart/Clash-Lite/releases/latest";
-// This fork publishes no website manifest: left empty, every check asks GitHub directly.
-const MANIFEST: &str = "";
+const RELEASES_API: &str = "https://api.github.com/repos/ClashLite/Clash-Lite/releases?per_page=8";
+const RELEASES_PER_PAGE: usize = 8;
+const MAX_RELEASE_PAGES: usize = 4;
+#[cfg(not(target_os = "android"))]
+const LATEST_PAGE: &str = "https://github.com/ClashLite/Clash-Lite/releases/latest";
+// Published with the website. GitHub stays the fallback whenever it is missing or has no match.
+const MANIFEST: &str = "https://clashlite.github.io/ClashLite-web/update.json";
 const IO: &str = "io";
 const NETWORK: &str = "network";
 const BAD_FILE: &str = "bad-file";
@@ -50,10 +54,17 @@ fn describe(e: &'static str) -> String {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Action {
     Check,
+    /// Android entered the foreground, possibly with an already running service.
+    Foreground,
     Download,
     Cancel,
     Open,
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android"
+    ))]
     Install,
     Dismiss,
     Details,
@@ -104,10 +115,13 @@ enum Format {
     Deb,
     Rpm,
     AppImage,
+    Apk,
 }
 impl Format {
     fn of(name: &str) -> Self {
-        if name.ends_with(".exe") {
+        if name.ends_with(".apk") {
+            Self::Apk
+        } else if name.ends_with(".exe") {
             Self::Exe
         } else if name.ends_with(".dmg") {
             Self::Dmg
@@ -141,9 +155,75 @@ struct Asset {
     digest: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct AndroidBuild<'a> {
+    abi: &'a str,
+    code: u32,
+}
+
+impl AndroidBuild<'_> {
+    /// An APK may return from a preview to a lower stable version name, but
+    /// Android still requires a higher versionCode. Never infer it from a tag.
+    fn can_install(self, current: &Version, next: &Version, beta: bool, code: Option<u32>) -> bool {
+        let from_preview = is_preview_version(current);
+        let to_preview = is_preview_version(next);
+        if self.code == 0 || (!beta && to_preview) {
+            return false;
+        }
+        match code {
+            Some(value) if value <= self.code || value > 2_100_000_000 => return false,
+            // Old release feeds have no code. Only allow ordinary same-track updates.
+            None if from_preview != to_preview => return false,
+            _ => {}
+        }
+        (!beta && from_preview && !to_preview) || cmp_version(next, current).is_gt()
+    }
+}
+
+impl Release {
+    // The release job emits this marker before the changelog. No APK download
+    // is needed for the background check when Pages is unavailable.
+    fn android_code(&self) -> Option<u32> {
+        let mut markers = self
+            .body
+            .as_deref()?
+            .lines()
+            .map(str::trim)
+            .filter_map(|line| line.strip_prefix("<!-- clashlite-android-version-code:"));
+        let code = markers
+            .next()?
+            .strip_suffix("-->")
+            .and_then(|n| n.trim().parse().ok());
+        Some(if markers.next().is_some() {
+            0
+        } else {
+            code.unwrap_or(0)
+        })
+    }
+}
+
+fn android_abi(arch: &str) -> Option<&'static str> {
+    match arch {
+        "aarch64" => Some("arm64-v8a"),
+        "arm" => Some("armeabi-v7a"),
+        "x86_64" => Some("x86_64"),
+        _ => None,
+    }
+}
+
+fn android_filename(version: &str, abi: &str) -> String {
+    format!("ClashLite-{version}-android-{abi}.apk")
+}
+
 fn filename(version: &str, installer: bool) -> Result<String> {
-    // GitHub stores assets with `+` rewritten to `.`, so 0.6.1+ui.1 ships as 0.6.1.ui.1.
-    let version = version.replace('+', ".");
+    if cfg!(target_os = "android") {
+        let abi = android_abi(std::env::consts::ARCH).ok_or(t().updater.arch)?;
+        return if installer {
+            Ok(android_filename(version, abi))
+        } else {
+            Err(t().updater.arch)
+        };
+    }
     let arch = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -195,8 +275,68 @@ fn note_text(line: &str) -> String {
     line.replace("**", "")
 }
 
+// These tokens identify sections of the release feed independently of the UI locale.
+fn note_scope_matches(scope: &str, platform: &str) -> Option<bool> {
+    match scope {
+        "全平台" => Some(true), // l10n: data
+        "桌面端" => Some(matches!(platform, "windows" | "macos" | "linux")), // l10n: data
+        _ => {
+            let mut visible = false;
+            for name in scope.split(['、', '，', ',', '+']) {
+                let os = name.trim().to_ascii_lowercase();
+                if !matches!(os.as_str(), "android" | "macos" | "linux" | "windows") {
+                    return None;
+                }
+                visible |= os == platform;
+            }
+            Some(visible)
+        }
+    }
+}
+
+fn note_section<'a>(line: &'a str, platform: &str) -> Option<(bool, &'a str)> {
+    let heading = line.strip_prefix("### ");
+    let content = heading.unwrap_or(line).trim_start();
+    if let Some((name, tail)) = content.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        let text = tail.trim_start().strip_prefix([':', '：'])?.trim();
+        return Some((
+            note_scope_matches(name.trim(), platform).unwrap_or(false),
+            text,
+        ));
+    }
+    Some((note_scope_matches(heading?.trim(), platform)?, ""))
+}
+
+// A list may share a line. A period followed by another digit belongs to a version number.
+fn starts_note_number(line: &str) -> bool {
+    let digits = line.bytes().take(4).take_while(u8::is_ascii_digit).count();
+    (1..=3).contains(&digits)
+        && !line.starts_with('0')
+        && line[digits..]
+            .strip_prefix('.')
+            .is_some_and(|tail| !tail.is_empty() && !tail.as_bytes()[0].is_ascii_digit())
+}
+
+fn compact_notes(mut line: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if line.is_empty() {
+            return None;
+        }
+        if starts_note_number(line) {
+            for (pos, _) in line.match_indices([' ', '\t']) {
+                if starts_note_number(&line[pos + 1..]) {
+                    let item = line[..pos].trim_end();
+                    line = &line[pos + 1..];
+                    return Some(item);
+                }
+            }
+        }
+        Some(std::mem::take(&mut line))
+    })
+}
+
 // Show just the changelog from our release template, never render remote HTML.
-fn changelog(body: &str) -> String {
+fn platform_changelog(body: &str, platform: &str) -> String {
     let heading = |line: &str| {
         matches!(
             line.trim_matches('#').trim().to_ascii_lowercase().as_str(),
@@ -205,23 +345,42 @@ fn changelog(body: &str) -> String {
     };
     let start = body.lines().position(|l| heading(l.trim()));
     let mut notes = String::new();
-    for line in body.lines().skip(start.map_or(0, |i| i + 1)) {
+    let mut visible = true;
+    let mut grouped = false;
+    let mut number = 0usize;
+    'lines: for line in body.lines().skip(start.map_or(0, |i| i + 1)) {
         let line = line.trim();
         if start.is_some() && (line.starts_with("## ") || line.starts_with("# ")) {
             break;
         }
-        if line.is_empty() || line.starts_with('|') || line.starts_with("<!--") {
+        let line = if let Some((show, tail)) = note_section(line, platform) {
+            visible = show;
+            grouped = true;
+            tail
+        } else {
+            line
+        };
+        if !visible || line.is_empty() || line.starts_with('|') || line.starts_with("<!--") {
             continue;
         }
         let line = line.trim_start_matches('#').trim();
-        let text = note_text(line);
-        if !notes.is_empty() {
-            notes.push('\n');
-        }
-        notes.extend(text.chars().filter(|c| !c.is_control()).take(512));
-        if notes.len() >= 16384 {
-            notes.push('…');
-            break;
+        for item in compact_notes(line) {
+            let mut text = note_text(item);
+            // Mirror platform_notes in scripts/changelog.py after hiding section headings.
+            if starts_note_number(item) {
+                number += 1;
+                if grouped && let Some(dot) = text.find('.') {
+                    text.replace_range(..dot, &number.to_string());
+                }
+            }
+            if !notes.is_empty() {
+                notes.push('\n');
+            }
+            notes.extend(text.chars().filter(|c| !c.is_control()).take(512));
+            if notes.len() >= 16384 {
+                notes.push('…');
+                break 'lines;
+            }
         }
     }
     if notes.is_empty() {
@@ -232,7 +391,16 @@ fn changelog(body: &str) -> String {
 }
 
 fn is_preview_version(version: &Version) -> bool {
-    !version.pre.is_empty() && version.pre.as_str() != "fix"
+    preview_suffix(version.pre.as_str())
+}
+
+fn preview_suffix(pre: &str) -> bool {
+    !matches!(pre, "" | "fix")
+}
+
+/// The selected channel is a preference, not the identity of the installed APK.
+pub fn is_preview_build() -> bool {
+    preview_suffix(env!("CARGO_PKG_VERSION_PRE"))
 }
 
 fn release_rank(version: &Version) -> Option<(u8, u64)> {
@@ -254,21 +422,14 @@ fn release_rank(version: &Version) -> Option<(u8, u64)> {
     }
 }
 
-/// The N of `X.Y.Z+ui.N`: this fork's interface revision of one upstream release.
-fn ui_revision(version: &Version) -> Option<u64> {
-    version.build.as_str().strip_prefix("ui.")?.parse().ok()
-}
-
 /// A `-fix` build follows the stable release with the same core version, which
-/// semver precedence alone would order before it. Interface revisions of one
-/// release differ only in build metadata, which precedence ignores.
+/// semver precedence alone would order before it.
 fn cmp_version(a: &Version, b: &Version) -> std::cmp::Ordering {
-    let release = if let (Some((ra, na)), Some((rb, nb))) = (release_rank(a), release_rank(b)) {
+    if let (Some((ra, na)), Some((rb, nb))) = (release_rank(a), release_rank(b)) {
         (a.major, a.minor, a.patch, ra, na).cmp(&(b.major, b.minor, b.patch, rb, nb))
     } else {
         a.cmp_precedence(b)
-    };
-    release.then_with(|| ui_revision(a).cmp(&ui_revision(b)))
+    }
 }
 
 fn select(body: &[u8], current: &str) -> Result<State> {
@@ -284,21 +445,29 @@ fn select(body: &[u8], current: &str) -> Result<State> {
     if cmp_version(&version, &parse(current)?) != std::cmp::Ordering::Greater {
         return Ok(State::Current);
     }
-    package_from(release, version.to_string())
+    package_from(release, version.to_string(), None)
 }
 
-fn package_from(release: Release, version: String) -> Result<State> {
-    let native = filename(&version, true).ok();
-    let zip = filename(&version, false).ok();
-    let installer = native
-        .as_ref()
-        .is_some_and(|name| release.assets.iter().any(|a| &a.name == name));
-    let name = if installer { native } else { zip }.ok_or(t().updater.arch)?;
+fn package_from(release: Release, version: String, android: Option<&str>) -> Result<State> {
+    let name = if let Some(abi) = android {
+        android_filename(&version, abi)
+    } else {
+        let native = filename(&version, true).ok();
+        match native.filter(|n| release.assets.iter().any(|a| &a.name == n)) {
+            Some(name) => name,
+            None => filename(&version, false)?,
+        }
+    };
     let Some(asset) = release.assets.into_iter().find(|a| a.name == name) else {
         return Ok(State::Missing(version));
     };
     let tag = release.tag_name;
-    let notes = changelog(release.body.as_deref().unwrap_or_default());
+    let platform = if android.is_some() {
+        "android"
+    } else {
+        std::env::consts::OS
+    };
+    let notes = platform_changelog(release.body.as_deref().unwrap_or_default(), platform);
     let format = Format::of(&asset.name);
     let sha256 = asset
         .digest
@@ -323,7 +492,11 @@ fn package_from(release: Release, version: String) -> Result<State> {
 #[derive(Deserialize)]
 struct ManifestEntry {
     platform: String,
+    #[serde(default)]
+    abis: Vec<String>,
     version: String,
+    #[serde(default)]
+    version_code: Option<u32>,
     url: String,
     sha256: String,
     size: u64,
@@ -335,14 +508,26 @@ struct ManifestEntry {
 
 /// Reads the website manifest. `None` means it says nothing about this machine, so ask GitHub.
 /// An entry counts only if its URL is the exact release file this build would download.
-fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> Option<State> {
+fn select_manifest(
+    body: &[u8],
+    current: &str,
+    beta: bool,
+    repository: &str,
+    android: Option<AndroidBuild<'_>>,
+) -> Option<State> {
+    let platform = if android.is_some() {
+        "android"
+    } else {
+        std::env::consts::OS
+    };
     let entries: Vec<ManifestEntry> = serde_json::from_slice(body).ok()?;
     let current = Version::parse(current).ok()?;
     let channel = if beta { "beta" } else { "stable" };
     let mut known = false;
     let mut best: Option<(Version, bool, ManifestEntry)> = None;
     for entry in entries {
-        if entry.platform != std::env::consts::OS
+        if entry.platform != platform
+            || android.is_some_and(|app| !entry.abis.iter().any(|a| a == app.abi))
             || !entry.version_channel.iter().any(|c| c == channel)
         {
             continue;
@@ -354,8 +539,13 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
             continue;
         }
         let normalized = version.to_string();
-        let url = |installer| {
-            filename(&normalized, installer).ok().map(|name| {
+        let url = |installer: bool| {
+            let name = if let Some(app) = android {
+                installer.then(|| android_filename(&normalized, app.abi))
+            } else {
+                filename(&normalized, installer).ok()
+            };
+            name.map(|name| {
                 format!(
                     "{}/releases/download/v{normalized}/{name}",
                     repository.trim_end_matches('/')
@@ -373,7 +563,11 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
             continue;
         }
         known = true;
-        if cmp_version(&version, &current) != std::cmp::Ordering::Greater {
+        let eligible = match android {
+            Some(app) => app.can_install(&current, &version, beta, entry.version_code),
+            None => cmp_version(&version, &current).is_gt(),
+        };
+        if !eligible {
             continue;
         }
         let better = best.as_ref().is_none_or(|(v, n, _)| {
@@ -393,7 +587,7 @@ fn select_manifest(body: &[u8], current: &str, beta: bool, repository: &str) -> 
     Some(State::Available(Package {
         tag: format!("v{version}"),
         version: version.to_string(),
-        notes: changelog(entry.notes.as_deref().unwrap_or_default()),
+        notes: platform_changelog(entry.notes.as_deref().unwrap_or_default(), platform),
         installer: format.launches(),
         size: entry.size,
         sha256: entry.sha256.to_ascii_lowercase(),
@@ -405,6 +599,7 @@ fn list_candidate<'a>(
     releases: &'a [Release],
     current: &Version,
     beta: bool,
+    android: Option<AndroidBuild<'_>>,
 ) -> Option<(&'a Release, Version)> {
     releases
         .iter()
@@ -412,7 +607,7 @@ fn list_candidate<'a>(
             if r.draft || (!beta && r.prerelease) {
                 return None;
             }
-            let tag = if cfg!(target_os = "macos") && beta && r.prerelease {
+            let tag = if android.is_none() && cfg!(target_os = "macos") && beta && r.prerelease {
                 r.tag_name
                     .strip_prefix("mac-")
                     .filter(|tag| tag.starts_with('v'))
@@ -421,14 +616,28 @@ fn list_candidate<'a>(
                 &r.tag_name
             };
             let v = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
-            if cmp_version(&v, current) != std::cmp::Ordering::Greater
-                || (!beta && is_preview_version(&v))
-            {
+            if !beta && is_preview_version(&v) {
+                return None;
+            }
+            // A newer desktop-only release or a different ABI must not mask an APK.
+            if let Some(app) = android {
+                let name = android_filename(&v.to_string(), app.abi);
+                if r.tag_name != format!("v{v}") || !r.assets.iter().any(|a| a.name == name) {
+                    return None;
+                }
+            } else if cmp_version(&v, current) != std::cmp::Ordering::Greater {
                 return None;
             }
             Some((r, v))
         })
         .max_by(|(ra, va), (rb, vb)| {
+            if let Some(app) = android {
+                // A higher preview name can refer to an older, un-installable APK.
+                return app
+                    .can_install(current, va, beta, ra.android_code())
+                    .cmp(&app.can_install(current, vb, beta, rb.android_code()))
+                    .then_with(|| cmp_version(va, vb));
+            }
             // Desktop-only releases can precede an experimental Mac build in the same feed.
             let compatible = |r: &Release, v: &Version| {
                 !cfg!(target_os = "macos")
@@ -443,17 +652,35 @@ fn list_candidate<'a>(
         })
 }
 
-/// Beta uses the newest pre-release that is newer than the running build.
-/// Otherwise it uses the newest stable release, same as the stable channel.
-fn select_list(body: &[u8], current: &str, beta: bool) -> Result<State> {
+/// A full page with no matching Android build needs another request. Once a
+/// matching build is found, even the installed version ends the search.
+fn select_page(
+    body: &[u8],
+    current: &str,
+    beta: bool,
+    android: Option<AndroidBuild<'_>>,
+) -> Result<Option<State>> {
     let releases: Vec<Release> =
         serde_json::from_slice(body).map_err(|_| t().updater.invalid_release)?;
     let current = Version::parse(current).map_err(|_| t().updater.invalid_version)?;
-    match list_candidate(&releases, &current, beta) {
-        Some((release, version)) => package_from(release.clone(), version.to_string()),
-        None if releases.iter().any(|r| !r.draft) => Ok(State::Current),
-        None => Ok(State::Empty),
-    }
+    let state = match list_candidate(&releases, &current, beta, android) {
+        Some((release, version))
+            if android.is_some_and(|app| {
+                !app.can_install(&current, &version, beta, release.android_code())
+            }) =>
+        {
+            State::Current
+        }
+        Some((release, version)) => package_from(
+            release.clone(),
+            version.to_string(),
+            android.map(|app| app.abi),
+        )?,
+        None if android.is_some() && releases.len() == RELEASES_PER_PAGE => return Ok(None),
+        None if android.is_none() && releases.iter().any(|r| !r.draft) => State::Current,
+        None => State::Empty,
+    };
+    Ok(Some(state))
 }
 
 struct Meter {
@@ -475,9 +702,30 @@ impl Meter {
     }
 }
 
+/// Cold Android job. No service, user profile, proxy or download is started.
+#[cfg(target_os = "android")]
+pub fn background_version(cache: &Path, beta: bool) -> Option<String> {
+    if !crate::IS_RELEASE {
+        return None;
+    }
+    let worker = Worker::official(
+        None,
+        beta,
+        Default::default(),
+        mpsc::channel().0,
+        Arc::new(AtomicU8::new(0)),
+    );
+    worker.android?;
+    match worker.query(cache, worker.github_api()).ok()? {
+        State::Available(package) => Some(package.version),
+        _ => None,
+    }
+}
+
 struct Worker {
     port: Option<u16>,
     beta: bool,
+    android: Option<AndroidBuild<'static>>,
     mirror: crate::preferences::UpdateMirror,
     manifest: String,
     repository: String,
@@ -485,6 +733,191 @@ struct Worker {
     cancel: Arc<AtomicU8>,
 }
 impl Worker {
+    fn official(
+        port: Option<u16>,
+        beta: bool,
+        mirror: crate::preferences::UpdateMirror,
+        events: mpsc::Sender<State>,
+        cancel: Arc<AtomicU8>,
+    ) -> Self {
+        Self {
+            port,
+            beta,
+            mirror,
+            manifest: MANIFEST.into(),
+            repository: env!("CARGO_PKG_REPOSITORY").into(),
+            android: if cfg!(target_os = "android") {
+                android_abi(std::env::consts::ARCH).map(|abi| AndroidBuild {
+                    abi,
+                    code: option_env!("CLASHLITE_ANDROID_VERSION_CODE")
+                        .and_then(|raw| raw.parse().ok())
+                        .unwrap_or_default(),
+                })
+            } else {
+                None
+            },
+            events,
+            cancel,
+        }
+    }
+
+    fn uses_release_list(&self) -> bool {
+        self.beta || self.android.is_some()
+    }
+
+    fn github_api(&self) -> &'static str {
+        if self.uses_release_list() {
+            RELEASES_API
+        } else {
+            API
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn fetch(
+        &self,
+        url: &str,
+        path: &Path,
+        package: Option<&Package>,
+        retries: u8,
+        _range_supported: bool,
+    ) -> Result<u16> {
+        self.fetch_mobile(url, path, package, retries)
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn fetch_mobile(
+        &self,
+        url: &str,
+        path: &Path,
+        package: Option<&Package>,
+        retries: u8,
+    ) -> Result<u16> {
+        use std::io::Write;
+        let limit = package.map_or(1024 * 1024, |p| p.size);
+        let offset = if package.is_some() {
+            path.metadata().map_or(0, |m| m.len())
+        } else {
+            0
+        };
+        if self.cancel.load(Ordering::Relaxed) != 0 {
+            return Err(t().updater.cancelled);
+        }
+        let local = cfg!(test) && url.starts_with("http://127.0.0.1:");
+        let proxy = self
+            .port
+            .map(|port| ureq::Proxy::new(&format!("http://127.0.0.1:{port}")))
+            .transpose()
+            .map_err(|_| NETWORK)?;
+        let agent = ureq::Agent::config_builder()
+            .proxy(proxy)
+            .https_only(!local)
+            .http_status_as_error(false)
+            .max_redirects(5)
+            .timeout_global(Some(Duration::from_secs(if package.is_some() {
+                600
+            } else {
+                25
+            })))
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_recv_body(Some(Duration::from_secs(15)))
+            .build()
+            .new_agent();
+        let mut req = agent
+            .get(url)
+            .header(
+                "User-Agent",
+                concat!("Clash-Lite/", env!("CARGO_PKG_VERSION")),
+            )
+            .header("Accept-Encoding", "identity");
+        if offset > 0 {
+            req = req.header("Range", format!("bytes={offset}-"));
+        }
+        let mut response = req.call().map_err(|_| NETWORK)?;
+        let status = response.status().as_u16();
+        if offset > 0 {
+            if matches!(status, 200 | 416) {
+                return Err(RANGE);
+            }
+            if status != 206 {
+                return Ok(status);
+            }
+            let expected = format!("bytes {offset}-{}/{}", limit - 1, limit);
+            if response
+                .headers()
+                .get("Content-Range")
+                .and_then(|h| h.to_str().ok())
+                != Some(&expected)
+            {
+                return Err(RANGE);
+            }
+        } else if status != 200 {
+            return Ok(status);
+        }
+        if response
+            .headers()
+            .get("Content-Length")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .is_some_and(|size| size > limit.saturating_sub(offset))
+        {
+            return Err(BAD_FILE);
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(offset > 0)
+            .truncate(offset == 0)
+            .open(path)
+            .map_err(|_| IO)?;
+        let mut meter = Meter {
+            at: Instant::now(),
+            baseline: offset,
+            speed: None,
+        };
+        let mut last = Instant::now();
+        let mut bytes = offset;
+        let mut block = [0; 32768];
+        let mut reader = response.body_mut().as_reader();
+        loop {
+            if self.cancel.load(Ordering::Relaxed) != 0 {
+                return Err(t().updater.cancelled);
+            }
+            let n = reader.read(&mut block).map_err(|_| {
+                if package.is_some() {
+                    INTERRUPTED
+                } else {
+                    NETWORK
+                }
+            })?;
+            if n == 0 {
+                break;
+            }
+            bytes += n as u64;
+            if bytes > limit {
+                return Err(BAD_FILE);
+            }
+            file.write_all(&block[..n]).map_err(|_| IO)?;
+            if let Some(p) = package
+                && (last.elapsed() >= Duration::from_millis(150) || bytes == limit)
+            {
+                last = Instant::now();
+                let _ = self.events.send(State::Downloading {
+                    received: bytes,
+                    speed: meter.sample(last, bytes),
+                    retries,
+                    port: self.port,
+                    package: p.clone(),
+                });
+            }
+        }
+        if package.is_some() && bytes != limit {
+            return Err(INTERRUPTED);
+        }
+        Ok(status)
+    }
+
+    #[cfg(not(target_os = "android"))]
     // Curl writes directly to a private staging file. Only the HTTP status
     // goes into the pipe, so polling cannot deadlock on a full stdout buffer.
     fn fetch(
@@ -634,6 +1067,7 @@ impl Worker {
             .ok_or(NETWORK)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn curl(&self) -> Result<std::process::Command> {
         let mut cmd = crate::subscriptions::curl()?;
         cmd.arg("-q");
@@ -661,6 +1095,7 @@ impl Worker {
         Ok(cmd)
     }
 
+    #[cfg(not(target_os = "android"))]
     fn effective_url(&self, url: &str) -> Result<String> {
         let output = self
             .curl()?
@@ -682,6 +1117,7 @@ impl Worker {
         }
     }
 
+    #[cfg(not(target_os = "android"))]
     fn content_length(&self, url: &str) -> Result<u64> {
         let output = self
             .curl()?
@@ -705,22 +1141,16 @@ impl Worker {
             .ok_or(NETWORK)
     }
 
-    /// The `+` of an interface revision has to be escaped in the path.
-    fn release_url(&self, tag: &str, file: &str) -> String {
-        format!(
-            "{}/releases/download/{}/{file}",
-            self.repository.trim_end_matches('/'),
-            tag.replace('+', "%2B")
-        )
-    }
-
     /// GitHub's API sometimes omits digests or answers 403. SHA256SUMS.txt is the same list the release publishes.
     fn checksums(
         &self,
         dir: &Path,
         tag: &str,
     ) -> Option<std::collections::BTreeMap<String, String>> {
-        let url = self.release_url(tag, "SHA256SUMS.txt");
+        let url = format!(
+            "{}/releases/download/{tag}/SHA256SUMS.txt",
+            self.repository.trim_end_matches('/')
+        );
         let tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
         if self.fetch(&url, tmp.path(), None, 0, false).ok()? != 200 {
             return None;
@@ -752,7 +1182,8 @@ impl Worker {
             let Ok(current) = Version::parse(env!("CARGO_PKG_VERSION")) else {
                 return body.to_vec();
             };
-            let Some((release, _)) = list_candidate(&releases, &current, self.beta) else {
+            let Some((release, _)) = list_candidate(&releases, &current, self.beta, self.android)
+            else {
                 return body.to_vec();
             };
             release.tag_name.clone()
@@ -795,6 +1226,7 @@ impl Worker {
         serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
     }
 
+    #[cfg(not(target_os = "android"))]
     fn fallback(&self, dir: &Path) -> Result<Option<State>> {
         let page = match self.effective_url(LATEST_PAGE) {
             Ok(page) => page,
@@ -803,7 +1235,7 @@ impl Worker {
         let Some(tag) = page
             .split("/tag/")
             .nth(1)
-            .map(|s| s.trim_end_matches('/').replace("%2B", "+"))
+            .map(|s| s.trim_end_matches('/').to_owned())
         else {
             return Ok(None);
         };
@@ -819,7 +1251,10 @@ impl Worker {
         let Some(name) = name else {
             return Ok(None);
         };
-        let url = self.release_url(&tag, &name);
+        let url = format!(
+            "{}/releases/download/{tag}/{name}",
+            self.repository.trim_end_matches('/')
+        );
         let Ok(size) = self.content_length(&url) else {
             return Ok(None);
         };
@@ -852,19 +1287,31 @@ impl Worker {
             env!("CARGO_PKG_VERSION"),
             self.beta,
             &self.repository,
+            self.android,
         )
     }
 
     fn check(&self, dir: &Path, api: &str) -> Result<State> {
+        self.resume(dir, self.query(dir, api)?)
+    }
+
+    // Scheduled metadata checks must never touch a partial or verified installer.
+    fn query(&self, dir: &Path, api: &str) -> Result<State> {
         let manifest = self.read_manifest(dir);
         if let Some(state) = &manifest
             && !matches!(state, State::Current)
         {
-            return self.resume(dir, state.clone());
+            return Ok(state.clone());
         }
         // When the website manifest reports no newer version, verify against
         // GitHub so a stale manifest never hides a newly published release.
         match self.check_github(dir, api) {
+            // The newest desktop releases can all lack APKs for this ABI.
+            Ok(State::Empty)
+                if self.android.is_some() && matches!(manifest, Some(State::Current)) =>
+            {
+                Ok(State::Current)
+            }
             Ok(state) => Ok(state),
             Err(err) if err == t().updater.cancelled => Err(err),
             Err(_) if matches!(manifest, Some(State::Current)) => Ok(State::Current),
@@ -873,6 +1320,17 @@ impl Worker {
     }
 
     fn check_github(&self, dir: &Path, api: &str) -> Result<State> {
+        let mut url = api.to_owned();
+        for page in 1..=MAX_RELEASE_PAGES {
+            if let Some(state) = self.github_page(dir, &url)? {
+                return Ok(state);
+            }
+            url = format!("{api}&page={}", page + 1);
+        }
+        Ok(State::Empty)
+    }
+
+    fn github_page(&self, dir: &Path, api: &str) -> Result<Option<State>> {
         let tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| IO)?;
         let mut response = self.fetch(api, tmp.path(), None, 0, false);
         // Retry transient transport and server failures once on the same route.
@@ -883,25 +1341,28 @@ impl Worker {
             response = self.fetch(api, tmp.path(), None, 0, false);
         }
         match response? {
-            404 => Ok(State::Empty),
-            403 | 429 if api == API => self.fallback(dir)?.ok_or(t().updater.rate_limited),
+            404 => Ok(Some(State::Empty)),
+            #[cfg(not(target_os = "android"))]
+            403 | 429 if api == API => self
+                .fallback(dir)?
+                .map(Some)
+                .ok_or(t().updater.rate_limited),
             403 | 429 => Err(t().updater.rate_limited),
             200 => {
                 let raw = fs::read(tmp.path()).map_err(|_| IO)?;
                 let interpret = |body: &[u8]| {
-                    if self.beta {
-                        select_list(body, env!("CARGO_PKG_VERSION"), true)
+                    if self.uses_release_list() {
+                        select_page(body, env!("CARGO_PKG_VERSION"), self.beta, self.android)
                     } else {
-                        select(body, env!("CARGO_PKG_VERSION"))
+                        select(body, env!("CARGO_PKG_VERSION")).map(Some)
                     }
                 };
-                let state = match interpret(&raw) {
+                match interpret(&raw) {
                     Err(e) if e == t().updater.missing_sha => {
-                        interpret(&self.with_checksums(dir, &raw))?
+                        interpret(&self.with_checksums(dir, &raw))
                     }
-                    other => other?,
-                };
-                self.resume(dir, state)
+                    other => other,
+                }
             }
             _ => Err(NETWORK),
         }
@@ -910,6 +1371,8 @@ impl Worker {
     fn resume(&self, dir: &Path, state: State) -> Result<State> {
         if let State::Available(p) = &state {
             if verified(&p.path(dir)?, p) {
+                #[cfg(target_os = "android")]
+                p.verify_android(false)?;
                 return Ok(State::Ready(p.clone()));
             }
             // Only an earlier explicit download creates this exact identity.
@@ -921,7 +1384,13 @@ impl Worker {
     }
 
     fn download(&self, dir: &Path, p: &Package) -> Result<State> {
-        let direct = self.release_url(&p.tag, &filename(&p.version, p.installer)?);
+        let base = self.repository.trim_end_matches('/');
+        let direct = format!(
+            "{}/releases/download/{}/{}",
+            base,
+            p.tag,
+            filename(&p.version, p.installer)?
+        );
         // Only the large binary package goes through the acceleration mirror;
         // manifests and digests stay on official endpoints so SHA-256 verification
         // remains tamper-evident.
@@ -946,6 +1415,11 @@ impl Worker {
             return Err(t().updater.paused);
         }
         fs::rename(part, p.path(dir)?).map_err(|_| IO)?;
+        #[cfg(target_os = "android")]
+        if let Err(e) = p.verify_android(false) {
+            let _ = fs::remove_file(p.path(dir)?);
+            return Err(e);
+        }
         Ok(State::Ready(p.clone()))
     }
 
@@ -1011,6 +1485,42 @@ impl Worker {
 }
 
 impl Package {
+    /// The badge follows the offered version, even when a preview user gets a stable fix.
+    pub fn is_preview(&self) -> bool {
+        Version::parse(&self.version).is_ok_and(|version| is_preview_version(&version))
+    }
+
+    /// The foreground Activity owns the installer launch. Derive the file solely
+    /// from the verified backend package and check the digest again at hand-off.
+    #[cfg(target_os = "android")]
+    pub fn verified_android_file(&self, data: &Path) -> Result<String> {
+        let path = self.path(&data.join("updates"))?;
+        if !crate::IS_RELEASE
+            || !self.installer
+            || self.format != Format::Apk
+            || path.is_symlink()
+            || !verified(&path, self)
+        {
+            return Err(t().update.android_invalid);
+        }
+        filename(&self.version, true)
+    }
+
+    #[cfg(target_os = "android")]
+    fn verify_android(&self, open: bool) -> Result<()> {
+        if self.format == Format::Apk
+            && crate::platform::android::verify_update(
+                &filename(&self.version, true)?,
+                &self.version,
+                open,
+            )
+        {
+            Ok(())
+        } else {
+            Err(t().update.android_invalid)
+        }
+    }
+
     pub fn appimage(&self) -> bool {
         self.format == Format::AppImage
     }
@@ -1045,7 +1555,7 @@ fn verified(path: &Path, p: &Package) -> bool {
             .and_then(|mut f| f.read_exact(&mut magic))
             .is_ok()
         && match p.format {
-            Format::Zip => magic == *b"PK\x03\x04",
+            Format::Zip | Format::Apk => magic == *b"PK\x03\x04",
             Format::Exe => magic.starts_with(b"MZ"),
             Format::Dmg => dmg_format(path),
             Format::Deb => magic.starts_with(b"!<ar"),
@@ -1180,13 +1690,25 @@ pub struct Manager {
     pub mirror: crate::preferences::UpdateMirror,
     release: bool,
     pending_check: bool,
+    automatic_check: bool,
+    dismissed_version: Option<String>,
     dir: PathBuf,
     next: Option<Instant>,
     job: Option<Job>,
+    #[cfg(test)]
+    fixture_server: Option<String>,
 }
 impl Manager {
-    pub fn new(dir: &Path, enabled: bool) -> Self {
-        Self::with_release(dir, enabled, crate::IS_RELEASE)
+    pub fn new(dir: &Path, prefs: &crate::preferences::Preferences) -> Self {
+        Self::from_settings(dir, prefs, crate::IS_RELEASE)
+    }
+
+    fn from_settings(dir: &Path, prefs: &crate::preferences::Preferences, release: bool) -> Self {
+        let mut manager = Self::with_release(dir, prefs.auto_update_check, release);
+        // Restoring a saved channel is not a user-initiated channel switch.
+        manager.beta = prefs.update_channel == crate::preferences::UpdateChannel::Beta;
+        manager.mirror = prefs.update_mirror;
+        manager
     }
 
     fn with_release(dir: &Path, enabled: bool, release: bool) -> Self {
@@ -1200,9 +1722,13 @@ impl Manager {
             mirror: crate::preferences::UpdateMirror::default(),
             release,
             pending_check: false,
+            automatic_check: false,
+            dismissed_version: None,
             dir: dir.join("updates"),
             next: active.then(|| Instant::now() + Duration::from_secs(15)),
             job: None,
+            #[cfg(test)]
+            fixture_server: None,
         }
     }
 
@@ -1248,11 +1774,19 @@ impl Manager {
                                 State::Available(_) | State::Ready(_) | State::Downloading { .. }
                             )
                         {
-                            self.prompt = true;
+                            let dismissed = matches!(&state, State::Available(p)
+                                if self.dismissed_version.as_ref() == Some(&p.version));
+                            self.prompt = !self.automatic_check || (enabled && !dismissed);
                         } else if matches!(state, State::Ready(_))
                             && matches!(self.state, State::Downloading { .. } | State::Verifying(_))
                         {
                             self.confirm = !self.prompt;
+                        }
+                        #[cfg(target_os = "android")]
+                        if matches!(state, State::Failed(_))
+                            && matches!(self.state, State::Ready(_))
+                        {
+                            self.prompt = true;
                         }
                         if matches!(state, State::Failed(_)) && self.next.is_some() {
                             self.next = Some(Instant::now() + RETRY_AFTER);
@@ -1284,6 +1818,7 @@ impl Manager {
         }
         if self.job.is_none() && self.next.is_some_and(|t| t <= Instant::now()) {
             self.command(Action::Check);
+            self.automatic_check = true;
             return true;
         }
         changed
@@ -1295,6 +1830,7 @@ impl Manager {
             return false;
         }
         self.beta = beta;
+        self.dismissed_version = None;
         if self.job.is_some() {
             self.command(Action::Cancel);
             self.pending_check = true;
@@ -1335,7 +1871,34 @@ impl Manager {
             self.next = None;
             return;
         }
+        if matches!(action, Action::Foreground) {
+            // next is absent when the user disabled automatic checks. Preserve
+            // pending downloads, verified installers and unacknowledged prompts.
+            if self.next.is_some()
+                && self.job.is_none()
+                && !self.prompt
+                && !self.confirm
+                && matches!(
+                    self.state,
+                    State::Idle
+                        | State::Empty
+                        | State::Current
+                        | State::Missing(_)
+                        | State::Failed(_)
+                        | State::Available(_)
+                )
+            {
+                self.command(Action::Check);
+                self.automatic_check = true;
+            }
+            return;
+        }
         if matches!(action, Action::Dismiss | Action::Details) {
+            if matches!(action, Action::Dismiss)
+                && let State::Available(pkg) = &self.state
+            {
+                self.dismissed_version = Some(pkg.version.clone());
+            }
             self.confirm = false;
             self.prompt = matches!(action, Action::Details)
                 && matches!(
@@ -1355,6 +1918,7 @@ impl Manager {
         }
         let package = match action {
             Action::Check => {
+                self.automatic_check = false;
                 self.confirm = false;
                 if self.next.is_some() {
                     self.next = Some(Instant::now() + CHECK_EVERY);
@@ -1377,6 +1941,37 @@ impl Manager {
                 };
                 Some(package)
             }
+            #[cfg(target_os = "android")]
+            Action::Install => {
+                let State::Ready(pkg) = &self.state else {
+                    return;
+                };
+                let pkg = pkg.clone();
+                self.prompt = false;
+                self.confirm = false;
+                // Keep Ready while handing off so a successful launch does not prompt twice.
+                let dir = self.dir.clone();
+                let (events, rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicU8::new(0));
+                let stopped = cancel.clone();
+                let handle = thread::spawn(move || {
+                    let result = pkg.path(&dir).and_then(|path| {
+                        if !verified(&path, &pkg) {
+                            return Err(BAD_FILE);
+                        }
+                        if stopped.load(Ordering::Relaxed) != 0 {
+                            return Err(INTERRUPTED);
+                        }
+                        pkg.verify_android(true)
+                    });
+                    let _ = events.send(match result {
+                        Ok(()) => State::Ready(pkg),
+                        Err(e) => State::Failed(describe(e)),
+                    });
+                });
+                self.job = Some(Job { rx, cancel, handle });
+                return;
+            }
             Action::Open if matches!(self.state, State::Ready(_)) => {
                 self.confirm = false;
                 crate::commands::reveal_folder(&self.dir);
@@ -1387,21 +1982,25 @@ impl Manager {
         let dir = self.dir.clone();
         let (events, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicU8::new(0));
-        let beta = self.beta;
-        let worker = Worker {
-            port: self.port,
-            beta,
-            mirror: self.mirror,
-            manifest: MANIFEST.into(),
-            repository: env!("CARGO_PKG_REPOSITORY").into(),
-            events,
-            cancel: cancel.clone(),
+        let worker = Worker::official(self.port, self.beta, self.mirror, events, cancel.clone());
+        let api = worker.github_api();
+        #[cfg(test)]
+        let (worker, api) = match self.fixture_server.clone() {
+            Some(repository) => (
+                Worker {
+                    manifest: format!("{repository}/update.json"),
+                    repository,
+                    ..worker
+                },
+                "unused",
+            ),
+            None => (worker, api),
         };
         let handle = thread::spawn(move || {
             let result = fs::create_dir_all(&dir)
                 .map_err(|_| IO)
                 .and_then(|_| match &package {
-                    None => worker.check(&dir, if beta { BETA_API } else { API }),
+                    None => worker.check(&dir, api),
                     Some(p) => worker.download(&dir, p),
                 });
             let state = result.unwrap_or_else(|e| State::Failed(describe(e)));

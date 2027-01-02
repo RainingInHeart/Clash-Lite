@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(target_os = "macos", test))]
 use clashlite::service::Status;
 use nsh_core::element::ImageSrc;
 
@@ -6,6 +7,7 @@ pub(in crate::ui) const ICON_CHEVRON: &str = r#"<svg viewBox="0 0 24 24" fill="n
 pub(in crate::ui) const ICON_EXPORT: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7.5 11.5 12 16l4.5-4.5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>"#;
 pub(in crate::ui) const ICON_ARROW_UP_RIGHT: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M9 7h8v8"/></svg>"#;
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum TrayIcon {
@@ -17,7 +19,7 @@ pub(super) enum TrayIcon {
 
 /// Monochrome cat silhouette derived from `icons/icon.svg` without the colored circle,
 /// used as a template on non-Windows platforms.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), any(target_os = "macos", test)))]
 const TRAY_GLYPH_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="48 64 304 282">
   <path fill="#ffffff" fill-rule="evenodd" d="
     M 82 184
@@ -55,6 +57,7 @@ pub(super) fn app_icon() -> ImageSrc {
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl TrayIcon {
     pub(super) fn for_status(status: &Status) -> Self {
         use clashlite::network::Mode;
@@ -142,7 +145,7 @@ mod native {
     #[cfg(target_os = "macos")]
     type BatchResult = Vec<(Key, Option<(u32, u32, Vec<u8>)>)>;
 
-    const MAX_CACHE: usize = 128;
+    const MAX_CACHE: usize = 96;
     const MISS_RETRY: Duration = Duration::from_secs(60);
     const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -386,6 +389,19 @@ mod native {
         })
     }
 
+    fn evict_one_non_pending(cache: &mut HashMap<Key, CacheEntry>) -> bool {
+        let Some(old) = cache
+            .iter()
+            .filter(|(_, e)| !matches!(e.slot, Slot::Pending))
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        cache.remove(&old);
+        true
+    }
+
     pub(super) fn get(owner: Owner, rev: Signal<u64>, name: &str, path: &str) -> Option<ImageSrc> {
         init(owner, rev);
         let key = (name.to_lowercase(), path.to_owned());
@@ -404,14 +420,8 @@ mod native {
                 slot.as_ref()
                     .is_some_and(|q| q.try_send(key.clone()).is_ok())
             }) {
-                if !cache.contains_key(&key)
-                    && cache.len() >= MAX_CACHE
-                    && let Some(old) = cache
-                        .iter()
-                        .min_by_key(|(_, e)| e.last_used)
-                        .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&old);
+                if !cache.contains_key(&key) {
+                    while cache.len() >= MAX_CACHE && evict_one_non_pending(cache) {}
                 }
                 cache.insert(
                     key,
@@ -439,6 +449,40 @@ mod native {
         }
         // Drop the worker channel so the idle worker thread exits promptly.
         WORKER.with_borrow_mut(|slot| *slot = None);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn cache_eviction_skips_pending_slots() {
+        let base = Instant::now();
+        let mut cache = HashMap::new();
+        cache.insert(
+            ("pending".to_owned(), "p".to_owned()),
+            CacheEntry {
+                last_used: base,
+                slot: Slot::Pending,
+            },
+        );
+        cache.insert(
+            ("old-miss".to_owned(), "m1".to_owned()),
+            CacheEntry {
+                last_used: base + Duration::from_millis(10),
+                slot: Slot::Missing(base),
+            },
+        );
+        cache.insert(
+            ("new-miss".to_owned(), "m2".to_owned()),
+            CacheEntry {
+                last_used: base + Duration::from_millis(20),
+                slot: Slot::Missing(base),
+            },
+        );
+        assert!(evict_one_non_pending(&mut cache));
+        assert!(cache.contains_key(&("pending".to_owned(), "p".to_owned())));
+        assert!(!cache.contains_key(&("old-miss".to_owned(), "m1".to_owned())));
+        assert!(evict_one_non_pending(&mut cache));
+        assert!(!evict_one_non_pending(&mut cache));
+        assert!(cache.contains_key(&("pending".to_owned(), "p".to_owned())));
     }
 }
 #[cfg(any(windows, target_os = "macos"))]
@@ -577,6 +621,7 @@ fn tray_tracks_active_takeover_and_reuses_pixels() {
         TrayIcon::Tun,
     ] {
         let pixels = icon.pixels();
+        let _ = icon.image();
         assert!(std::ptr::eq(pixels, icon.pixels()));
         assert_eq!(pixels.dimensions(), (64, 64));
         assert_eq!(pixels.get_pixel(0, 0)[3], 0);

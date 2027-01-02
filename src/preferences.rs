@@ -121,8 +121,34 @@ pub enum Page {
     Settings,
 }
 
+/// Renderer frontend. `#[serde(default)]` on the field keeps older
+/// `files.json` files (without the key) loading as NSH.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiBackend {
+    #[default]
+    Nsh,
+    Cpui,
+}
+
+impl UiBackend {
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "nsh" => Some(Self::Nsh),
+            "cpui" => Some(Self::Cpui),
+            _ => None,
+        }
+    }
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Nsh => "nsh",
+            Self::Cpui => "cpui",
+        }
+    }
+}
+
 pub const ACCENT_PRESETS: [u32; 8] = [
-    0xbd5635, // Default Terracotta
+    0x2f63d0, // Default Royal Blue
     0x00bcdf, // Cyan Blue
     0x6366f1, // Indigo
     0x8b5cf6, // Violet
@@ -343,7 +369,7 @@ pub struct Preferences {
     pub secure_dns: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault: Option<[u8; 16]>,
-    #[cfg(unix)]
+    #[cfg(any(unix, all(test, windows)))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_vault: Option<[u8; 16]>,
     pub startup_proxy: bool,
@@ -376,6 +402,14 @@ pub struct Preferences {
     pub settings_cards: bool,
     /// Bitmask of expanded groups in the Settings page fold view.
     pub settings_open: u16,
+    /// Renderer frontend chosen in Settings; changes take effect on the
+    /// next frontend relaunch and never restart the core or networking.
+    #[serde(default)]
+    pub ui_backend: UiBackend,
+    /// Proxy page renders nodes as full-width list rows instead of multi-column cards.
+    pub node_list_view: bool,
+    /// Shell syntax used when copying proxy environment variables from the tray.
+    pub env_type: EnvType,
 }
 
 impl Preferences {
@@ -388,7 +422,7 @@ impl Preferences {
         self.startup_proxy = false;
         self.startup_tun = false;
         self.startup_running = false;
-        #[cfg(unix)]
+        #[cfg(any(unix, all(test, windows)))]
         {
             self.previous_vault = None;
         }
@@ -398,12 +432,25 @@ impl Preferences {
         }
         self
     }
+    /// Network-only reset on mobile. Keep scheduled jobs, storage, appearance,
+    /// update settings, startup intent and the encrypted subscription vault.
+    pub(crate) fn reset_mobile_network(&mut self) {
+        let defaults = Self::default();
+        self.mixed_port = defaults.mixed_port;
+        self.fallback = defaults.fallback;
+        self.secure_dns = defaults.secure_dns;
+        self.ipv6 = defaults.ipv6;
+        self.sniffer = defaults.sniffer;
+        self.auto_restart = defaults.auto_restart;
+        self.probe_target = defaults.probe_target;
+        self.probe_timeout_ms = defaults.probe_timeout_ms;
+    }
     /// Defaults for the user's choices. Keeps what the service recorded on its
     /// own and the vault key, which still seals the saved subscription links.
     fn reset(self) -> Self {
         Self {
             vault: self.vault,
-            #[cfg(unix)]
+            #[cfg(any(unix, all(test, windows)))]
             previous_vault: self.previous_vault,
             startup_proxy: self.startup_proxy,
             startup_tun: self.startup_tun,
@@ -427,7 +474,7 @@ impl Default for Preferences {
             fail_closed: false,
             secure_dns: false,
             vault: None,
-            #[cfg(unix)]
+            #[cfg(any(unix, all(test, windows)))]
             previous_vault: None,
             startup_proxy: cfg!(windows),
             startup_tun: false,
@@ -452,6 +499,9 @@ impl Default for Preferences {
             sniffer: false,
             settings_cards: false,
             settings_open: DEFAULT_SETTINGS_OPEN,
+            ui_backend: UiBackend::Nsh,
+            node_list_view: false,
+            env_type: EnvType::default(),
         }
     }
 }
@@ -470,7 +520,7 @@ pub enum Change {
     Fallback(bool),
     FailClosed(bool),
     SecureDns(bool),
-    #[cfg(unix)]
+    #[cfg(any(unix, all(test, windows)))]
     Vault(Option<[u8; 16]>),
     StartupProxy(bool),
     AutoUpdateCheck(bool),
@@ -491,6 +541,9 @@ pub enum Change {
     Sniffer(bool),
     SettingsCards(bool),
     SettingsOpen(u16),
+    UiBackend(UiBackend),
+    NodeListView(bool),
+    EnvType(EnvType),
     /// Every choice on the settings page back to its default.
     Reset,
 }
@@ -505,7 +558,7 @@ impl Preferences {
             Change::Fallback(v) => self.fallback = v,
             Change::FailClosed(v) => self.fail_closed = v,
             Change::SecureDns(v) => self.secure_dns = v,
-            #[cfg(unix)]
+            #[cfg(any(unix, all(test, windows)))]
             Change::Vault(id) => {
                 self.previous_vault = if id.is_none() { self.vault } else { None };
                 self.vault = id;
@@ -529,6 +582,9 @@ impl Preferences {
             Change::SettingsCards(v) => self.settings_cards = v,
             // Backups may carry extra bits; only known sections are expanded.
             Change::SettingsOpen(v) => self.settings_open = v & ((1 << SETTINGS_SECTIONS) - 1),
+            Change::UiBackend(v) => self.ui_backend = v,
+            Change::NodeListView(v) => self.node_list_view = v,
+            Change::EnvType(v) => self.env_type = v,
             Change::Reset => *self = self.reset(),
             Change::Probe(target, ms) => {
                 self.probe_target = target;
@@ -538,6 +594,37 @@ impl Preferences {
                     .min_by_key(|t| t.abs_diff(ms))
                     .unwrap_or(ms);
             }
+        }
+    }
+}
+
+/// Shell format used by the tray "Copy env command" action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnvType {
+    PowerShell,
+    Cmd,
+    Bash,
+}
+
+impl EnvType {
+    pub const ALL: [Self; 3] = [Self::PowerShell, Self::Cmd, Self::Bash];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PowerShell => "PowerShell",
+            Self::Cmd => "CMD",
+            Self::Bash => "Bash",
+        }
+    }
+}
+
+impl Default for EnvType {
+    fn default() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Bash
         }
     }
 }
@@ -670,6 +757,35 @@ fn shortcuts_default_off_roundtrip_and_reset() {
 }
 
 #[cfg(test)]
+#[test]
+fn mobile_network_reset_preserves_update_jobs_and_vault() {
+    let mut p = Preferences {
+        mixed_port: std::num::NonZeroU16::new(10025),
+        fallback: false,
+        secure_dns: true,
+        sniffer: true,
+        ipv6: true,
+        probe_timeout_ms: 8000,
+        auto_restart: false,
+        geo_days: 0,
+        auto_update_check: false,
+        startup_running: false,
+        startup_tun: true,
+        vault: Some([42; 16]),
+        ..Default::default()
+    };
+    p.reset_mobile_network();
+    let expected = Preferences {
+        geo_days: 0,
+        auto_update_check: false,
+        startup_running: false,
+        startup_tun: true,
+        vault: Some([42; 16]),
+        ..Default::default()
+    };
+    assert!(p == expected);
+}
+
 #[test]
 fn reset_keeps_recorded_state_and_vault() {
     let mut prefs = Preferences {

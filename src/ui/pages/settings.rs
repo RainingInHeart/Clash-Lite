@@ -3,9 +3,10 @@ use crate::ui::features::Tab;
 pub(super) use crate::ui::icons::{ICON_ARROW_UP_RIGHT, ICON_CHEVRON, ICON_EXPORT as ICON_BACKUP};
 
 mod network;
+
 mod system;
 
-const SETTINGS_MAX_W: f32 = 750.;
+use crate::ui_shared::tokens::SETTINGS_MAX_W;
 const LEFT_COL_W: f32 = 156.;
 const SETTINGS_HEADER_H: f32 = 64.;
 const SETTINGS_TITLE_FADE_PX: f32 = 32.;
@@ -24,11 +25,11 @@ fn header_veil_opacity(scroll_y: f32) -> f32 {
     (scroll_y / SETTINGS_TITLE_FADE_PX).clamp(0., 1.)
 }
 
-const ICON_SEARCH: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>"#;
+pub(in crate::ui) const ICON_SEARCH: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>"#;
 const ICON_CLOSE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>"#;
 
 pub(super) const ICON_APPEARANCE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>"#;
-pub(super) const ICON_STARTUP: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>"#;
+pub(in crate::ui) const ICON_STARTUP: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>"#;
 pub(super) const ICON_KEYBOARD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2ZM6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8"/></svg>"#;
 pub(super) const ICON_GLOBE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10Z"/></svg>"#;
 pub(super) const ICON_LINK: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 6H8a6 6 0 1 0 0 12h2M14 6h2a6 6 0 1 1 0 12h-2"/><path d="M8 12h8"/></svg>"#;
@@ -44,119 +45,170 @@ pub(in crate::ui) fn settings(
     i: Inputs,
     rev: Signal<u64>,
     selected: Signal<Option<Tab>>,
-) -> impl IntoElement {
-    let stacked = signal(false);
-    let scroll_y = signal(0f32);
-    let scroll_ref = element_ref();
-    let prev_searching = stored(false);
-    effect(move || {
-        let searching = i.settings_search_open.get() || !i.settings_query.get().is_empty();
-        let was = prev_searching.replace(searching);
-        if searching && !was {
-            scroll_y.set(0.);
-            scroll_ref.scroll_to_offset(px(0.), false);
+) -> AnyElement {
+    {
+        let stacked = signal(false);
+        let scroll_y = signal(0f32);
+        let scroll_ref = element_ref();
+        #[cfg(feature = "ui-preview")]
+        if crate::ui::preview::scroll_bottom() {
+            let bottom_ref = scroll_ref;
+            set_timeout(std::time::Duration::from_millis(400), move || {
+                bottom_ref.scroll_to_offset(px(100000.), false);
+            });
         }
-    });
-    let save_banner = dynamic(move || {
-        if !i.save_failed.get() {
-            return view().into_element();
-        }
-        view()
-            .mb_3()
-            .px_4()
-            .py_3()
-            .rounded(px(CONTROL_RADIUS))
-            .bg(with_alpha(danger_color(), 24))
-            .border_1()
-            .border_color(danger_color())
-            .child(text(t().shell.save_failed).text_color(danger_color()))
-            .into_element()
-    });
-    let scroll_body = scroll()
-        .element_ref(&scroll_ref)
-        .test_id("settings-scroll")
-        .flex_1()
-        .scrollbar(true)
-        .event_throttle(16.)
-        .on_scroll(move |e: &nsh_core::element::ScrollEvent| {
-            let y = e.offset.y.0.max(0.);
-            if (y - scroll_y.get_untracked()).abs() > 0.25 {
-                scroll_y.set(y);
+        let prev_searching = stored(false);
+        effect(move || {
+            let searching = i.settings_search_open.get() || !i.settings_query.get().is_empty();
+            let was = prev_searching.replace(searching);
+            if searching && !was {
+                scroll_y.set(0.);
+                scroll_ref.scroll_to_offset(px(0.), false);
             }
-        })
-        .child(
+        });
+        let save_banner = dynamic(move || {
+            if !i.save_failed.get() {
+                return view().into_element();
+            }
             view()
-                .px_5()
-                .pt(px(SETTINGS_HEADER_H))
-                .pb_5()
-                .items_center()
-                .child(
+                .mb_3()
+                .px_4()
+                .py_3()
+                .rounded(px(CONTROL_RADIUS))
+                .bg(with_alpha(danger_color(), 24))
+                .border_1()
+                .border_color(danger_color())
+                .child(text(t().shell.save_failed).text_color(danger_color()))
+                .into_element()
+        });
+        let scroll_body = scroll()
+            .element_ref(&scroll_ref)
+            .test_id("settings-scroll")
+            .flex_1()
+            .scrollbar(true)
+            .event_throttle(16.)
+            .on_scroll(move |e: &nsh_core::element::ScrollEvent| {
+                let y = e.offset.y.0.max(0.);
+                if (y - scroll_y.get_untracked()).abs() > 0.25 {
+                    scroll_y.set(y);
+                }
+            })
+            .child(
+                view()
+                    .px_5()
+                    .pt(px(SETTINGS_HEADER_H))
+                    .pb_5()
+                    .items_center()
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(px(SETTINGS_MAX_W))
+                            .child(save_banner)
+                            .child(update_banners(rev))
+                            .child(dynamic(move || {
+                                let _ = i.locale_rev.get();
+                                let query = i.settings_query.get();
+                                let trimmed = query.trim().to_lowercase();
+                                if !trimmed.is_empty() {
+                                    return search_results_view(i, &trimmed).into_element();
+                                }
+                                let tab = i.settings_tab.get();
+                                let narrow = stacked.get();
+                                tab_page(i, tab, narrow, selected)
+                            })),
+                    ),
+            );
+        // Solid backing hides scrolled content behind the anchored pills/search
+        // button; the soft tail fades in only after scrolling starts so the first
+        // heading stays crisp at rest.
+        let top_fade = view()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .pointer_events(PointerEvents::None)
+            .child(view().h(px(SETTINGS_FADE_SOLID_H)).w_full().bg(backdrop()))
+            .child(
+                view()
+                    .test_id("settings-header-veil")
+                    .h(px(SETTINGS_FADE_TAIL_H))
+                    .w_full()
+                    .opacity(move || header_veil_opacity(scroll_y.get()))
+                    .bg_linear_to_b()
+                    .gradient_from(backdrop())
+                    .gradient_to(with_alpha(backdrop(), 0)),
+            );
+        let floating_header = view()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .pointer_events(PointerEvents::BoxNone)
+            .px_5()
+            .items_center()
+            .child(
+                view()
+                    .w_full()
+                    .max_w(px(SETTINGS_MAX_W))
+                    .pointer_events(PointerEvents::BoxNone)
+                    .child(settings_header(i, scroll_y, scroll_ref)),
+            );
+        view()
+            .flex_1()
+            // Discrete <520px breakpoint only; guarded set keeps drags from
+            // rebuilding the settings tree per pixel (no shell signal covers it).
+            .on_layout(move |frame: &nsh_core::Bounds<nsh_core::Points>| {
+                let next = frame.size.width.0 > 0. && frame.size.width.0 < 520.;
+                if next != stacked.get_untracked() {
+                    stacked.set(next);
+                }
+            })
+            .child(scroll_body)
+            .child(dynamic(move || {
+                let searching = i.settings_search_open.get() || !i.settings_query.get().is_empty();
+                if searching || i.settings_tab.get() != 2 {
+                    return view().into_element();
+                }
+                let narrow = stacked.get();
+                let footer = network::dns_footer(i, &session::status());
+                let inner = if narrow {
                     view()
                         .w_full()
                         .max_w(px(SETTINGS_MAX_W))
-                        .child(save_banner)
-                        .child(update_banners(rev))
-                        .child(dynamic(move || {
-                            let _ = i.locale_rev.get();
-                            let query = i.settings_query.get();
-                            let trimmed = query.trim().to_lowercase();
-                            if !trimmed.is_empty() {
-                                return search_results_view(i, &trimmed).into_element();
-                            }
-                            let tab = i.settings_tab.get();
-                            let narrow = stacked.get();
-                            tab_page(i, tab, narrow, selected)
-                        })),
-                ),
-        );
-    // Solid backing hides scrolled content behind the anchored pills/search
-    // button; the soft tail fades in only after scrolling starts so the first
-    // heading stays crisp at rest.
-    let top_fade = view()
-        .absolute()
-        .top(px(0.))
-        .left(px(0.))
-        .right(px(0.))
-        .pointer_events(PointerEvents::None)
-        .child(view().h(px(SETTINGS_FADE_SOLID_H)).w_full().bg(backdrop()))
-        .child(
-            view()
-                .test_id("settings-header-veil")
-                .h(px(SETTINGS_FADE_TAIL_H))
-                .w_full()
-                .opacity(move || header_veil_opacity(scroll_y.get()))
-                .bg_linear_to_b()
-                .gradient_from(backdrop())
-                .gradient_to(with_alpha(backdrop(), 0)),
-        );
-    let floating_header = view()
-        .absolute()
-        .top(px(0.))
-        .left(px(0.))
-        .right(px(0.))
-        .pointer_events(PointerEvents::BoxNone)
-        .px_5()
-        .items_center()
-        .child(
-            view()
-                .w_full()
-                .max_w(px(SETTINGS_MAX_W))
-                .pointer_events(PointerEvents::BoxNone)
-                .child(settings_header(i, scroll_y, scroll_ref)),
-        );
-    view()
-        .flex_1()
-        // Discrete <520px breakpoint only; guarded set keeps drags from
-        // rebuilding the settings tree per pixel (no shell signal covers it).
-        .on_layout(move |frame: &nsh_core::Bounds<nsh_core::Points>| {
-            let next = frame.size.width.0 > 0. && frame.size.width.0 < 520.;
-            if next != stacked.get_untracked() {
-                stacked.set(next);
-            }
-        })
-        .child(scroll_body)
-        .child(top_fade)
-        .child(floating_header)
+                        .py_3()
+                        .child(footer)
+                } else {
+                    view()
+                        .w_full()
+                        .max_w(px(SETTINGS_MAX_W))
+                        .py_3()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            view()
+                                .w(relative(0.22))
+                                .min_w(px(118.))
+                                .max_w(px(LEFT_COL_W + 24.))
+                                .flex_shrink(0.),
+                        )
+                        .child(view().flex_1().min_w(px(0.)).child(footer))
+                };
+                view()
+                    .test_id("settings-dns-footer-bar")
+                    .w_full()
+                    .px_5()
+                    .items_center()
+                    .bg(backdrop())
+                    .border_t_1()
+                    .border_color(edge())
+                    .child(inner)
+                    .into_element()
+            }))
+            .child(top_fade)
+            .child(floating_header)
+            .into_element()
+    }
 }
 
 fn tab_labels() -> [&'static str; 6] {
@@ -177,14 +229,14 @@ fn settings_header(i: Inputs, scroll_y: Signal<f32>, scroll_ref: ElementRef) -> 
         let active_tab = i.settings_tab.get();
         let searching = i.settings_search_open.get() || !i.settings_query.get().is_empty();
         let labels = tab_labels();
-        let search_btn_bg = surface_alt();
+        let search_btn_bg = tone(0x2e3034, 0xf0f1f3);
         let search_hover_bg = selected_fill();
 
         view()
             .flex_row()
             .items_center()
             .gap_3()
-            .pt_4()
+            .pt(px(16.))
             .pb_3()
             .min_h(px(SETTINGS_HEADER_H))
             .pointer_events(PointerEvents::BoxNone)
@@ -199,49 +251,66 @@ fn settings_header(i: Inputs, scroll_y: Signal<f32>, scroll_ref: ElementRef) -> 
                     .opacity(move || header_title_opacity(scroll_y.get())),
             )
             .when(!searching, |row| {
+                // Keep the horizontal scroll position while search overlays the tabs.
                 row.child(
                     view()
+                        .flex_row()
                         .flex_1()
                         .min_w(px(0.))
                         .items_center()
-                        .pointer_events(PointerEvents::BoxNone)
-                        .child(sliding_segmented(
-                            "settings-tabs",
-                            labels
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, label)| {
-                                    SegmentSpec::new(label, idx == active_tab, true, move || {
-                                        i.settings_tab.set(idx);
-                                        scroll_y.set(0.);
-                                        scroll_ref.scroll_to_offset(px(0.), false);
-                                    })
-                                })
-                                .collect(),
-                        )),
-                )
-                .child(
-                    button()
-                        .test_id("settings-search-open")
-                        .accessibility_label(t().shell.search_settings)
-                        .w(px(34.))
-                        .h(px(34.))
-                        .rounded(px(CARD_RADIUS))
-                        .bg(search_btn_bg)
-                        .text_color(muted())
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .tooltip(icon_tooltip(t().shell.search_settings))
-                        .transition()
-                        .duration(MOTION_FAST)
-                        .hover(move |s| s.bg(search_hover_bg).text_color(accent()))
-                        .on_press(move || {
-                            i.settings_search_open.set(true);
-                            scroll_y.set(0.);
-                            scroll_ref.scroll_to_offset(px(0.), false);
+                        .gap_3()
+                        .when(searching, |v| {
+                            v.opacity(0.).pointer_events(PointerEvents::None)
                         })
-                        .child(symbol(ICON_SEARCH, 16., muted())),
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .items_center()
+                                .pointer_events(PointerEvents::BoxNone)
+                                .child(sliding_segmented(
+                                    "settings-tabs",
+                                    labels
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(idx, label)| {
+                                            SegmentSpec::new(
+                                                label,
+                                                idx == active_tab,
+                                                true,
+                                                move || {
+                                                    i.settings_tab.set(idx);
+                                                    scroll_y.set(0.);
+                                                    scroll_ref.scroll_to_offset(px(0.), false);
+                                                },
+                                            )
+                                        })
+                                        .collect(),
+                                )),
+                        )
+                        .child(
+                            button()
+                                .test_id("settings-search-open")
+                                .accessibility_label(t().shell.search_settings)
+                                .w(px(34.))
+                                .h(px(34.))
+                                .rounded(px(CARD_RADIUS))
+                                .bg(search_btn_bg)
+                                .text_color(muted())
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .tooltip(icon_tooltip(t().shell.search_settings))
+                                .transition()
+                                .duration(MOTION_FAST)
+                                .hover(move |s| s.bg(search_hover_bg).text_color(accent()))
+                                .on_press(move || {
+                                    i.settings_search_open.set(true);
+                                    scroll_y.set(0.);
+                                    scroll_ref.scroll_to_offset(px(0.), false);
+                                })
+                                .child(symbol(ICON_SEARCH, 16., muted())),
+                        ),
                 )
             })
             .when(searching, |row| {
@@ -255,6 +324,7 @@ fn settings_header(i: Inputs, scroll_y: Signal<f32>, scroll_ref: ElementRef) -> 
                         .child(
                             view()
                                 .flex_1()
+                                .flex_row()
                                 .child(field(i.settings_query, t().shell.search_settings)),
                         )
                         .child(
@@ -338,7 +408,7 @@ fn update_banners(rev: Signal<u64>) -> impl IntoElement {
                             .child(subtle(u.title)),
                     )
                     .child(action(u.open_folder, true, || {
-                        session::send(Message::Update(clashlite::updater::Action::Open))
+                        session::send(Message::Update(clashlite::updater::Action::Open));
                     }))
                     .into_element(),
             ),
@@ -388,7 +458,7 @@ fn tab_page(i: Inputs, tab: usize, narrow: bool, selected: Signal<Option<Tab>>) 
                 system::security_section(i, &session::status(), narrow)
             }))
             .child(section_region(i, 4, move |i| {
-                network::dns_section(i, &session::status(), narrow)
+                network::dns_section(i, &session::status(), narrow, selected)
             }))
             .into_element(),
         3 => view()
@@ -424,7 +494,7 @@ fn tab_page(i: Inputs, tab: usize, narrow: bool, selected: Signal<Option<Tab>>) 
                 .into_element()
             }))
             .child(section_region(i, 9, move |_| {
-                system::about_info_sections(&session::status().version, narrow)
+                system::about_info_sections(i, &session::status().version, narrow)
             }))
             .into_element(),
     }
@@ -438,9 +508,12 @@ struct SearchEntry {
 }
 
 fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
+    search_rows(i, query)
+}
+
+fn search_entries() -> impl Iterator<Item = SearchEntry> {
     let st = &t().settings;
-    let labels = tab_labels();
-    let entries = [
+    let common = [
         SearchEntry {
             tab: 0,
             section: st.section_appearance,
@@ -459,6 +532,110 @@ fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
             label: t().language.title,
             keywords: t().language.follow_system,
         },
+        SearchEntry {
+            tab: 0,
+            section: st.startup.title,
+            label: st.system.auto_restart,
+            keywords: st.system.auto_restart_hint,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.takeover,
+            label: t().studio.network,
+            keywords: "dns tun",
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.port,
+            keywords: st.network.keywords,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.fallback,
+            keywords: st.network.fallback_hint,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.ipv6,
+            keywords: "ipv6",
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.ports,
+            label: st.network.sniffer,
+            keywords: st.network.sniffer_keywords,
+        },
+        SearchEntry {
+            tab: 1,
+            section: st.network.traffic,
+            label: st.network.sub_ua,
+            keywords: st.network.sub_ua_keywords,
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.security.title,
+            label: st.system.fail_closed,
+            keywords: st.security.keywords,
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.security.title,
+            label: st.system.vault,
+            keywords: st.system.keywords,
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.dns.title,
+            label: st.system.secure_dns,
+            keywords: "doh dot dns",
+        },
+        SearchEntry {
+            tab: 2,
+            section: st.dns.title,
+            label: st.dns.custom,
+            keywords: st.dns.keywords,
+        },
+        SearchEntry {
+            tab: 3,
+            section: t().files.backup.title,
+            label: t().studio.migration,
+            keywords: t().studio.migration_keywords,
+        },
+        SearchEntry {
+            tab: 3,
+            section: t().geo.title,
+            label: t().geo.title,
+            keywords: "geoip geosite mmdb",
+        },
+        SearchEntry {
+            tab: 4,
+            section: t().groups.probe_settings,
+            label: t().groups.probe_target,
+            keywords: st.advanced.keywords,
+        },
+        SearchEntry {
+            tab: 4,
+            section: st.advanced.view_config,
+            label: st.advanced.view_config,
+            keywords: "yaml config",
+        },
+        SearchEntry {
+            tab: 4,
+            section: st.section_reset,
+            label: st.advanced.reset,
+            keywords: st.advanced.reset_keywords,
+        },
+        SearchEntry {
+            tab: 5,
+            section: st.about.title,
+            label: st.about.license,
+            keywords: st.about.keywords,
+        },
+    ];
+    let desktop = [
         SearchEntry {
             tab: 0,
             section: st.startup.title,
@@ -483,12 +660,6 @@ fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
             section: st.startup.title,
             label: st.basic.dock_icon,
             keywords: st.basic.dock_icon_hint,
-        },
-        SearchEntry {
-            tab: 0,
-            section: st.startup.title,
-            label: st.system.auto_restart,
-            keywords: st.system.auto_restart_hint,
         },
         SearchEntry {
             tab: 0,
@@ -528,69 +699,9 @@ fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
         },
         SearchEntry {
             tab: 1,
-            section: st.network.takeover,
-            label: t().studio.network,
-            keywords: "dns tun",
-        },
-        SearchEntry {
-            tab: 1,
-            section: st.network.ports,
-            label: st.network.port,
-            keywords: st.network.keywords,
-        },
-        SearchEntry {
-            tab: 1,
-            section: st.network.ports,
-            label: st.network.fallback,
-            keywords: st.network.fallback_hint,
-        },
-        SearchEntry {
-            tab: 1,
             section: st.network.ports,
             label: st.network.allow_lan,
             keywords: st.network.allow_lan_keywords,
-        },
-        SearchEntry {
-            tab: 1,
-            section: st.network.ports,
-            label: st.network.ipv6,
-            keywords: "ipv6",
-        },
-        SearchEntry {
-            tab: 1,
-            section: st.network.ports,
-            label: st.network.sniffer,
-            keywords: st.network.sniffer_keywords,
-        },
-        SearchEntry {
-            tab: 2,
-            section: st.security.title,
-            label: st.system.fail_closed,
-            keywords: st.security.keywords,
-        },
-        SearchEntry {
-            tab: 2,
-            section: st.security.title,
-            label: st.system.vault,
-            keywords: st.system.keywords,
-        },
-        SearchEntry {
-            tab: 2,
-            section: st.dns.title,
-            label: st.system.secure_dns,
-            keywords: "doh dot dns",
-        },
-        SearchEntry {
-            tab: 2,
-            section: st.dns.title,
-            label: st.dns.custom,
-            keywords: st.dns.keywords,
-        },
-        SearchEntry {
-            tab: 3,
-            section: t().files.backup.title,
-            label: t().studio.migration,
-            keywords: t().studio.migration_keywords,
         },
         SearchEntry {
             tab: 3,
@@ -598,44 +709,19 @@ fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
             label: t().tray.data_folder,
             keywords: "data profiles bin",
         },
-        SearchEntry {
-            tab: 3,
-            section: t().geo.title,
-            label: t().geo.title,
-            keywords: "geoip geosite mmdb",
-        },
-        SearchEntry {
-            tab: 4,
-            section: t().groups.probe_settings,
-            label: t().groups.probe_target,
-            keywords: st.advanced.keywords,
-        },
-        SearchEntry {
-            tab: 4,
-            section: st.advanced.view_config,
-            label: st.advanced.view_config,
-            keywords: "yaml config",
-        },
-        SearchEntry {
-            tab: 4,
-            section: st.section_reset,
-            label: st.advanced.reset,
-            keywords: st.advanced.reset_keywords,
-        },
-        SearchEntry {
-            tab: 5,
-            section: t().update.title,
-            label: t().update.auto_check,
-            keywords: t().update.keywords,
-        },
-        SearchEntry {
-            tab: 5,
-            section: st.about.title,
-            label: st.about.license,
-            keywords: st.about.keywords,
-        },
     ];
+    let updates = SearchEntry {
+        tab: 5,
+        section: t().update.title,
+        label: t().update.auto_check,
+        keywords: t().update.keywords,
+    };
+    common.into_iter().chain(desktop).chain([updates])
+}
 
+fn search_rows(i: Inputs, query: &str) -> impl IntoElement {
+    let st = &t().settings;
+    let labels = tab_labels();
     let mut list = view().pt_2().pb_6().gap_1().child(
         text(st.search_results)
             .text_size(px(TEXT_BODY))
@@ -644,7 +730,7 @@ fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
             .pb_2(),
     );
     let mut hits = 0usize;
-    for entry in entries {
+    for entry in search_entries() {
         let tab_name = labels[entry.tab];
         let hay = format!(
             "{} {} {} {}",
@@ -659,6 +745,7 @@ fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
         list = list.child(
             button()
                 .w_full()
+                .test_id(&format!("settings-hit-{hits}"))
                 .min_h(px(44.))
                 .px(px(12.))
                 .mx(px(-10.))
@@ -696,7 +783,7 @@ fn search_results_view(i: Inputs, query: &str) -> impl IntoElement {
 
 /// B4 two-column split section: ~22% left column with linear icon + title,
 /// ~78% right column with a single cardless column of settings. Consecutive
-/// groups are separated by one faint hairline; nothing divides a group inside.
+/// groups share the section header divider.
 pub(super) fn split_section(
     icon: &'static str,
     heading: &'static str,
@@ -712,7 +799,11 @@ pub(super) fn split_section(
         .when(!narrow, |v| {
             // Keep left-aligned so icons across groups of varying title widths
             // share a single vertical axis aligned with the page title and logo.
-            v.w(px(LEFT_COL_W))
+            // The column flexes (22%, clamped) so the right-hand inputs keep
+            // priority at every width instead of a fixed pixel slice.
+            v.w(relative(0.22))
+                .min_w(px(118.))
+                .max_w(px(LEFT_COL_W + 24.))
                 .flex_shrink(0.)
                 .pt(px(if align_top { 10. } else { 16. }))
         })
@@ -736,7 +827,6 @@ pub(super) fn split_section(
         );
 
     let outer = view().test_id("settings-group").w_full();
-    // A hairline belongs to the group that follows it and spans both columns.
     let outer = if first {
         outer.pt(px(12.))
     } else {
@@ -758,18 +848,18 @@ pub(super) fn split_section(
     }
 }
 
-/// Cardless, dividerless 44px toggle row with right-aligned tactile switch.
 pub(super) fn b4_toggle(
-    label: &'static str,
+    label: impl Into<String>,
     subtitle: Option<String>,
     active: bool,
     enabled: bool,
     press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     let hover = hover_fill();
     let has_sub = subtitle.as_ref().is_some_and(|s| !s.is_empty());
     button()
-        .accessibility_label(label)
+        .accessibility_label(label.clone())
         .w_full()
         .min_h(px(if has_sub { 54. } else { 44. }))
         .py(px(if has_sub { 8. } else { 5. }))
@@ -806,7 +896,7 @@ pub(super) fn b4_toggle(
         .child(toggle_track(active))
 }
 
-/// Cardless, dividerless 44px setting row with right-aligned control.
+/// Setting row with right-aligned control.
 pub(super) fn b4_row(
     label: &'static str,
     subtitle: Option<String>,
@@ -864,6 +954,44 @@ pub(super) fn b4_nav(label: &'static str, press: impl Fn() + 'static) -> impl In
         .child(symbol(ICON_CHEVRON, 15., muted()))
 }
 
+pub(super) fn b4_nav_sub(
+    label: &'static str,
+    subtitle: Option<String>,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let has_sub = subtitle.as_ref().is_some_and(|s| !s.is_empty());
+    button()
+        .accessibility_label(label)
+        .w_full()
+        .min_h(px(if has_sub { 54. } else { 44. }))
+        .py(px(if has_sub { 8. } else { 5. }))
+        .rounded(px(CONTROL_RADIUS))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .cursor_pointer()
+        .hover(|s| s.bg(hover_fill()))
+        .active(|s| s.opacity(PRESSED_OPACITY))
+        .on_press(press)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(
+                    text(label)
+                        .text_size(px(TEXT_BODY))
+                        .text_color(ink())
+                        .number_of_lines(1),
+                )
+                .when_some(subtitle.filter(|s| !s.is_empty()), |v, sub| {
+                    v.child(text(sub).text_size(px(TEXT_SMALL)).text_color(muted()))
+                }),
+        )
+        .child(symbol(ICON_CHEVRON, 15., muted()))
+}
+
 pub(super) fn b4_info_row(label: impl Into<String>, value: impl Into<String>) -> AnyElement {
     view()
         .w_full()
@@ -879,9 +1007,11 @@ pub(super) fn b4_info_row(label: impl Into<String>, value: impl Into<String>) ->
         )
         .child(
             text(value.into())
+                .flex_1()
+                .min_w(px(0.))
+                .text_right()
                 .text_size(px(TEXT_SMALL))
-                .text_color(muted())
-                .number_of_lines(1),
+                .text_color(muted()),
         )
         .into_element()
 }

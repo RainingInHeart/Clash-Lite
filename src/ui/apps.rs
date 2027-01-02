@@ -102,6 +102,7 @@ fn linux_rows(ps: &str) -> Vec<(u32, u32, String)> {
         })
         .collect()
 }
+
 pub(super) fn discover() -> Vec<Application> {
     let mut map = BTreeMap::new();
     #[cfg(windows)]

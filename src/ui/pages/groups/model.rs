@@ -1,8 +1,11 @@
 use super::*;
-use std::borrow::Cow;
+pub(super) use clashlite::proxy::members::group_regions;
+use clashlite::proxy::members::{
+    contains_lowered, lower_query, matches_query_lowered, sort_members,
+};
 
 pub(in crate::ui) fn node_columns(width: f32) -> usize {
-    ((width - 26. + 8.) / 180.).floor().max(1.) as usize
+    ((width - 26. + 8.) / 180.).floor().clamp(1., 5.) as usize
 }
 
 /// Number of collapsed node rows that fit inside the viewport without vertical scrolling.
@@ -12,81 +15,6 @@ pub(in crate::ui) fn node_rows(body_height: f32) -> usize {
     const CHROME: f32 = 292.;
     const ROW_PITCH: f32 = 70.;
     ((body_height - CHROME + 8.) / ROW_PITCH).floor().max(2.) as usize
-}
-// Measured nodes first by delay, then timeouts, then untested. Ties keep profile order.
-fn sort_members(members: &mut [&String], nodes: &BTreeMap<String, Node>, by_delay: bool) {
-    if by_delay {
-        // Cached keys: one map lookup per member instead of one per comparison.
-        // sort_by_cached_key is stable, so equal keys keep profile order.
-        members.sort_by_cached_key(|n| match nodes.get(n.as_str()).and_then(|v| v.delay) {
-            Some(t) if t > 0 => (0, t),
-            Some(_) => (1, 0),
-            None => (2, 0),
-        });
-    }
-}
-
-/// Lowercase a query once for a whole member scan; borrows when it is already
-/// lowercase ASCII (the shape callers pass after trimming) instead of allocating.
-fn lower_query(query: &str) -> Cow<'_, str> {
-    if query.is_ascii() && !query.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Borrowed(query)
-    } else if query.is_ascii() {
-        Cow::Owned(query.to_ascii_lowercase())
-    } else {
-        Cow::Owned(query.to_lowercase())
-    }
-}
-
-/// Case-insensitive substring test for an already-lowercased needle. ASCII text
-/// matches byte-wise with no allocation; anything else falls back to a Unicode
-/// lowercase of the haystack only (the needle is reused across members).
-fn contains_lowered(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if haystack.is_ascii() && needle_lower.is_ascii() {
-        let h = haystack.as_bytes();
-        let n = needle_lower.as_bytes();
-        n.len() <= h.len()
-            && h.windows(n.len())
-                .any(|w| w.iter().zip(n).all(|(a, b)| a.eq_ignore_ascii_case(b)))
-    } else {
-        haystack.to_lowercase().contains(needle_lower)
-    }
-}
-
-pub(super) fn matches_query_lowered(name: &str, meta: Option<&Node>, needle_lower: &str) -> bool {
-    contains_lowered(name, needle_lower)
-        || meta.is_some_and(|v| contains_lowered(&v.kind, needle_lower))
-}
-pub(super) fn group_regions(
-    g: &Group,
-    nodes: &BTreeMap<String, Node>,
-) -> (usize, Vec<(String, usize)>) {
-    let mut counts = HashMap::<Cow<'static, str>, usize>::with_capacity(g.members.len().min(64));
-    for name in &g.members {
-        let kind = nodes.get(name.as_str()).map(|v| v.kind.as_str());
-        if let Some(code) = clashlite::regions::node_region_cow(name, kind) {
-            *counts.entry(code).or_default() += 1;
-        }
-    }
-    let servers: usize = counts.values().sum();
-    let mut regions: Vec<(String, usize)> = Vec::with_capacity(counts.len());
-    regions.extend(
-        counts
-            .into_iter()
-            .map(|(code, count)| (code.into_owned(), count)),
-    );
-    // Most nodes first; names that give no region go last. Equal counts keep
-    // region-code order, matching the previous BTreeMap ordering.
-    regions.sort_by(|a, b| {
-        a.0.is_empty()
-            .cmp(&b.0.is_empty())
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    (servers, regions)
 }
 #[cfg(test)]
 pub(super) fn matches_query(name: &str, meta: Option<&Node>, query: &str) -> bool {
@@ -98,6 +26,75 @@ pub(super) fn matches_query(name: &str, meta: Option<&Node>, query: &str) -> boo
     let lowered = lower_query(query);
     matches_query_lowered(name, meta, &lowered)
 }
+/// Pre-lowercased search text for one node: exactly the strings
+/// [`matches_query_lowered`] tests (name and kind), lowercased once when the
+/// index is built instead of once per member per keystroke.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct NodeSearchText {
+    pub(super) name_lower: String,
+    pub(super) kind_lower: String,
+}
+
+/// Cache of lowercased search texts keyed by the snapshot they were built
+/// from, aligned position-for-position with one group's members (each
+/// board owns a fixed group, like `RegionsCache` in the parent module).
+/// Only a [`std::sync::Weak`] is kept, so an old snapshot is never pinned
+/// in memory between searches: the next snapshot rebuilds the texts on
+/// first use. Alignment means a search scans the cached texts by index
+/// with no per-member map lookup and no per-member lowercasing.
+#[derive(Default)]
+pub(super) struct SearchIndexCache {
+    snapshot: std::sync::Weak<Snapshot>,
+    group_name: String,
+    texts: Vec<NodeSearchText>,
+}
+
+impl SearchIndexCache {
+    pub(super) fn texts(&mut self, snapshot: &Arc<Snapshot>, group: &Group) -> &[NodeSearchText] {
+        let key = Arc::downgrade(snapshot);
+        if !self.snapshot.ptr_eq(&key) || self.group_name != group.name {
+            self.texts = group
+                .members
+                .iter()
+                .map(|name| NodeSearchText {
+                    name_lower: name.to_lowercase(),
+                    kind_lower: snapshot
+                        .nodes
+                        .get(name.as_str())
+                        .map(|node| node.kind.to_lowercase())
+                        .unwrap_or_default(),
+                })
+                .collect();
+            self.group_name = group.name.clone();
+            self.snapshot = key;
+        }
+        &self.texts
+    }
+}
+
+/// Query test against a cached lowercased text when one is supplied for
+/// this member. Without one (uncached scan, or a texts slice that does not
+/// align with the group) it falls back to [`matches_query_lowered`], so
+/// results match the uncached scan exactly: for non-empty needles
+/// `lowered.contains(needle)` is the same test as
+/// `contains_lowered(original, needle)`, ASCII and Unicode alike. A member
+/// with no snapshot entry caches an empty kind, matching the
+/// no-metadata case of the uncached test.
+fn matches_query_indexed(
+    name: &str,
+    meta: Option<&Node>,
+    needle_lower: &str,
+    entry: Option<&NodeSearchText>,
+) -> bool {
+    if let Some(entry) = entry {
+        return entry.name_lower.contains(needle_lower) || entry.kind_lower.contains(needle_lower);
+    }
+    matches_query_lowered(name, meta, needle_lower)
+}
+
+/// Uncached scan, kept as the test oracle for [`filtered_members_indexed`]
+/// (production boards always go through the cache).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn filtered_members<'a>(
     g: &'a Group,
@@ -109,12 +106,61 @@ pub(super) fn filtered_members<'a>(
     region: Option<&str>,
     by_delay: bool,
 ) -> Vec<&'a String> {
+    filtered_members_inner(
+        g, nodes, None, global_q, group_q, hide, favorites, region, by_delay,
+    )
+}
+
+/// [`filtered_members`] reusing cached search texts from
+/// [`SearchIndexCache::texts`] for this group and snapshot, aligned with
+/// `g.members`. Output is identical to the uncached scan; only the
+/// per-member lowercasing (and its allocations) is avoided. A texts slice
+/// that does not align with the group falls back to the uncached test.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filtered_members_indexed<'a>(
+    g: &'a Group,
+    nodes: &BTreeMap<String, Node>,
+    texts: &[NodeSearchText],
+    global_q: &str,
+    group_q: &str,
+    hide: bool,
+    favorites: Option<&std::collections::BTreeSet<String>>,
+    region: Option<&str>,
+    by_delay: bool,
+) -> Vec<&'a String> {
+    filtered_members_inner(
+        g,
+        nodes,
+        Some(texts),
+        global_q,
+        group_q,
+        hide,
+        favorites,
+        region,
+        by_delay,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filtered_members_inner<'a>(
+    g: &'a Group,
+    nodes: &BTreeMap<String, Node>,
+    texts: Option<&[NodeSearchText]>,
+    global_q: &str,
+    group_q: &str,
+    hide: bool,
+    favorites: Option<&std::collections::BTreeSet<String>>,
+    region: Option<&str>,
+    by_delay: bool,
+) -> Vec<&'a String> {
     // Lowercase each query once per scan, never per member.
     let global_lower = lower_query(global_q);
     let group_lower = lower_query(group_q);
     let group_matches_global = global_lower.is_empty() || contains_lowered(&g.name, &global_lower);
+    // Cached texts only apply when they align with this group's members.
+    let texts = texts.filter(|texts| texts.len() == g.members.len());
     let mut members: Vec<&String> = Vec::with_capacity(g.members.len());
-    for n in &g.members {
+    for (pos, n) in g.members.iter().enumerate() {
         let meta = nodes.get(n.as_str());
         if hide && meta.and_then(|v| v.delay) == Some(0) {
             continue;
@@ -128,10 +174,11 @@ pub(super) fn filtered_members<'a>(
         {
             continue;
         }
-        if !group_matches_global && !matches_query_lowered(n, meta, &global_lower) {
+        let entry = texts.map(|texts| &texts[pos]);
+        if !group_matches_global && !matches_query_indexed(n, meta, &global_lower, entry) {
             continue;
         }
-        if !group_lower.is_empty() && !matches_query_lowered(n, meta, &group_lower) {
+        if !group_lower.is_empty() && !matches_query_indexed(n, meta, &group_lower, entry) {
             continue;
         }
         members.push(n);
@@ -224,7 +271,7 @@ pub(super) fn format_delay(ms: Option<u64>) -> String {
 
 #[test]
 fn compact_rows() {
-    assert_eq!([520., 750., 1330.].map(node_columns), [2, 4, 7]);
+    assert_eq!([520., 750., 1330.].map(node_columns), [2, 4, 5]);
 }
 
 #[test]
@@ -332,12 +379,12 @@ fn node_columns_boundaries_across_widths() {
         (917., 4),
         (918., 5),
         (1097., 5),
-        (1098., 6),
-        (1100., 6),
-        (1277., 6),
-        (1278., 7),
-        (1330., 7),
-        (2000., 11),
+        (1098., 5),
+        (1100., 5),
+        (1277., 5),
+        (1278., 5),
+        (1330., 5),
+        (2000., 5),
     ] {
         assert_eq!(node_columns(width), expected, "width {width}");
     }
@@ -882,4 +929,199 @@ fn thousand_nodes_filter_region_sort_and_nested_delay() {
     assert!(matches_query("SG-01", None, "sg"));
 
     eprintln!("thousand-node synthetic total: {:?}", total_start.elapsed());
+}
+
+#[test]
+fn search_index_cache_hits_same_snapshot_and_invalidates_on_new_snapshot() {
+    let mk = |kind: &str, delay: Option<u64>| Node {
+        kind: kind.into(),
+        delay,
+        ..Default::default()
+    };
+    let snapshot = Arc::new(Snapshot {
+        nodes: [
+            ("HK-香港01", mk("Shadowsocks", Some(120))),
+            ("SG-01", mk("Vmess", Some(45))),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect(),
+        ..Default::default()
+    });
+    let group = Group {
+        name: "Auto".into(),
+        kind: "URLTest".into(),
+        now: "SG-01".into(),
+        members: ["HK-香港01", "SG-01", "Auto"].map(str::to_owned).into(),
+        ..Default::default()
+    };
+    let mut cache = SearchIndexCache::default();
+    let texts = cache.texts(&snapshot, &group).to_vec();
+    assert_eq!(texts.len(), group.members.len());
+    assert_eq!(texts[0].name_lower, "hk-香港01");
+    assert_eq!(texts[0].kind_lower, "shadowsocks");
+    assert_eq!(texts[1].kind_lower, "vmess");
+    // The nested-group member has no snapshot entry: empty kind, name kept.
+    assert_eq!(texts[2].name_lower, "auto");
+    assert_eq!(texts[2].kind_lower, "");
+
+    // Same snapshot (even through another Arc clone) is a hit: the cached
+    // slice keeps its allocation instead of being rebuilt.
+    let first_texts = texts.to_vec();
+    let cached_ptr = cache.texts(&snapshot, &group).as_ptr();
+    let same = Arc::clone(&snapshot);
+    assert_eq!(cache.texts(&same, &group), first_texts.as_slice());
+    assert_eq!(cache.texts(&same, &group).as_ptr(), cached_ptr);
+
+    // A new snapshot allocation invalidates: kind changes are picked up.
+    let mut updated = Arc::clone(&snapshot);
+    Arc::make_mut(&mut updated)
+        .nodes
+        .insert("SG-01".into(), mk("Trojan", Some(45)));
+    let texts = cache.texts(&updated, &group).to_vec();
+    assert_eq!(texts[1].kind_lower, "trojan");
+    assert_eq!(texts[0].kind_lower, "shadowsocks");
+
+    // A different group on the same snapshot also rebuilds (aligned texts).
+    let other = Group {
+        name: "Other".into(),
+        members: vec!["SG-01".into()],
+        ..Default::default()
+    };
+    let texts = cache.texts(&updated, &other).to_vec();
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0].kind_lower, "trojan");
+}
+
+#[test]
+fn search_index_matches_uncached_filtering_across_queries_regions_and_sort() {
+    let mk = |kind: &str, delay: Option<u64>| Node {
+        kind: kind.into(),
+        delay,
+        ..Default::default()
+    };
+    let snapshot = Arc::new(Snapshot {
+        nodes: [
+            ("HK-香港01", mk("Shadowsocks", Some(120))),
+            ("HK-02", mk("Shadowsocks", Some(0))),
+            ("SG-01", mk("Vmess", Some(45))),
+            ("JP-01", mk("Trojan", Some(80))),
+            ("US-01", mk("Shadowsocks", None)),
+            ("Premium 01", mk("Shadowsocks", Some(10))),
+            ("ÄBC-01", mk("Hysteria2", Some(0))),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect(),
+        ..Default::default()
+    });
+    // "Auto" intentionally has no snapshot entry (nested group member).
+    let group = Group {
+        name: "Auto".into(),
+        kind: "URLTest".into(),
+        now: "SG-01".into(),
+        members: [
+            "HK-香港01",
+            "HK-02",
+            "SG-01",
+            "JP-01",
+            "US-01",
+            "Premium 01",
+            "ÄBC-01",
+            "Auto",
+        ]
+        .map(str::to_owned)
+        .into(),
+        ..Default::default()
+    };
+    fn names(v: Vec<&String>) -> Vec<&str> {
+        v.iter().map(|s| s.as_str()).collect()
+    }
+    let favs: std::collections::BTreeSet<String> =
+        ["SG-01", "JP-01", "HK-香港01"].map(str::to_owned).into();
+    let empty_favs = std::collections::BTreeSet::new();
+    let mut cache = SearchIndexCache::default();
+    let cached_ptr = cache.texts(&snapshot, &group).as_ptr();
+    let queries = [
+        ("", ""),
+        ("", "香港"),
+        ("", "hk"),
+        ("", "HK"),
+        ("", "vmess"),
+        ("", "VMESS"),
+        ("", "äbc"),
+        ("", "ÄBC"),
+        ("", "shadow"),
+        ("", "auto"),
+        ("aut", "sg"),
+        ("zz", ""),
+    ];
+    for (global_q, group_q) in queries {
+        for hide in [false, true] {
+            for region in [None, Some("HK"), Some("SG"), Some("")] {
+                for by_delay in [false, true] {
+                    for favorites in [None, Some(&favs), Some(&empty_favs)] {
+                        let expected = names(filtered_members(
+                            &group,
+                            &snapshot.nodes,
+                            global_q,
+                            group_q,
+                            hide,
+                            favorites,
+                            region,
+                            by_delay,
+                        ));
+                        let texts = cache.texts(&snapshot, &group);
+                        let got = names(filtered_members_indexed(
+                            &group,
+                            &snapshot.nodes,
+                            texts,
+                            global_q,
+                            group_q,
+                            hide,
+                            favorites,
+                            region,
+                            by_delay,
+                        ));
+                        assert_eq!(
+                            got,
+                            expected,
+                            "cached != uncached for global={global_q:?} group={group_q:?} \
+                             hide={hide} region={region:?} by_delay={by_delay} \
+                             favorites={}",
+                            favorites.is_some()
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // One snapshot, one group: every scan above reused the single build
+    // (the cached slice allocation never changed).
+    assert_eq!(cache.texts(&snapshot, &group).as_ptr(), cached_ptr);
+    // A misaligned texts slice falls back to the uncached result.
+    let short = cache.texts(&snapshot, &group)[..2].to_vec();
+    assert_eq!(
+        names(filtered_members_indexed(
+            &group,
+            &snapshot.nodes,
+            &short,
+            "",
+            "sg",
+            false,
+            None,
+            None,
+            false
+        )),
+        names(filtered_members(
+            &group,
+            &snapshot.nodes,
+            "",
+            "sg",
+            false,
+            None,
+            None,
+            false
+        ))
+    );
 }

@@ -6,7 +6,7 @@ pub(in crate::ui) mod links;
 pub(crate) mod logs;
 mod probes;
 mod rules;
-mod settings;
+pub(super) mod settings;
 mod update;
 pub(super) use custom::CustomForm;
 pub(super) use home::home;

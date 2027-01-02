@@ -2,17 +2,26 @@
 
 [返回首页](../README.md)
 
-Clash Lite 是一款以低后台占用为目标的桌面代理客户端。Rust 管理托盘、窗口和网络，界面用 [NSH](https://nsh.dev/) 绘制，随包提供的 [Concord v0.1.1+3](https://github.com/concord-net/concord/releases/tag/v0.1.1%2B3) 负责转发。关闭窗口后，代理仍可继续工作。
+Clash Lite 支持 Windows、macOS、Linux 和 Android。桌面端用 Rust 管理托盘、窗口和网络，界面用 [NSH](https://nsh.dev/) 绘制，随包提供的 [Concord v0.1.1+5](https://github.com/ClashLite/concord/releases/tag/v0.1.1%2B5) 负责转发。关闭窗口后，代理仍可继续工作。
 
 [构建与启动](#构建与启动) · [架构与 UI 实现](ARCHITECTURE.md) · [贡献指南](../CONTRIBUTING.md) · [非商业许可](../LICENSE)
 
 **源码公开，限非商业用途。** 欢迎个人使用、学习、修改和提交 PR。未经另行授权，请勿将 Clash Lite 原创代码用于盈利，例如售卖客户端、付费分发或作为收费代理服务的一部分提供。具体授权和例外见 [PolyForm Noncommercial 1.0.0](../LICENSE)。再分发请保留许可和 [必要声明](../NOTICE)。Concord、第三方依赖和数据分别遵循各自许可。
 
+## Android 快速上手
+
+1. 使用 Android 9 及以上的 ARM64 设备，从[官网下载页](https://clashlite.github.io/ClashLite-web/download.html#android)获取 APK。
+2. 在「订阅」导入链接或本地文件，回到首页点击电源按钮。首次连接时，允许系统 VPN 请求。
+3. 在「节点」测速并选择线路，在「规则」选择由 VPN 接管或排除的应用。为单个应用指定节点需要 Android 10 及以上。
+4. 连接后可通过通知栏和快捷设置磁贴控制 VPN。手机只提供开机提醒，代理端口仅限本机使用。
+
+旧版 0.1.x 用户请通过原更新入口或直接覆盖安装 0.6.2，保留订阅与设置。之后的更新由主仓库提供。Android 8 请保留旧版。开发和构建步骤见 [Android 手册](ANDROID.md)。
+
 ## 快速参与
 
 使用 Rust 和 Python 3.9+，按[构建说明](#构建与启动)准备平台依赖，然后运行 `cargo dev`。首次启动需下载并校验内核和地理数据。Windows 有可用配置后默认尝试开启系统代理，已有代理正在使用时请先阅读 [Windows 网络接入](#windows-网络接入)。
 
-想改界面可以从 [ui.rs](../src/ui.rs) 开始。欢迎从自己的 Fork 向 `main` 提交 PR，详见[本地验证、截图和评审流程](../CONTRIBUTING.md)。
+想改界面可以从 [src/ui/mod.rs](../src/ui/mod.rs) 开始。欢迎从自己的 Fork 向 `main` 提交 PR，详见[本地验证、截图和评审流程](../CONTRIBUTING.md)。
 
 ## 功能
 
@@ -20,7 +29,11 @@ Clash Lite 是一款以低后台占用为目标的桌面代理客户端。Rust �
 
 首页集中显示内核状态、当前订阅和实时流量：实时流量卡片显示当前下载和上传速率及峰值、最近约一分钟的面积图，以及本次、今日和本月的用量。在首页打开「自定义首页」，可选择实时流量、当前订阅、策略组、网站连通性和网络保护等卡片，代理控制始终保留。侧栏可切换首页、代理、订阅、连接、规则、日志、测试与设置，底部按钮可将侧栏收起为图标。内容区足够宽时，首页（显示实时流量卡片时）和设置页切换为双栏。默认页面可通过下拉框选择，支持方向键、Enter 和 Esc。设置页顶部可搜索设置项，并可在「卡片」和「折叠」之间切换：卡片视图按首页方式展开各组设置，宽窗口按内容高度均衡分两栏，并把「关于」与「版本与更新」排在一起；折叠视图按分组展开或收起。视图选择和展开状态会随设置保存。可保存主题、默认页面、界面语言、混合端口及冲突时自动顺延选项。「系统设置」提供开机自启、启动时恢复系统代理、断网保护（仅在主程序仍运行且内核异常时保留系统代理）、内核自动重启、加密 DNS（Cloudflare DoH / DoT）和保护订阅链接；内核意外退出时默认自动重启，5 分钟内最多 3 次（间隔 1、5、15 秒），并尝试恢复原来的系统代理或 TUN，开启断网保护时重启期间保持保护。达到重启上限后，首页会提示检查日志或配置，可点「立即重试」手动启动。手动重试不会重置 5 分钟内的自动重启次数。「Geo 数据」默认使用随包数据，可立即更新或恢复随包数据。默认数据源为 MetaCubeX meta-rules-dat，也可填写自定义 HTTPS 地址。自动更新默认关闭，可选择每天、每周或每 30 天。首次启用且此前未更新过时，客户端会在内核提供 HTTP 代理后下载。新数据通过内核试加载后才会启用，并重启运行中的内核。更新失败后，本次运行内至少等待 6 小时才会自动重试，仍可手动更新。恢复随包数据会重新计算更新周期。「目录」可打开数据、订阅和程序目录。界面语言默认跟随系统，目前提供简体中文和英文，系统语言不在其中时显示英文；切换后立即生效，托盘菜单同步更新。内核版本只读。Windows 和 Linux 可在「本地代理」开启「允许局域网连接」（默认关闭）：代理端口改为监听所有网卡，只接受回环、私有和链路本地地址的连接，控制接口仍只监听本机。运行中显示本机局域网地址，修改会重启服务。macOS 的系统代理检测要求端口只监听本机，因此暂不提供该选项。
 
-订阅页按来源管理配置，每个本地文件或 HTTP(S) 链接对应一张卡片。导入框也接受 ss、vmess、vless、trojan、hysteria2、tuic 分享链接和 Base64 节点列表，会自动生成「节点选择」「自动选择」分组。首次导入自动选中，之后可切换、更新、重命名、更换来源或移除。旧版已选的文件会保留为本地订阅。更新会重读文件或重新下载，校验通过后才替换缓存。更换本地文件会同时保存名称。移除当前订阅会选中列表中第一份剩余配置，移除最后一份前需停止服务。
+订阅页按来源管理配置，每个本地文件或 HTTP(S) 链接对应一张卡片。导入框也接受 HTTP、SS、VMess、VLESS、Trojan、Hysteria2（含 hy2）、TUIC、AnyTLS 分享链接和 Base64 节点列表，会自动生成「节点选择」「自动选择」分组。首次导入自动选中，之后可切换、更新、重命名、更换来源或移除。旧版已选的文件会保留为本地订阅。更新会重读文件或重新下载，校验通过后才替换缓存。更换本地文件会同时保存名称。移除当前订阅会选中列表中第一份剩余配置，移除最后一份前需停止服务。
+
+单独粘贴 `http://主机:端口` 时按 HTTP 节点处理，可在末尾加 `/` 和 `#节点名称`。带订阅路径或查询参数的 HTTP 地址，以及 HTTPS 地址，按远程订阅处理。订阅地址的 `#` 备注随链接保存，不参与请求和重复判断。链接中请勿写入账号密码。
+
+多节点建议每行一条。名称能保留空格和加号，百分号编码只解码一次。列表中的空行和整行 `#` 注释会跳过。遇到无效或不支持的节点链接会整份拒绝，更新失败时可以继续使用上次的配置。
 
 本地订阅点「编辑文件」进入内置 YAML / JSON 编辑器，支持行号、键盘选区、复制粘贴和撤销，状态栏按当前行提示常用规则写法。选择「保存并应用」会先校验，再写入原文件并更新订阅。校验失败或原文件已被其他程序修改时不写入。若后续应用失败，已保存的源文件与运行快照可能不同。「管理 → 更换本地文件」可单独替换来源。
 
@@ -68,9 +81,11 @@ Windows 优先下载同架构的 EXE 安装包。下载完成后可选「稍后�
 
 macOS 下载 DMG，退出旧版后将新版应用拖入「应用程序」替换。Linux 和缺少对应安装程序的版本使用 ZIP，校验后退出旧版并解压到新目录。
 
-本地打包先运行 `python scripts/package.py` 生成并校验 ZIP（可用 `--verify` 单独校验已有 ZIP，`--skip-build` 复用已编译二进制，`--output-dir` 指定输出目录），再运行 `python scripts/installer.py` 生成当前平台的全部安装包（可用 `--formats` 选择子集，如 `deb,tar.gz` 或 `dmg`）。产物默认都在 `target/`。Windows 需要 Inno Setup 6，macOS 使用系统提供的 `sips`、`iconutil`、`hdiutil`、`pkgbuild` 和 `productbuild`，Linux 需要 `dpkg-deb`（DEB）、`rpmbuild`（RPM）和 `appimagetool`（AppImage），`TAR.GZ` 仅需 Python 标准库。运行 `python3 -m unittest scripts/test_packaging.py -v` 可离线验证打包与发布校验脚本。
+要验证单个包，可直接选择[平台、架构与格式](../CONTRIBUTING.md#单包验证)。Android 默认生成 ARM64 Dev APK，详见[编译和复测](ANDROID.md#编译和复测)。
 
-维护者通过 [Desktop release](../.github/workflows/release.yml) 手动发版，流程见[贡献指南](../CONTRIBUTING.md#手动发布)。三端一起发布。Alpha、Beta、RC 可从其他分支发布，使用本次增量说明；RC 用于代码冻结后的候选发布验收。正式版只从 main 发布，汇总上个正式版以来已合入的更新。详见[更新日志](../ChangeLog.md)。
+桌面端本地打包先运行 `python scripts/package.py` 生成并校验 ZIP（可用 `--verify` 单独校验已有 ZIP，`--skip-build` 复用已编译二进制，`--output-dir` 指定输出目录），再运行 `python scripts/installer.py` 生成当前平台的全部安装包（可用 `--formats` 选择子集，如 `deb,tar.gz` 或 `dmg`）。产物默认都在 `target/`。Windows 需要 Inno Setup 6，macOS 使用系统提供的 `sips`、`iconutil`、`hdiutil`、`pkgbuild` 和 `productbuild`，Linux 需要 `dpkg-deb`（DEB）、`rpmbuild`（RPM）和 `appimagetool`（AppImage），`TAR.GZ` 仅需 Python 标准库。运行 `python3 -m unittest scripts/test_packaging.py -v` 可离线验证打包与发布校验脚本。
+
+维护者通过 [Release](../.github/workflows/release.yml) 手动发版，流程见[贡献指南](../CONTRIBUTING.md#手动发布)。Windows、macOS、Linux 和 Android 在同一版本下发布。RC 可从其他分支发布，使用本次增量说明。RC 用于代码冻结后的候选验收。正式版只从 `main` 发布，汇总上个正式版以来已合入的更新。详见[更新日志](../ChangeLog.md)。
 
 ## 实时开发
 
@@ -154,7 +169,7 @@ flowchart LR
 应用流量直接经过 Concord。窗口只接收显示所需的数据，关闭窗口不会销毁后台服务。详见[进程生命周期和端口修改流程](ARCHITECTURE.md)。
 
 - `src/main.rs` 启动服务线程，并用 NSH 打开窗口和托盘。关闭窗口只隐藏界面。托盘和窗口把 `Message` 送进服务线程，服务线程把 `Status`、代理组和连接明细送回界面。控制密钥留在服务线程。
-- [ui.rs](../src/ui.rs) 声明窗口，[shell.rs](../src/ui/shell.rs) 负责侧栏和页面外框，[tray.rs](../src/ui/tray.rs) 负责托盘菜单。各页面在 [ui/pages/](../src/ui/pages/) 下按页面分文件，首页卡片见 [dashboard.rs](../src/ui/dashboard.rs)。
+- [src/ui/mod.rs](../src/ui/mod.rs) 声明窗口，[shell.rs](../src/ui/shell.rs) 负责侧栏和页面外框，[tray.rs](../src/ui/tray.rs) 负责托盘菜单。各页面在 [ui/pages/](../src/ui/pages/) 下按页面分文件，首页卡片见 [dashboard.rs](../src/ui/dashboard.rs)。
 - `src/service.rs` 在后台线程串行执行操作，状态与消息类型在 `src/service/status.rs`，设置文件读写在 `src/service/store.rs`，只读查询、订阅任务与网络请求分别拆在 `src/service/queries.rs`、`src/service/catalog.rs` 与 `src/service/net.rs`。启停决策在 `src/service/lifecycle.rs`，内核操作和状态发布仍由服务线程负责。macOS 静默常驻时可由独立无 UI 的 `src/agent_main.rs`（`clashlite-agent`）托管后台与托盘。只有服务线程拥有 Concord 子进程。`src/core.rs` 负责校验、回环流量读取、退出检测和超时处理。
 - `src/platform/` 使用 Windows 会话事件或 Unix 文件锁及本地域套接字实现单实例。Windows 额外使用 Job Object 处理异常退出。Linux 通过父进程退出信号在客户端被强制结束时一并结束内核（带能力的 TUN 内核由普通权限守护进程看护），macOS 的内核通过 IPC 会话运行，客户端被强制结束时连接断开，内核随之退出。图标来自 CrewPier-legacy。
 

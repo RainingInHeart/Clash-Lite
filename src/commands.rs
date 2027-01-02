@@ -20,6 +20,12 @@ pub fn can_start(s: &Status) -> bool {
     s.phase == Phase::Idle && s.available && !s.yaml.is_empty() && !s.library.busy
 }
 
+/// An automatic refresh prepares a separate candidate. The committed profile
+/// remains usable until the service serially accepts that candidate.
+pub(crate) fn cached_vpn_start(s: &Status, automatic: bool) -> bool {
+    automatic && s.phase == Phase::Idle && s.available && !s.yaml.is_empty()
+}
+
 pub fn can_toggle(s: &Status, key: &str, active: bool) -> bool {
     let platform = if key == "tun" {
         crate::network::tun_supported()
@@ -29,7 +35,13 @@ pub fn can_toggle(s: &Status, key: &str, active: bool) -> bool {
     !s.tun_authorizing
         && !s.proxy_authorizing
         && platform
-        && (active || (!s.recovery && (s.phase == Phase::Running || can_start(s))))
+        && (active
+            || (!s.recovery
+                && (s.phase == Phase::Running
+                    || can_start(s)
+                    || (cfg!(target_os = "android")
+                        && key == "tun"
+                        && cached_vpn_start(s, s.library.automatic)))))
 }
 
 pub fn command(id: &str, s: &Status) -> Option<Message> {
@@ -132,7 +144,26 @@ pub fn shortcut(id: &str, s: &Status) -> Option<Message> {
     }
 }
 
+/// Builds a single-line shell command that exports the active local proxy port
+/// for terminal tools (`curl`, `git`, `npm`, etc.).
+pub fn proxy_env_command(port: u16, env_type: crate::preferences::EnvType) -> String {
+    match env_type {
+        crate::preferences::EnvType::Bash => format!(
+            "export https_proxy=http://127.0.0.1:{port} http_proxy=http://127.0.0.1:{port} all_proxy=socks5://127.0.0.1:{port}"
+        ),
+        crate::preferences::EnvType::PowerShell => format!(
+            "$env:HTTP_PROXY=\"http://127.0.0.1:{port}\"; $env:HTTPS_PROXY=\"http://127.0.0.1:{port}\"; $env:ALL_PROXY=\"socks5://127.0.0.1:{port}\""
+        ),
+        crate::preferences::EnvType::Cmd => format!(
+            "set http_proxy=http://127.0.0.1:{port} && set https_proxy=http://127.0.0.1:{port} && set all_proxy=socks5://127.0.0.1:{port}"
+        ),
+    }
+}
+
 pub fn reveal_folder(folder: &std::path::Path) {
+    if cfg!(target_os = "android") {
+        return;
+    }
     if std::fs::create_dir_all(folder).is_ok() {
         let opener = if cfg!(windows) {
             "explorer.exe"
@@ -146,17 +177,28 @@ pub fn reveal_folder(folder: &std::path::Path) {
 }
 
 pub fn open_url(url: &str) {
+    let _ = try_open_url(url);
+}
+
+pub fn try_open_url(url: &str) -> bool {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return;
+        return false;
     }
     #[cfg(windows)]
-    let _ = std::process::Command::new("rundll32")
+    let opened = std::process::Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
+        .spawn()
+        .is_ok();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let opened = std::process::Command::new("open").arg(url).spawn().is_ok();
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    let opened = std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .is_ok();
+    #[cfg(target_os = "android")]
+    let opened = crate::platform::android::open_url(url).is_ok();
+    opened
 }
 
 // Native menus size themselves to their longest entry. Match the width
@@ -220,6 +262,25 @@ pub fn phase_label(s: &Status) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vpn_can_use_a_committed_profile_only_during_automatic_refresh() {
+        let mut state = super::Status {
+            phase: super::Phase::Idle,
+            available: true,
+            yaml: "cached.yaml".into(),
+            ..Default::default()
+        };
+        state.library.busy = true;
+        assert!(super::cached_vpn_start(&state, true));
+        assert!(!super::cached_vpn_start(&state, false));
+        assert!(!super::can_start(&state));
+        state.phase = super::Phase::Starting;
+        assert!(!super::cached_vpn_start(&state, true));
+        state.phase = super::Phase::Idle;
+        state.yaml.clear();
+        assert!(!super::cached_vpn_start(&state, true));
+    }
+
     #[cfg(feature = "ui")]
     #[test]
     fn shortcuts_parse_and_only_act_when_ready() {
@@ -401,6 +462,23 @@ mod tests {
         let id = serde_json::to_string(&("A:B", "香港 & 01")).unwrap();
         assert!(
             matches!(command(&id, &s), Some(Message::Proxy(crate::proxy::Request::Select(g, n))) if g == "A:B" && n == "香港 & 01")
+        );
+    }
+
+    #[test]
+    fn proxy_env_command_formats_each_shell_style() {
+        use crate::preferences::EnvType;
+        assert_eq!(
+            proxy_env_command(7890, EnvType::Bash),
+            "export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7890"
+        );
+        assert_eq!(
+            proxy_env_command(7890, EnvType::PowerShell),
+            "$env:HTTP_PROXY=\"http://127.0.0.1:7890\"; $env:HTTPS_PROXY=\"http://127.0.0.1:7890\"; $env:ALL_PROXY=\"socks5://127.0.0.1:7890\""
+        );
+        assert_eq!(
+            proxy_env_command(7890, EnvType::Cmd),
+            "set http_proxy=http://127.0.0.1:7890 && set https_proxy=http://127.0.0.1:7890 && set all_proxy=socks5://127.0.0.1:7890"
         );
     }
 }

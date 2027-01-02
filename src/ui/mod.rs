@@ -25,6 +25,7 @@ mod windows_icons;
 #[allow(unused_imports)]
 pub(crate) use clashlite::mac_agent_tray as agent_tray;
 mod motion;
+mod platform_io;
 mod region_map;
 pub(crate) mod regions;
 mod shell;
@@ -98,7 +99,8 @@ pub(crate) fn desktop_widget_registry(
 
 use pages::*;
 use shell::shell;
-use tray::menu;
+type PolicyRows = std::rc::Rc<std::cell::RefCell<Vec<(String, String)>>>;
+
 #[derive(Clone, Copy)]
 struct Inputs {
     owner: Owner,
@@ -117,12 +119,11 @@ struct Inputs {
     live_rate: Signal<Option<clashlite::core::Rate>>,
     flow_rev: Signal<u64>,
     flow_detail: Signal<Option<std::sync::Arc<clashlite::connections::Flow>>>,
-    link_rate: Signal<Option<clashlite::core::Rate>>,
+    link_traffic: Signal<(Option<clashlite::core::Rate>, session::TrafficSamples)>,
     links: Filter,
     links_counts: Signal<(usize, usize)>,
     links_filtered: Signal<bool>,
     links_paused: Signal<bool>,
-    links_frozen: Signal<Option<session::TrafficSamples>>,
     links_close_confirm: Signal<bool>,
     rules: Filter,
     rules_view: Signal<usize>,
@@ -133,9 +134,9 @@ struct Inputs {
     /// Multi-select level bitmask for Core logs (`DEBUG=1, INFO=2, WARN=4, ERROR=8`).
     /// Defaults to `INFO | WARN | ERROR` so `DEBUG` stays off until requested.
     log_core_levels: Signal<u8>,
-    log_snapshot: Signal<Option<pages::logs::Snapshot>>,
+    log_snapshot: Signal<Option<session::LogSnapshot>>,
     log_ascending: Signal<bool>,
-    log_expanded: Signal<Option<(u64, String, String)>>,
+    log_expanded: Signal<Option<u64>>,
     proxy_search_open: Signal<bool>,
     proxy_search_focus: Signal<u64>,
     selected_group: Signal<String>,
@@ -154,6 +155,19 @@ struct Inputs {
     dns_policy: Signal<String>,
     dns_filter: Signal<String>,
     dns_error: Signal<String>,
+    /// Draft resolution mode (0 follow, 1 secure, 2 custom); None = saved mode.
+    dns_mode_draft: Signal<Option<u8>>,
+    dns_fake_ip: Signal<bool>,
+    dns_policy_modal: Signal<bool>,
+    dns_policy_batch: Signal<bool>,
+    dns_policy_rows: Signal<PolicyRows>,
+    dns_policy_rev: Signal<u64>,
+    dns_policy_error: Signal<String>,
+    dns_filter_modal: Signal<bool>,
+    dns_filter_draft: Signal<String>,
+    dns_filter_error: Signal<String>,
+    dns_saving: Signal<bool>,
+    port_custom_draft: Signal<Option<bool>>,
     geo_site: Signal<String>,
     geo_mmdb: Signal<String>,
     more: Signal<std::collections::HashSet<String>>,
@@ -192,12 +206,13 @@ struct Inputs {
     settings_query: Signal<String>,
     /// Active top tab on the Settings page (0..6).
     settings_tab: Signal<usize>,
-    /// Whether the inline Settings search bar is currently expanded.
     settings_search_open: Signal<bool>,
     /// Bitmask of expanded Settings sections; persisted like the other choices.
     settings_open: Signal<u16>,
     /// `true` shows every settings group as an open card, like the home dashboard.
     settings_cards: Signal<bool>,
+    /// `true` renders proxy nodes as full-width list rows instead of multi-column cards.
+    node_list_view: Signal<bool>,
     /// Per-section revision: only the affected section body rebuilds when service
     /// data changes, keeping the rest of the page and its controls intact.
     settings_section_rev: [Signal<u64>; SETTINGS_SECTIONS],
@@ -235,6 +250,8 @@ struct Inputs {
     shortcut_failed: Signal<[bool; 4]>,
     bypass: Signal<String>,
     bypass_error: Signal<bool>,
+    default_ua: Signal<String>,
+    default_ua_error: Signal<bool>,
     process: Signal<String>,
     target: Signal<String>,
     port: Signal<String>,
@@ -243,23 +260,22 @@ struct Inputs {
 #[cfg(not(target_os = "macos"))]
 use nsh_core::desktop::TitleBarControls;
 use nsh_core::desktop::{QuitMode, TitleBarOptions, TitleBarStyle, WindowAttributes};
-use nsh_core::element::desktop::{self, MenuItem, set_quit_mode, set_tray, tray, window};
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+use nsh_core::element::desktop::set_tray;
+#[cfg(not(target_os = "android"))]
+use nsh_core::element::desktop::{self, set_quit_mode, window};
+#[cfg(target_os = "macos")]
+use nsh_core::element::desktop::{MenuItem, tray};
 use nsh_core::prelude::*;
-/// The app draws the full-width top bar on every platform.
-const TITLE_BAR_HEIGHT: f32 = 40.;
+/// Window geometry lives in `ui_shared::tokens` (single source of truth).
 #[cfg(target_os = "macos")]
 const MAC_TRAFFIC_LIGHTS_X: f32 = 14.;
 #[cfg(target_os = "macos")]
 const MAC_TRAFFIC_LIGHTS_Y: f32 = 14.;
-const SIDEBAR_COLLAPSED_WIDTH: f32 = 66.;
-const SIDEBAR_WIDTH: f32 = 176.;
-/// Below this window width the sidebar folds to icons so pages keep room for their content.
-const NARROW_WINDOW: f32 = 860.;
-/// Keeps the collapsed sidebar and content pane readable so resizing can never crush the UI
-/// or wrap the home proxy controls onto a second row.
-const MIN_WINDOW_WIDTH: f32 = 740.;
-const MIN_WINDOW_HEIGHT: f32 = 520.;
-const CONTENT_MAX_WIDTH: f32 = 1160.;
+use crate::ui_shared::tokens::{
+    CONTENT_MAX_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, NARROW_WINDOW, SIDEBAR_COLLAPSED_WIDTH,
+    SIDEBAR_WIDTH, TITLE_BAR_HEIGHT,
+};
 /// Sections on the Settings page: general, startup, network, security, DNS, geo,
 /// advanced, folders, update and about. Shared with the persisted open mask.
 pub(super) const SETTINGS_SECTIONS: usize = 10;
@@ -330,7 +346,7 @@ pub fn App() -> impl IntoElement {
                 .locale_rev
                 .set(inputs.locale_rev.get_untracked().wrapping_add(1));
             if !session::is_helper() {
-                set_tray(menu(open, page, show_panel, inputs));
+                tray::sync_tray(open, page, show_panel, inputs);
             }
         }
     });
@@ -404,32 +420,14 @@ pub fn App() -> impl IntoElement {
         if session::is_helper() {
             #[cfg(target_os = "macos")]
             clashlite::mac_lite::client_visible(visible, page.get());
+            #[cfg(any(windows, target_os = "linux"))]
+            clashlite::desktop_agent::client_visible(visible, page.get());
         }
-        if !visible || page.get() != Page::Links {
-            inputs.links_close_confirm.set(false);
-        }
-        inputs.feedback.on_page_change(page.get());
-        if !visible {
-            inputs.on_window_hidden();
-        }
-        if !visible || page.get() != Page::Settings {
-            inputs.confirm_fail_open.set(false);
-            inputs.confirm_reset.set(false);
-        }
-        if !visible || page.get() != Page::Proxy {
-            inputs.node_detail.set(None);
-            inputs.proxy_modal.set(None);
-        }
-        if !visible || page.get() != Page::Files {
-            inputs.files.conceal();
-        }
+        inputs.on_page_change(page.get(), visible);
         if !session::is_helper() {
-            set_tray(menu(open, page, show_panel, inputs));
+            tray::sync_tray(open, page, show_panel, inputs);
         }
         if visible {
-            if page.get() == Page::Links {
-                inputs.link_rate.set(session::rate());
-            }
             refresh(page.get());
             if page.get() == Page::Rules {
                 inputs.scan_apps_if_stale();
@@ -442,7 +440,9 @@ pub fn App() -> impl IntoElement {
             inputs.files.release_if_clean();
             #[cfg(any(windows, target_os = "macos"))]
             icons::clear_native_cache();
+            flags::clear_cache();
             region_map::clear_cache();
+            crate::ui_shared::raster::clear_cache();
             session::release_ui_caches();
             // After the closed window finishes tearing down, evict unleased image/SVG caches.
             inputs.owner.run(|| {
@@ -464,9 +464,12 @@ pub fn App() -> impl IntoElement {
         let mut started = false;
         let mut previous: Option<(clashlite::preferences::Preferences, bool)> = None;
         let mut last_check = (String::new(), None);
+        let mut last_exit = None;
         let mut last_dns = clashlite::dns::Settings::default();
+        let mut last_secure = session::status().prefs.secure_dns;
         let mut last_port = None;
         let mut last_bypass = None;
+        let mut last_default_ua: Option<Option<String>> = None;
         let mut last_dark = None;
         let mut last_accent = Some(session::status().prefs.accent);
         let mut last_sidebar_status = SidebarStatusSnapshot::from(&session::status());
@@ -479,6 +482,7 @@ pub fn App() -> impl IntoElement {
         let mut last_card_ids: Option<Vec<u64>> = None;
         let mut last_restart_exhausted = false;
         let mut last_batch_failed = false;
+        let mut links_last_saturated = false;
         loop {
             if wake.recv().await.is_err() {
                 break;
@@ -510,6 +514,8 @@ pub fn App() -> impl IntoElement {
                 }
                 show_panel();
             }
+            #[cfg(any(windows, target_os = "linux"))]
+            tray::drain_native_tray(open_task, page_task, show_panel, inputs);
             if session::take_run_checks() {
                 inputs.checks.run_all();
             }
@@ -522,13 +528,22 @@ pub fn App() -> impl IntoElement {
                     .flow_rev
                     .set(inputs.flow_rev.get_untracked().wrapping_add(1));
             }
+            let sample = session::take_home_sample();
             if session::VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
                 && page_task.get_untracked() == Page::Links
-                && !session::PAUSED.load(std::sync::atomic::Ordering::Relaxed)
             {
-                inputs.link_rate.set(session::rate());
+                // Consecutive equal rates can still move a peak out of the chart,
+                // so publish until the visible window is saturated all-zero;
+                // after that one flat publish, identical ticks skip both signals.
+                if !sample
+                    || links_tick_should_publish(
+                        &session::home_traffic().samples,
+                        &mut links_last_saturated,
+                    )
+                {
+                    inputs.sync_link_traffic();
+                }
             }
-            let sample = session::take_home_sample();
             if !session::take_shell_change() {
                 if sample && open_task.get_untracked() {
                     // `Signal<Option<Rate>>` checks equality, so repeated idle
@@ -550,7 +565,7 @@ pub fn App() -> impl IntoElement {
                         let tray = TraySnapshot::from_status(&session::status());
                         if tray != last_tray {
                             last_tray = tray;
-                            set_tray(menu(open_task, page_task, show_panel, inputs));
+                            tray::sync_tray(open_task, page_task, show_panel, inputs);
                         }
                     }
                 }
@@ -576,12 +591,24 @@ pub fn App() -> impl IntoElement {
                         .map(|v| v.to_string())
                         .unwrap_or_default(),
                 );
+                inputs.port_custom_draft.set(None);
                 inputs.port_error.set(false);
             }
             if started && last_bypass.as_ref() != Some(&status.bypass) {
                 last_bypass = Some(status.bypass.clone());
-                inputs.bypass.set(status.bypass.join(", "));
+                inputs.bypass.set(status.bypass.join("\n"));
                 inputs.bypass_error.set(false);
+            }
+            if started && last_default_ua.as_ref() != Some(&status.library.default_user_agent) {
+                last_default_ua = Some(status.library.default_user_agent.clone());
+                inputs.default_ua.set(
+                    status
+                        .library
+                        .default_user_agent
+                        .clone()
+                        .unwrap_or_default(),
+                );
+                inputs.default_ua_error.set(false);
             }
             if started && last_dark != Some(status.prefs.dark) {
                 last_dark = Some(status.prefs.dark);
@@ -629,6 +656,11 @@ pub fn App() -> impl IntoElement {
                 inputs.reset_dns(&status.dns);
                 last_dns = status.dns.clone();
             }
+            if started && status.prefs.secure_dns != last_secure {
+                last_secure = status.prefs.secure_dns;
+                inputs.dns_saving.set(false);
+                inputs.dns_mode_draft.set(None);
+            }
             if status.save_failed != inputs.save_failed.get_untracked() {
                 inputs.save_failed.set(status.save_failed);
             }
@@ -638,6 +670,9 @@ pub fn App() -> impl IntoElement {
                 }
                 if status.prefs.settings_open != inputs.settings_open.get_untracked() {
                     inputs.settings_open.set(status.prefs.settings_open);
+                }
+                if status.prefs.node_list_view != inputs.node_list_view.get_untracked() {
+                    inputs.node_list_view.set(status.prefs.node_list_view);
                 }
                 // Only poll section revisions while Settings is on screen: a
                 // fresh mount reads the current snapshot itself.
@@ -726,12 +761,16 @@ pub fn App() -> impl IntoElement {
                 .files
                 .complete(inputs.url, &status, session::library_results());
             let key = (status.yaml.clone(), status.http_port);
+            let exit = dashboard::lookup_key(&status);
             if key != last_check {
                 inputs.route_open.set(false);
                 inputs.retarget.set(None);
                 inputs.checks.reset();
                 last_check = key;
+            } else if exit != last_exit {
+                inputs.checks.clear_probes();
             }
+            last_exit = exit;
             let sidebar_status = SidebarStatusSnapshot::from(&status);
             if sidebar_status != last_sidebar_status {
                 last_sidebar_status = sidebar_status;
@@ -768,7 +807,7 @@ pub fn App() -> impl IntoElement {
             if tray != last_tray {
                 last_tray = tray;
                 if !session::is_helper() {
-                    set_tray(menu(open_task, page_task, show_panel, inputs));
+                    tray::sync_tray(open_task, page_task, show_panel, inputs);
                 }
             }
         }
@@ -900,7 +939,7 @@ struct ProxySnapshot {
     mode: clashlite::proxy::ProxyMode,
     groups_struct_hash: u64,
     providers_ptr: usize,
-    provider_busy: Option<String>,
+    provider_progress: clashlite::session::ProviderProgress,
     error: Option<String>,
     favorites_hash: u64,
     active_hash: u64,
@@ -943,7 +982,7 @@ impl ProxySnapshot {
             mode: status.mode,
             groups_struct_hash: groups_struct.finish(),
             providers_ptr: session::providers_ptr(),
-            provider_busy: session::provider_busy(),
+            provider_progress: session::provider_progress(),
             error: session::error(),
             favorites_hash: favorites.finish(),
             active_hash: active.finish(),
@@ -1082,6 +1121,7 @@ impl SettingsSnapshot {
         if old.language != new.language
             || old.dark != new.dark
             || old.accent != new.accent
+            || old.ui_backend != new.ui_backend
             || old.global_shortcuts != new.global_shortcuts
             || old.shortcuts != new.shortcuts
             || old.keep_in_dock != new.keep_in_dock
@@ -1110,6 +1150,7 @@ impl SettingsSnapshot {
             || old.ipv6 != new.ipv6
             || old.sniffer != new.sniffer
             || old.mixed_port != new.mixed_port
+            || old.env_type != new.env_type
         {
             mask |= 1 << 2;
         }
@@ -1165,6 +1206,34 @@ fn run_task(owner: Owner, task: impl Future<Output = ()> + 'static) {
 #[cfg(target_os = "macos")]
 fn should_show_in_dock(window_open: bool, keep_in_dock: bool) -> bool {
     window_open || keep_in_dock
+}
+/// Visible Links sparkline samples; mirrors `pages::links::SAMPLE_WINDOW`.
+const LINKS_SPARKLINE_WINDOW: usize = 45;
+
+/// Whether the newest [`LINKS_SPARKLINE_WINDOW`] samples are all `(0, 0)`.
+/// Bounded: at most the window length is inspected.
+fn links_window_saturated(samples: &std::collections::VecDeque<(u64, u64)>) -> bool {
+    samples.len() >= LINKS_SPARKLINE_WINDOW
+        && samples
+            .iter()
+            .rev()
+            .take(LINKS_SPARKLINE_WINDOW)
+            .all(|&(down, up)| down == 0 && up == 0)
+}
+
+/// Decides whether to publish a new pair of rates and chart samples.
+/// The first saturated all-zero window still publishes once, so a peak leaving
+/// the tail is redrawn flat; only later identical all-zero ticks are skipped.
+fn links_tick_should_publish(
+    samples: &std::collections::VecDeque<(u64, u64)>,
+    last_published_saturated: &mut bool,
+) -> bool {
+    let saturated = links_window_saturated(samples);
+    let publish = !saturated || !*last_published_saturated;
+    if publish {
+        *last_published_saturated = saturated;
+    }
+    publish
 }
 impl Inputs {
     fn notify(self, msg: &str) {
@@ -1246,6 +1315,41 @@ impl Inputs {
         self.toast_working_token
             .set(self.toast_working_token.get_untracked().wrapping_add(1));
         self.notify_event(toast::ToastRequest::new(level, msg).with_task(task));
+    }
+    // Publish speed and history together so a resize or filter change while
+    // paused cannot mix a frozen chart with a newer rate.
+    fn sync_link_traffic(self) {
+        let paused = session::PAUSED.load(std::sync::atomic::Ordering::Relaxed);
+        self.links_paused.set(paused);
+        if !paused {
+            self.link_traffic.set(session::link_traffic());
+        }
+    }
+
+    // Keep transient prompts and revealed subscription fields scoped to their page.
+    fn on_page_change(self, page: Page, visible: bool) {
+        if visible && page == Page::Links {
+            self.sync_link_traffic();
+        }
+        if !visible || page != Page::Links {
+            self.links_close_confirm.set(false);
+            self.flow_detail.set(None);
+        }
+        self.feedback.on_page_change(page);
+        if !visible {
+            self.on_window_hidden();
+        }
+        if !visible || page != Page::Settings {
+            self.confirm_fail_open.set(false);
+            self.confirm_reset.set(false);
+        }
+        if !visible || page != Page::Proxy {
+            self.node_detail.set(None);
+            self.proxy_modal.set(None);
+        }
+        if !visible || page != Page::Files {
+            self.files.conceal();
+        }
     }
     fn on_window_hidden(self) {
         self.toast_working_token
@@ -1488,12 +1592,11 @@ impl Inputs {
             live_rate: signal(session::rate()),
             flow_rev: signal(0),
             flow_detail: signal(None),
-            link_rate: signal(session::rate()),
+            link_traffic: signal(session::link_traffic()),
             links: Filter::new(),
             links_counts: signal((0, 0)),
             links_filtered: signal(false),
             links_paused: signal(session::PAUSED.load(std::sync::atomic::Ordering::Relaxed)),
-            links_frozen: signal(None),
             links_close_confirm: signal(false),
             rules: Filter::new(),
             rules_view: signal(0),
@@ -1516,11 +1619,25 @@ impl Inputs {
             node_detail: signal(None),
             proxy_modal: signal(None),
             traffic_window: signal(60),
-            dns_main: signal(String::new()),
-            dns_fallback: signal(String::new()),
-            dns_policy: signal(String::new()),
-            dns_filter: signal(String::new()),
+            dns_main: signal(session::status().dns.nameserver.join("\n")),
+            dns_fallback: signal(session::status().dns.fallback.join("\n")),
+            dns_policy: signal(clashlite::dns::format_policy(&session::status().dns.policy)),
+            dns_filter: signal(clashlite::dns::format_filter(
+                &session::status().dns.fake_ip_filter,
+            )),
             dns_error: signal(String::new()),
+            dns_mode_draft: signal(None),
+            dns_fake_ip: signal(session::status().dns.fake_ip),
+            dns_policy_modal: signal(false),
+            dns_policy_batch: signal(false),
+            dns_policy_rows: signal(std::rc::Rc::new(std::cell::RefCell::new(Vec::new()))),
+            dns_policy_rev: signal(0),
+            dns_policy_error: signal(String::new()),
+            dns_filter_modal: signal(false),
+            dns_filter_draft: signal(String::new()),
+            dns_filter_error: signal(String::new()),
+            dns_saving: signal(false),
+            port_custom_draft: signal(None),
             geo_site: signal(String::new()),
             geo_mmdb: signal(String::new()),
             more: signal(Default::default()),
@@ -1547,6 +1664,7 @@ impl Inputs {
             settings_search_open: signal(false),
             settings_open: signal(session::status().prefs.settings_open),
             settings_cards: signal(session::status().prefs.settings_cards),
+            node_list_view: signal(session::status().prefs.node_list_view),
             settings_section_rev: std::array::from_fn(|_| signal(0)),
             speed_group: signal(String::new()),
             test_view: signal(0),
@@ -1586,8 +1704,16 @@ impl Inputs {
             accent_error: signal(false),
             shortcut_recording: signal(None),
             shortcut_failed: signal([false; 4]),
-            bypass: signal(String::new()),
+            bypass: signal(session::status().bypass.join("\n")),
             bypass_error: signal(false),
+            default_ua: signal(
+                session::status()
+                    .library
+                    .default_user_agent
+                    .clone()
+                    .unwrap_or_default(),
+            ),
+            default_ua_error: signal(false),
             process: signal(String::new()),
             target: signal(String::new()),
             port: signal(
@@ -2086,3 +2212,71 @@ fn mark_login_launch() -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod links_tick_tests {
+    use super::{LINKS_SPARKLINE_WINDOW, links_tick_should_publish, links_window_saturated};
+    use std::collections::VecDeque;
+
+    fn zeros(n: usize) -> VecDeque<(u64, u64)> {
+        (0..n).map(|_| (0, 0)).collect()
+    }
+
+    #[test]
+    fn links_tick_idle_zero_suppression_sequence() {
+        let mut samples: VecDeque<(u64, u64)> = VecDeque::new();
+        let mut saturated = false;
+        // Empty window publishes (nothing saturated yet).
+        assert!(links_tick_should_publish(&samples, &mut saturated));
+        assert!(!saturated);
+        // First zero and the filling zeros each publish.
+        samples.push_back((0, 0));
+        assert!(links_tick_should_publish(&samples, &mut saturated));
+        for _ in 1..LINKS_SPARKLINE_WINDOW - 1 {
+            samples.push_back((0, 0));
+            assert!(links_tick_should_publish(&samples, &mut saturated));
+            assert!(!saturated);
+        }
+        samples.push_back((0, 0));
+        // First saturated window publishes once to flush any peak out.
+        assert!(links_window_saturated(&samples));
+        assert!(links_tick_should_publish(&samples, &mut saturated));
+        assert!(saturated);
+        // Repeated saturated all-zero ticks are skipped.
+        samples.push_back((0, 0));
+        assert!(!links_tick_should_publish(&samples, &mut saturated));
+        samples.push_back((0, 0));
+        assert!(!links_tick_should_publish(&samples, &mut saturated));
+        // A non-zero sample wakes publishing and clears the saturated flag.
+        samples.push_back((128, 64));
+        assert!(links_tick_should_publish(&samples, &mut saturated));
+        assert!(!saturated);
+        // While the non-zero sample is in the tail, zeros publish again;
+        // the 45th zero after it flushes once, then suppression resumes.
+        for _ in 0..LINKS_SPARKLINE_WINDOW - 1 {
+            samples.push_back((0, 0));
+            assert!(links_tick_should_publish(&samples, &mut saturated));
+            assert!(!saturated);
+        }
+        samples.push_back((0, 0));
+        assert!(links_window_saturated(&samples));
+        assert!(links_tick_should_publish(&samples, &mut saturated));
+        assert!(saturated);
+        samples.push_back((0, 0));
+        assert!(!links_tick_should_publish(&samples, &mut saturated));
+    }
+
+    #[test]
+    fn links_window_saturated_checks_only_the_tail() {
+        // Filling all-zero window is not saturated until it reaches the width.
+        assert!(!links_window_saturated(&zeros(LINKS_SPARKLINE_WINDOW - 1)));
+        // A non-zero older than the window does not block saturation.
+        let mut older_peak = VecDeque::from([(9, 9)]);
+        older_peak.extend(zeros(LINKS_SPARKLINE_WINDOW));
+        assert!(links_window_saturated(&older_peak));
+        // A non-zero inside the tail (either direction) blocks it.
+        let mut tail_peak = zeros(LINKS_SPARKLINE_WINDOW);
+        tail_peak.push_back((0, 1));
+        assert!(!links_window_saturated(&tail_peak));
+    }
+}

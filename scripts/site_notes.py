@@ -8,8 +8,8 @@ import argparse
 import json
 from pathlib import Path
 
-from changelog import VERSION, read_log, render, version_key
-from update_manifest import read_notes
+from changelog import VERSION, heading_and_text, is_preview, read_sections, render, version_key
+from update_manifest import extract_notes, read_notes
 
 
 def load_notes(path):
@@ -24,17 +24,20 @@ def load_notes(path):
     ):
         raise ValueError(f"Notes JSON must map version tags to strings: {path}")
     for tag in notes:
-        if not tag.startswith("v") or not VERSION.fullmatch(tag[1:]) or "-" in tag:
+        if not tag.startswith("v") or not VERSION.fullmatch(tag[1:]) or is_preview(tag[1:]):
             raise ValueError(f"Notes JSON contains a non-stable version tag: {tag}")
     return notes
 
 
 def archived_stable(path):
-    return {
-        tag: render(items)
-        for tag, items in read_log(path).items()
-        if tag != "Unreleased" and "-" not in tag
-    }
+    notes = {}
+    for tag, (body, items) in read_sections(path).items():
+        if tag == "Unreleased" or is_preview(tag[1:]):
+            continue
+        # Old titles may contain a platform prefix without being a grouped release.
+        grouped = any(heading_and_text(line)[0] for line in body.splitlines())
+        notes[tag] = extract_notes(body) if grouped else render(items)
+    return notes
 
 
 def update_notes(existing, tag, release_notes, log=None):
@@ -46,13 +49,9 @@ def update_notes(existing, tag, release_notes, log=None):
     """
     if not tag.startswith("v") or not VERSION.fullmatch(tag[1:]):
         raise ValueError(f"Invalid release tag: {tag}")
-    if "-" in tag:
+    if is_preview(tag[1:]):
         return dict(existing)
-    body = read_notes(release_notes) if isinstance(release_notes, Path) else "\n".join(
-        line.strip()
-        for line in str(release_notes).splitlines()
-        if line.strip() and not line.strip().startswith(("#", "|", "<!--"))
-    )
+    body = read_notes(release_notes) if isinstance(release_notes, Path) else extract_notes(str(release_notes))
     if not body:
         raise ValueError(f"No release notes to write for {tag}")
     merged = dict(existing)
@@ -73,8 +72,8 @@ def main():
     args = parser.parse_args()
 
     existing = load_notes(args.merge)
-    merged = update_notes(existing, args.tag, args.notes if "-" not in args.tag else "", args.log)
-    if "-" in args.tag:
+    merged = update_notes(existing, args.tag, args.notes, args.log)
+    if is_preview(args.tag[1:]):
         print(f"Skipped {args.tag}: only stable releases are archived on the website.")
         return
     args.output.parent.mkdir(parents=True, exist_ok=True)

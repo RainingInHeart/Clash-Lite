@@ -1,0 +1,123 @@
+name: Android checks
+on:
+  push:
+    branches: [android]
+  workflow_call:
+    inputs:
+      source:
+        description: Exact revision when resuming a tagged release
+        type: string
+        default: ''
+      mode:
+        type: string
+        default: check
+      abi:
+        type: string
+        default: arm64-v8a
+      variant:
+        type: string
+        default: dev
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 只检查或检查后打包
+        type: choice
+        options: [check, build]
+        default: build
+      abi:
+        description: 处理器架构
+        type: choice
+        options: [arm64-v8a, armeabi-v7a, x86_64, all]
+        default: arm64-v8a
+      variant:
+        description: dev 启用 R8，debug 可调试
+        type: choice
+        options: [dev, debug]
+        default: dev
+
+permissions:
+  contents: read
+
+env:
+  ABI: ${{ inputs.abi || 'arm64-v8a' }}
+  VARIANT: ${{ inputs.variant || 'dev' }}
+
+jobs:
+  check:
+    name: Compose, Rust and Java
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          persist-credentials: false
+      - id: meta
+        name: Check inputs and resolve selected targets
+        env:
+          MODE: ${{ inputs.mode || 'check' }}
+        run: python3 scripts/android_ci.py plan --abi "$ABI" --variant "$VARIANT" --mode "$MODE" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/android-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-check-${{ env.ABI }}
+      - name: Check the selected Rust core and FFI targets
+        run: python3 scripts/android_ci.py check --install-targets --abi "$ABI"
+      - name: Java and offline regression tests
+        run: |
+          python3 scripts/android.py prepare --compose --allow-missing-concord
+          python3 -m unittest scripts.test_check.WorkflowGuardTests scripts.test_android scripts.test_android_compact scripts.test_android_release scripts.test_update_manifest
+      - name: Exercise the Android service and FFI on the host
+        run: cargo test --locked --lib --no-default-features --features clashlite/qr -p clashlite -p clashlite-android-ffi
+      - name: JVM unit tests and lint
+        shell: bash
+        run: |
+          # Retry transient dependency resolution only. Test, lint and compiler errors must fail immediately.
+          log="$RUNNER_TEMP/gradle-check.log"
+          for attempt in 1 2 3; do
+            if android/gradlew -p android --no-daemon -x :app:prepareEngine :app:testDebugUnitTest :app:lintDebug 2>&1 | tee "$log"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]] || ! grep -Eiq 'could not resolve plugin artifact|received status code (429|50[0234])|read timed out|connection reset' "$log"; then
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
+
+  package-apk:
+    name: ${{ inputs.variant }} · ${{ matrix.abi }}
+    needs: check
+    if: inputs.mode == 'build'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.check.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/android-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-dev-${{ matrix.abi }}
+      - name: Add selected Rust target
+        env:
+          TARGET: ${{ matrix.rust }}
+        run: rustup target add "$TARGET"
+      - uses: ./.github/actions/android-concord
+        with:
+          abi: ${{ matrix.abi }}
+      - name: Build, audit and verify one APK
+        env:
+          TARGET_ABI: ${{ matrix.abi }}
+        run: python3 scripts/android_ci.py build --variant "$VARIANT" --abi "$TARGET_ABI" --core .local/mobile/libconcord.so --out verified
+      - uses: actions/upload-artifact@v7
+        with:
+          name: clashlite-android-${{ inputs.variant }}-v${{ needs.check.outputs.version }}-${{ matrix.abi }}
+          path: verified/
+          if-no-files-found: error

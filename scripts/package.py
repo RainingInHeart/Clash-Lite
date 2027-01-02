@@ -37,13 +37,13 @@ EXE = ".exe" if SYSTEM == "windows" else ""
 VERSION, *ASSETS = (ROOT / "scripts/concord.lock").read_text(encoding="utf-8").splitlines()
 ASSET = f"concord-{VERSION.replace('+', '.')}-{CPU}-{TRIPLE}{EXE}"
 BINARY_SHA = dict(line.split() for line in ASSETS)[ASSET]
-UPSTREAM = "https://github.com/concord-net/concord"
+UPSTREAM = "https://github.com/ClashLite/concord"
 TAG = VERSION.replace("+", "%2B")
 
 GEO_SOURCE = "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/ad186cc553e5e0a9158cc2cb0174d50696516b9d"
 GEO = [tuple(line.split()) for line in (ROOT / "scripts/geodata.lock").read_text(encoding="utf-8").splitlines()]
 
-from verify_release import asset_version, cargo_version
+from verify_release import cargo_version
 
 APP_VERSION = cargo_version(ROOT)
 OS_NAME = "macos" if SYSTEM == "darwin" else SYSTEM
@@ -71,7 +71,7 @@ def artifact_version(env=None, *, official_version=APP_VERSION, now=None):
 def artifact_stem(os_name=OS_NAME, arch_name=ARCH_NAME, env=None, *, official_version=APP_VERSION, now=None):
     """Filename stem without colons or spaces: `<ver>` for releases, `<YYYY-MM-DD-HHMM>-dev` otherwise."""
     if is_official_release(env):
-        return f"ClashLite-{asset_version(official_version)}-{os_name}-{arch_name}"
+        return f"ClashLite-{official_version}-{os_name}-{arch_name}"
     stamp = time.strftime("%Y-%m-%d-%H%M", now) if now is not None else time.strftime("%Y-%m-%d-%H%M")
     return f"ClashLite-{stamp}-dev-{os_name}-{arch_name}"
 
@@ -350,6 +350,7 @@ def mac_bundle(folder, core, tmp, *, core_signed_sha=None):
         NSHumanReadableCopyright="PolyForm Noncommercial 1.0.0",
         NSHighResolutionCapable=True,
         LSUIElement=True,
+        LSEnvironment=dict(MallocMaxMagazines="2"),
     )
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
@@ -442,6 +443,7 @@ def verify_archive(
             required = {
                 f"clashlite{exe}",
                 f"concord{exe}",
+                "data/",
                 MISANS,
                 *(name for name, _ in geo),
             }
@@ -524,6 +526,7 @@ def package(output_dir=None, skip_build=False):
                 z.write(ROOT / rel, dest_name)
         for name, text in notice_texts(bundled_core_sha=core_signed_sha).items():
             z.writestr(name, text)
+        z.writestr("data/", "")
     verify_archive(output)
     print(output)
     return output

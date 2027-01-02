@@ -7,15 +7,13 @@ use crate::ui::components::{
     COPY, DISABLED_OPACITY, EARTH, LAPTOP, LAYERS, MOTION_TAP, PILL_RADIUS, PRESSED_OPACITY,
     PRESSED_SCALE, TEXT_BODY, TEXT_CAPTION, TEXT_SMALL, UNLINK, WIN_CLOSE, accent, accent_hex,
     danger_color, danger_soft, edge, group_rule, hover_fill, icon_tooltip, ink, mint, muted,
-    on_primary, primary_fill, primary_hover, surface, surface_alt, symbol, weight_semibold,
-    with_alpha,
+    on_primary, primary_fill, surface, surface_alt, symbol, tone, weight_semibold, with_alpha,
 };
 use crate::ui::feedback::copy_glyph;
 use crate::ui::flags::flag_badge_sized;
 use crate::ui::motion::EASE_OUT_EXPO;
-use crate::ui::{Inputs, Page, icons, navigate, run_task, session, t};
+use crate::ui::{Inputs, Page, icons, navigate, run_task, t};
 use clashlite::connections::Flow;
-use clashlite::service::Message;
 use nsh_base::button;
 use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec};
 use nsh_core::canvas::{CanvasOp, LineCap, LineJoin, Num, Paint, PathOp};
@@ -26,7 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MODAL_MAX_W: f32 = 600.;
-const MODAL_RADIUS: f32 = 12.;
+const MODAL_RADIUS: f32 = 16.;
 const MODAL_PAD: f32 = 22.;
 const MODAL_GAP: f32 = 18.;
 const LABEL_COL_W: f32 = 76.;
@@ -304,15 +302,15 @@ fn section_enter_spec(delay_ms: f32) -> MotionSpec {
 }
 
 fn chain_circle_bg() -> AdaptiveColor {
-    surface_alt()
+    tone(0x252830, 0xedeff3)
 }
 
 fn chain_circle_border() -> AdaptiveColor {
-    edge()
+    tone(0x333742, 0xe0e3ea)
 }
 
 fn chain_circle_hover() -> AdaptiveColor {
-    hover_fill()
+    tone(0x2f333e, 0xe3e6ec)
 }
 
 fn copy_icon_button(
@@ -1206,7 +1204,7 @@ pub(super) fn connection_detail_modal(
                 return;
             }
             disconnecting.set(true);
-            session::send(Message::CloseConnections(Some(id.clone())));
+            super::disconnect_and_refresh(i, Some(id.clone()));
             request_close();
         })
         .child(symbol(UNLINK, 15., danger_color()))
@@ -1221,7 +1219,7 @@ pub(super) fn connection_detail_modal(
     let host_domain = clashlite::routing::domain(host_only(&flow.host));
     let proc_name = (!flow.process.is_empty()).then(|| flow.process.clone());
     let has_rule_target = host_domain.is_some() || proc_name.is_some();
-    let primary_hover = primary_hover();
+    let primary_hover = tone(0x3695f8, 0x1266c7);
     let rule_menu_trigger = view()
         .test_id("flow-detail-new-rule")
         .h(px(34.))

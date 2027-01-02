@@ -2,9 +2,9 @@ use super::*;
 
 fn sleeping_cat_svg(is_dark: bool) -> String {
     let (pen, wire, cat, shade, line) = if is_dark {
-        ("#b9b6ac", "#9b8c7c", "#2a2927", "#38342e", "#35332f")
+        ("#9bb0cb", "#738aa9", "#303f54", "#3c506b", "#393e46")
     } else {
-        ("#7d6b5d", "#9e8876", "#ffffff", "#efe5d9", "#e4e1d8")
+        ("#6783a6", "#849cba", "#f7faff", "#dce6f3", "#e3e6eb")
     };
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 244 106" fill="none" stroke="{pen}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -32,8 +32,8 @@ fn empty_subscription_jump_card(
     s: &clashlite::service::Status,
     show_proxy_warn: bool,
 ) -> AnyElement {
-    let jump_bg = selected_fill();
-    let jump_hover = press_fill();
+    let jump_bg = tone(0x242e3e, 0xedf2f9);
+    let jump_hover = tone(0x2a364a, 0xe4edf8);
     let jump_card = button()
         .test_id("home-import-jump")
         .accessibility_label(t().common.import_subscription)
@@ -362,7 +362,10 @@ pub(in crate::ui) fn home(page: Signal<Page>, inputs: Inputs) -> impl IntoElemen
                 .flex_row()
                 .gap_2()
                 .items_center()
-                .child(status_dot(hero_color, 8.).when(busy_dot(&s), |d| d.animate_pulse()))
+                .child(
+                    status_dot(hero_color, 8.)
+                        .when(busy_dot(&s) && !reduce_motion(), |d| d.animate_pulse()),
+                )
                 .child(
                     text(phase)
                         .text_size(px(TEXT_SMALL))
@@ -592,6 +595,7 @@ pub(in crate::ui) fn home(page: Signal<Page>, inputs: Inputs) -> impl IntoElemen
         });
     dashboard::layout(page, inputs, &s, dashboard, status.into_element())
 }
+
 fn system_proxy_detail(proxy: &clashlite::network::SystemProxy) -> String {
     let mut parts = Vec::new();
     if !proxy.endpoints.is_empty() {

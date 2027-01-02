@@ -13,16 +13,19 @@ use std::{
     time::Duration,
 };
 mod catalog;
+#[cfg(any(target_os = "android", test))]
+mod legacy;
 mod lifecycle;
 mod net;
-mod queries;
+mod preview;
+pub(crate) mod queries;
 mod repair;
 mod revive;
 mod status;
 mod store;
 use repair::RepairOps;
-pub use repair::{RepairBlock, RepairPlan, RepairReport};
-pub use status::{Action, GeoRequest, GeoState, Message, Phase, Status};
+pub use repair::{MobileMaintenance, RepairBlock, RepairPlan, RepairReport};
+pub use status::{Action, GeoRequest, GeoState, LegacyLoad, Library, Message, Phase, Status};
 use store::{load_files, persist, save_state};
 #[cfg(target_os = "macos")]
 const SYSTEM_PROXY_REFRESH: Option<Duration> = Some(Duration::from_secs(2));
@@ -85,6 +88,35 @@ fn restart_reason(old: &Files, next: &Files, subscription: bool) -> Option<&'sta
     } else {
         t().service.restart.port
     })
+}
+
+// Stay on the existing snapshot channel without losing which action failed.
+// On a transport error the session keeps its last known rows. When the
+// controller returned fresh counts we publish those even on a content error.
+fn provider_snapshot(reply: crate::proxy::Reply, update: bool) -> crate::proxy::Snapshot {
+    let mut snapshot = reply.unwrap_or_else(|error| crate::proxy::Snapshot {
+        provider_error: Some(error),
+        ..Default::default()
+    });
+    snapshot.provider_update = update;
+    snapshot
+}
+
+// A provider reply contains counts, not the new members of the active groups.
+// Read membership on the service thread after accepting the current epoch.
+pub(crate) fn publish_provider_result(
+    core: Option<&mut Core>,
+    reply: crate::proxy::Reply,
+    mut publish: impl FnMut(crate::proxy::Reply),
+) {
+    let loaded = reply.is_ok();
+    publish(Ok(provider_snapshot(reply, true)));
+    if loaded && let Some(c) = core {
+        publish(
+            c.controller
+                .apply(crate::proxy::Request::Refresh, &mut c.mode),
+        );
+    }
 }
 
 fn spawn_catalog(
@@ -227,6 +259,44 @@ enum DelayUpdate {
     Done(Result<(), String>),
 }
 
+// Both an active controller and an isolated preview use the same probe URL,
+// timeout, concurrency limit and per-node progress channel.
+fn measure_members(
+    controller: crate::proxy::Controller,
+    probe: crate::proxy::Probe,
+    members: Vec<String>,
+    tx: &Sender<DelayUpdate>,
+    cancel: &std::sync::Arc<AtomicBool>,
+) {
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+        members,
+    )));
+    let workers = queue.lock().map(|q| q.len()).unwrap_or(1).clamp(1, 8);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let queue = queue.clone();
+        let controller = controller.clone();
+        let tx = tx.clone();
+        let cancel = cancel.clone();
+        handles.push(std::thread::spawn(move || {
+            while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                let Some(name) = next else { break };
+                let delay = controller.measure_node_delay(&name, probe).unwrap_or(0);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if tx.send(DelayUpdate::Node { name, delay }).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+}
+
 /// Generation of one core instance. The payload stays private so only
 /// `Default` and `next` (on retire) can mint a generation inside this
 /// module; a connection token remains a plain `u64` and can never be
@@ -244,7 +314,10 @@ struct DelayTask {
     epoch: CoreEpoch,
     rx: mpsc::Receiver<DelayUpdate>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    snapshot: Option<crate::proxy::Snapshot>,
+    // Only this probe owns these delay fields. None keeps the spinner
+    // visible until a node replies. Selection and mode belong to the latest
+    // controller snapshot, which is shared with Android.
+    probed: std::collections::HashMap<String, Option<u64>>,
 }
 
 /// Background work bound to one core instance. Replacing or stopping the core
@@ -369,90 +442,55 @@ fn core_startup_logs(
 /// cannot inherit the old confirmation binding.
 fn observe_enhance_sources(
     profiles: &crate::subscriptions::Catalog,
-    known: &mut std::collections::HashSet<String>,
+    known: &mut std::collections::HashMap<u64, (u64, PathBuf)>,
 ) {
-    let mut seen = std::collections::HashSet::new();
-    for card in profiles.cards() {
-        if card
-            .draft
-            .as_ref()
-            .is_some_and(|(key, _)| key.starts_with("enhanced:"))
-        {
-            continue;
-        }
-        let Some((_, yaml)) = profiles.snapshot_for_copy(card.id) else {
-            continue;
-        };
-        let Ok(tree) = serde_yaml::from_str::<serde_json::Value>(&yaml) else {
-            continue;
-        };
-        if !tree.is_object() {
-            continue;
-        }
-        let id = format!("native-{}", card.id);
-        crate::features::enhance::runtime::observe_source(&id, card.updated, &tree);
-        seen.insert(id);
-    }
-    for stale in known.difference(&seen) {
-        crate::features::enhance::runtime::forget_source(stale);
-    }
-    *known = seen;
-}
-
-/// Recompute every source whose enabled chain is authorized to run on refresh.
-/// The work happens off the service loop; drafts that already match the adopted
-/// enhanced card are filtered out so the resulting publish cannot loop forever.
-fn spawn_enhance_refresh(tx: &mpsc::Sender<Message>, profiles: &crate::subscriptions::Catalog) {
-    let cards = profiles.cards();
-    let mut sources = Vec::new();
-    for card in &cards {
-        if card
-            .draft
-            .as_ref()
-            .is_some_and(|(key, _)| key.starts_with("enhanced:"))
-        {
-            continue;
-        }
-        let Some((_, yaml)) = profiles.snapshot_for_copy(card.id) else {
-            continue;
-        };
-        let Ok(tree) = serde_yaml::from_str::<serde_json::Value>(&yaml) else {
-            continue;
-        };
-        if tree.is_object() {
-            sources.push((format!("native-{}", card.id), card.updated, tree));
-        }
-    }
-    let existing: Vec<(String, String)> =
-        cards.iter().filter_map(|card| card.draft.clone()).collect();
-    if sources.is_empty() {
-        return;
-    }
-    let tx = tx.clone();
-    std::thread::spawn(move || {
-        let mut drafts = Vec::new();
-        for (id, revision, tree) in sources {
-            let Ok(Some(draft)) =
-                crate::features::enhance::runtime::recompute_authorized(&id, revision, &tree)
-            else {
+    let mut next = std::collections::HashMap::new();
+    for card in profiles.precheck_sources() {
+        let stamp = (card.revision, card.path);
+        // Catalog snapshots are immutable. Changing a label, reordering cards
+        // or adopting a derived copy does not require parsing the same source.
+        if known.get(&card.id) != Some(&stamp) {
+            let tree = crate::subscriptions::read_snapshot(&stamp.1)
+                .ok()
+                .and_then(|text| serde_yaml::from_str::<serde_json::Value>(&text).ok());
+            let Some(tree) = tree.filter(serde_json::Value::is_object) else {
                 continue;
             };
-            if !existing
-                .iter()
-                .any(|(key, digest)| key == &draft.key && digest == &draft.digest)
-            {
-                drafts.push(draft);
-            }
+            crate::features::enhance::runtime::observe_source(
+                &format!("native-{}", card.id),
+                card.revision,
+                &tree,
+            );
         }
-        if !drafts.is_empty() {
-            let _ = tx.send(Message::EnhanceDrafts(drafts));
-        }
-    });
+        next.insert(card.id, stamp);
+    }
+    for id in known.keys().filter(|id| !next.contains_key(id)) {
+        crate::features::enhance::runtime::forget_source(&format!("native-{id}"));
+    }
+    *known = next;
 }
 
 enum DelayPoll {
-    Progress(crate::proxy::Snapshot),
-    Done(Result<(), String>),
+    Progress(Vec<(String, u64)>),
+    Done(Result<(), String>, Vec<(String, u64)>),
+}
+
+pub(crate) fn service_poll_interval(task_busy: bool) -> Duration {
+    // The core emits one traffic sample per second. Poll quickly only while a
+    // background task needs low-latency progress; when merely visible and idle,
+    // use the same 650 ms cadence as hidden idle to avoid 5 Hz wakeups.
+    Duration::from_millis(if task_busy { 200 } else { 650 })
+}
+
+/// While a window is open, follow Debug logs for the Logs page; while hidden
+/// in tray mode, follow Warning+ so routine DNS/TCP chatter does not churn
+/// heap memory while Diagnostics still captures recent warnings and errors.
+pub(crate) fn log_follow_level(visible: bool) -> crate::logs::Level {
+    if visible {
+        crate::logs::Level::Debug
+    } else {
+        crate::logs::Level::Warning
+    }
 }
 
 fn poll_delay_task(slot: &mut Option<DelayTask>, current_epoch: CoreEpoch) -> Option<DelayPoll> {
@@ -463,33 +501,69 @@ fn poll_delay_task(slot: &mut Option<DelayTask>, current_epoch: CoreEpoch) -> Op
         *slot = None;
         return None;
     }
-    let mut updated = false;
+    let mut updates = Vec::new();
     loop {
         match task.rx.try_recv() {
             Ok(DelayUpdate::Node { name, delay }) => {
-                if let Some(snap) = task.snapshot.as_mut()
-                    && let Some(node) = snap.nodes.get_mut(&name)
-                {
-                    node.delay = Some(delay);
-                    updated = true;
+                if let Some(value) = task.probed.get_mut(&name) {
+                    *value = Some(delay);
                 }
+                updates.push((name, delay));
             }
             Ok(DelayUpdate::Done(result)) => {
                 *slot = None;
-                return Some(DelayPoll::Done(result));
+                return Some(DelayPoll::Done(result, updates));
             }
             Err(mpsc::TryRecvError::Empty) => break,
             Err(mpsc::TryRecvError::Disconnected) => {
                 *slot = None;
-                return Some(DelayPoll::Done(Err(t().service.delay_interrupted.into())));
+                return Some(DelayPoll::Done(
+                    Err(t().service.delay_interrupted.into()),
+                    updates,
+                ));
             }
         }
     }
-    if updated {
-        task.snapshot.clone().map(DelayPoll::Progress)
-    } else {
-        None
+    (!updates.is_empty()).then_some(DelayPoll::Progress(updates))
+}
+
+// A probe only owns delay values. Applying its launch-time snapshot could
+// revert a selection, a provider refresh or a mode switch made in the meantime.
+fn merge_delays(
+    mut current: crate::proxy::Snapshot,
+    updates: Vec<(String, u64)>,
+) -> Option<crate::proxy::Snapshot> {
+    let mut changed = false;
+    for (name, delay) in updates {
+        if let Some(node) = current.nodes.get_mut(&name)
+            && node.delay != Some(delay)
+        {
+            node.delay = Some(delay);
+            changed = true;
+        }
     }
+    changed.then_some(current)
+}
+
+/// Concurrent selection, mode and refresh requests can return pre-probe
+/// delays. Overlay only nodes owned by the current probe on a full reply.
+fn merge_delay_snapshot(
+    slot: &Option<DelayTask>,
+    current_epoch: CoreEpoch,
+    mut fresh: crate::proxy::Snapshot,
+) -> crate::proxy::Snapshot {
+    if let Some(task) = slot
+        && task.epoch == current_epoch
+        && fresh.providers.is_none()
+        && fresh.rules.is_none()
+    {
+        for (name, delay) in &task.probed {
+            if let Some(node) = fresh.nodes.get_mut(name) {
+                node.delay = *delay;
+            }
+        }
+    }
+    fresh
 }
 
 pub fn start(
@@ -507,7 +581,37 @@ pub fn start(
     // system's languages, so start from the saved choice and the environment.
     let saved = saved_prefs(&dir).map(|p| p.language).unwrap_or_default();
     crate::i18n::apply(saved, crate::i18n::environment().iter().map(String::as_str));
-    serve(dir, exe, publish, groups, flows, logs, finished)
+    serve_with_geo(dir, exe, None, publish, groups, flows, logs, finished)
+}
+/// Starts the service with explicit core executable and bundled geodata paths
+/// (used on Android where `current_exe()` is `app_process64` and `nativeLibraryDir`
+/// may only contain shared libraries).
+#[allow(clippy::too_many_arguments)]
+pub fn start_with_paths(
+    dir: PathBuf,
+    exe: PathBuf,
+    bundled_geo: PathBuf,
+    language: Option<crate::i18n::Language>,
+    publish: impl Fn(Status) + Send + 'static,
+    groups: impl Fn(crate::proxy::Reply) + Send + 'static,
+    flows: impl Fn(crate::connections::Response) + Send + 'static,
+    logs: impl Fn(Vec<crate::logs::Entry>) + Send + Sync + 'static,
+    finished: impl FnOnce() + Send + 'static,
+) -> Sender<Message> {
+    let saved = language
+        .or_else(|| saved_prefs(&dir).map(|p| p.language))
+        .unwrap_or_default();
+    crate::i18n::apply(saved, crate::i18n::environment().iter().map(String::as_str));
+    serve_with_geo(
+        dir,
+        exe,
+        Some(bundled_geo),
+        publish,
+        groups,
+        flows,
+        logs,
+        finished,
+    )
 }
 /// The saved choices, read before the service loads and repairs its files.
 pub fn saved_prefs(dir: &Path) -> Option<Preferences> {
@@ -516,9 +620,23 @@ pub fn saved_prefs(dir: &Path) -> Option<Preferences> {
         .and_then(|b| serde_json::from_slice::<Files>(&b).ok())
         .map(|f| f.prefs)
 }
+#[cfg(test)]
 pub(crate) fn serve(
     dir: PathBuf,
     exe: PathBuf,
+    publish: impl Fn(Status) + Send + 'static,
+    groups: impl Fn(crate::proxy::Reply) + Send + 'static,
+    flows: impl Fn(crate::connections::Response) + Send + 'static,
+    logs: impl Fn(Vec<crate::logs::Entry>) + Send + Sync + 'static,
+    finished: impl FnOnce() + Send + 'static,
+) -> Sender<Message> {
+    serve_with_geo(dir, exe, None, publish, groups, flows, logs, finished)
+}
+#[allow(clippy::too_many_arguments)]
+fn serve_with_geo(
+    dir: PathBuf,
+    exe: PathBuf,
+    bundled_geo: Option<PathBuf>,
     publish: impl Fn(Status) + Send + 'static,
     groups: impl Fn(crate::proxy::Reply) + Send + 'static,
     flows: impl Fn(crate::connections::Response) + Send + 'static,
@@ -533,6 +651,34 @@ pub(crate) fn serve(
         let mut session = Session::new(&dir);
         let recovery_error = session.recover_startup().err().map(String::from);
         let path = dir.join("files.json");
+        #[cfg(target_os = "android")]
+        crate::subscriptions::vault::set_android_dir(&dir);
+        #[cfg(all(target_os = "android", not(test)))]
+        if !path.is_file()
+            && !legacy::wait_for_import(&rx, &publish, |skip_history| {
+                crate::subscriptions::legacy::migrate_with_history(
+                    &dir,
+                    &exe,
+                    || crate::platform::android::legacy_snapshot().map_err(|_| ()),
+                    |id, index| {
+                        if skip_history {
+                            Ok(String::new())
+                        } else {
+                            crate::platform::android::legacy_history(id, index).map_err(|_| ())
+                        }
+                    },
+                    true,
+                    |files| {
+                        files.prefs.vault =
+                            Some(crate::subscriptions::vault::create(None).map_err(|_| ())?);
+                        persist(&path, files).map_err(|_| ())
+                    },
+                )
+            })
+        {
+            finished();
+            return;
+        }
         let (mut files, load_error) = load_files(&path);
         #[cfg(not(test))]
         {
@@ -543,20 +689,23 @@ pub(crate) fn serve(
         // fixture must not replace every module's temporary data directory.
         #[cfg(test)]
         let feature_init = std::sync::Once::new();
-        #[cfg(unix)]
-        let locked = crate::subscriptions::vault::unlock(&mut files).is_err();
         files.exe = exe;
+        files.bundled_geo = bundled_geo;
         files.profiles.migrate(&files.yaml);
+        #[cfg(target_os = "android")]
+        files.profiles.adopt_picked_sources(&dir);
         // A removal that was still undoable when the last run ended has no strip now.
         files.profiles.discard_removed(&dir);
+        #[cfg(unix)]
+        let unlock_result = crate::subscriptions::vault::unlock_on_startup(&mut files);
         session.bypass = files.bypass.clone();
         let mut view = Status::idle(&files);
         if view.error.is_none() {
             view.error = load_error;
         }
         #[cfg(unix)]
-        if locked {
-            view.error = Some(t().service.links_locked.into());
+        if let Err(reason) = unlock_result {
+            view.error = Some(reason.into());
         }
         view.network_error = recovery_error;
         view.recovery = session.pending();
@@ -564,9 +713,12 @@ pub(crate) fn serve(
         #[cfg(windows)]
         let mut proxy_watch = crate::network::ProxyWatch::default();
         let mut proxy_checked = std::time::Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut tun_route_checked = std::time::Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut tun_route_recovered: Option<std::time::Instant> = None;
         let mut pending: Option<mpsc::Receiver<crate::subscriptions::Prepared>> = None;
-        let mut feature_worker: Option<mpsc::Sender<crate::features::common::FeatureCommand>> =
-            None;
+        let mut feature_worker: Option<mpsc::Sender<crate::features::Work>> = None;
         // Cancel switch of the batch refresh running on the catalog thread, if any.
         let mut update_cancel: Option<std::sync::Arc<AtomicBool>> = None;
         // Settings and expected profile count from a restore waiting on `pending`.
@@ -576,14 +728,13 @@ pub(crate) fn serve(
             Option<Vec<String>>,
             usize,
         )> = None;
-        let mut enhance_sources = std::collections::HashSet::new();
+        let mut enhance_sources = std::collections::HashMap::new();
         let mut native_apply_pending = false;
         #[cfg(not(test))]
         observe_enhance_sources(&files.profiles, &mut enhance_sources);
         let mut manual_update = false;
         let mut proxy_start_override = false;
-        let mut updater = crate::updater::Manager::new(&dir, files.prefs.auto_update_check);
-        updater.mirror = files.prefs.update_mirror;
+        let mut updater = crate::updater::Manager::new(&dir, &files.prefs);
         let mut history = crate::traffic::History::load(&dir);
         let traffic = std::cell::RefCell::new(std::sync::Arc::new(
             history.summary(crate::traffic::today()),
@@ -594,6 +745,7 @@ pub(crate) fn serve(
         });
         let mut geo_task: Option<mpsc::Receiver<Result<u64, &'static str>>> = None;
         let mut geo_restart = false;
+        let mut geo_activation = lifecycle::GeoActivation::default();
         let mut geo_retry_at = 0;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let mut dns_checked_at = std::time::Instant::now();
@@ -603,7 +755,8 @@ pub(crate) fn serve(
         let mut dns_restart = false;
         // Status is rebuilt during a core restart. Keep the operation identity
         // through download, validation and applying the active profile.
-        let refreshing = std::cell::Cell::new(None);
+        let catalog_change = std::cell::Cell::new(catalog::PendingChange::Save);
+        let catalog_auto = std::cell::Cell::new(false);
         let proxy_started_at = std::cell::Cell::new(0u64);
         let publish = |s: &Status, busy: bool, updater: &crate::updater::Manager| {
             let mut status = s.clone();
@@ -626,9 +779,13 @@ pub(crate) fn serve(
             status.geo = geo.borrow().clone();
             status.library.busy = busy;
             if !busy {
-                refreshing.set(None);
+                catalog_change.set(catalog::PendingChange::Save);
+                catalog_auto.set(false);
+            } else if catalog_auto.get() {
+                // Starting a core rebuilds Status while the worker is still running.
+                status.library.automatic = true;
             }
-            status.library.refreshing = refreshing.get();
+            status.library.refreshing = catalog_change.get().refreshing();
             status.update_prompt = updater.prompt;
             status.update_confirm = updater.confirm;
             (*status.update).clone_from(&updater.state);
@@ -647,7 +804,9 @@ pub(crate) fn serve(
         let mut log_retry = std::time::Instant::now();
         let mut revive = revive::Revive::default();
         loop {
-            let level = crate::logs::Level::Debug;
+            let level = log_follow_level(
+                crate::session::VISIBLE.load(std::sync::atomic::Ordering::Relaxed),
+            );
             let desired = core.as_ref();
             let restart = match (desired, &log_follow) {
                 (None, None) => false,
@@ -734,8 +893,54 @@ pub(crate) fn serve(
                     publish(&view, pending.is_some(), &updater);
                 }
             }
+            #[cfg(target_os = "macos")]
+            if session.mode.tun()
+                && tun_route_checked.elapsed() >= Duration::from_secs(10)
+                && let Some(c) = core.as_ref()
+                && c.uses_fake_ip
+                && let Some((probe, address)) = c.tun_route.as_ref()
+            {
+                use crate::platform::macos_tun::{TunRouteCheck, check_fake_ip_route};
+                tun_route_checked = std::time::Instant::now();
+                if let TunRouteCheck::Leaked(iface) = check_fake_ip_route(probe, address) {
+                    let can_recover = tun_route_recovered
+                        .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+                    if can_recover {
+                        tun_route_recovered = Some(std::time::Instant::now());
+                        let _ = c.set_tun(false);
+                        let reenabled = c.set_tun(true);
+                        let after = if reenabled.is_ok() {
+                            check_fake_ip_route(probe, address)
+                        } else {
+                            TunRouteCheck::Leaked(iface.clone())
+                        };
+                        match after {
+                            TunRouteCheck::Healthy(_) => tun_route_recovered = None,
+                            TunRouteCheck::Leaked(_) => {
+                                let _ = c.set_tun(false);
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_secs());
+                                let entry = format!(
+                                    "=== {now} reason=tun_route_lost before={iface} after={after:?} ===\n"
+                                );
+                                crate::core::append_crash_log(&dir, &entry);
+                                session.mode = session.mode.with_tun(false);
+                                view.network = session.mode;
+                                view.network_error = Some(t().service.tun_route_lost.into());
+                                tun_route_recovered = None;
+                                publish(&view, pending.is_some(), &updater);
+                            }
+                            TunRouteCheck::Unknown => {}
+                        }
+                    }
+                }
+            }
+            let merged_groups = |reply: crate::proxy::Reply| {
+                groups(reply.map(|snap| merge_delay_snapshot(&tasks.delay, tasks.epoch, snap)));
+            };
             if let (Some(j), Some(c)) = (&tasks.bandwidth, core.as_mut())
-                && j.tick(&mut view.bandwidth, c, &groups)
+                && j.tick(&mut view.bandwidth, c, &merged_groups)
             {
                 if !view.bandwidth.running {
                     if let Some((group, node)) = view.bandwidth.selected.take()
@@ -759,6 +964,19 @@ pub(crate) fn serve(
                     manual_update = false;
                     let u = &t().update;
                     view.notice = match &updater.state {
+                        State::Current | State::Empty
+                            if cfg!(target_os = "android")
+                                && updater.beta != crate::updater::is_preview_build() =>
+                        {
+                            Some(
+                                if updater.beta {
+                                    u.no_compatible_preview
+                                } else {
+                                    u.no_compatible_stable
+                                }
+                                .into(),
+                            )
+                        }
                         State::Current => Some(u.latest.into()),
                         State::Empty => Some(u.no_release.into()),
                         State::Failed(err) => Some(err.clone()),
@@ -788,6 +1006,9 @@ pub(crate) fn serve(
                             flows(response);
                             if unresponsive {
                                 tasks.retire();
+                                if let Some(c) = core.as_mut() {
+                                    c.record_exit(&dir, "unresponsive");
+                                }
                                 let issue =
                                     session.core_failed(files.prefs.fail_closed, core.as_ref());
                                 core = None;
@@ -800,10 +1021,10 @@ pub(crate) fn serve(
                                 view.network = session.mode;
                                 let reason = t().service.core_unresponsive;
                                 view.error = Some(
-                                    match revive
-                                        .crashed(std::time::Instant::now())
-                                        .filter(|_| files.prefs.auto_restart)
-                                    {
+                                    match revive.failure(
+                                        files.prefs.auto_restart,
+                                        std::time::Instant::now(),
+                                    ) {
                                         Some(delay) => {
                                             t().service.core_restarting(reason, delay.as_secs())
                                         }
@@ -835,38 +1056,67 @@ pub(crate) fn serve(
                     } else {
                         0
                     };
-                    geo_restart = result.is_ok() && core.is_some();
+                    let scheduled = geo.borrow().scheduled;
+                    geo_restart = result.is_ok()
+                        && geo_activation.installed(
+                            cfg!(target_os = "android"),
+                            scheduled,
+                            core.as_ref().map(|_| view.core_generation),
+                        );
+                    let updated = if cfg!(target_os = "android") && scheduled {
+                        t().geo.updated_next
+                    } else {
+                        t().geo.updated_ok
+                    };
                     *geo.borrow_mut() = GeoState {
+                        scheduled,
                         meta: crate::geo::Meta::load(&dir),
                         busy: false,
-                        result: Some(
-                            result
-                                .map(|_| t().geo.updated_ok.to_owned())
-                                .map_err(|e| e.to_owned()),
-                        ),
+                        result: Some(result.map(|_| updated.to_owned()).map_err(|e| e.to_owned())),
                     };
                     publish(&view, pending.is_some(), &updater);
                 }
             }
-            if let Some(Some(reply)) = take_current(&mut tasks.providers, tasks.epoch) {
-                groups(reply);
+            if let Some(reply) = take_current(&mut tasks.providers, tasks.epoch) {
+                let reply = reply.unwrap_or_else(|| Err(t().proxy.providers_failed.to_owned()));
+                publish_provider_result(core.as_mut(), reply, &groups);
             }
             match poll_delay_task(&mut tasks.delay, tasks.epoch) {
-                Some(DelayPoll::Progress(snap)) => {
-                    groups(Ok(snap));
+                Some(DelayPoll::Progress(updates)) => {
+                    if let Some(current) = crate::session::groups()
+                        && let Some(next) =
+                            merge_delays(std::sync::Arc::unwrap_or_clone(current), updates)
+                    {
+                        groups(Ok(next));
+                    }
                 }
-                Some(DelayPoll::Done(result)) => {
+                Some(DelayPoll::Done(result, updates)) => {
+                    // Concord records a zero delay on a timeout even when the
+                    // probe request returns 504. Read it before clearing the spinner.
+                    if let Some(c) = core.as_mut() {
+                        groups(
+                            c.controller
+                                .apply(crate::proxy::Request::Refresh, &mut c.mode),
+                        );
+                    } else if !updates.is_empty()
+                        && let Some(current) = crate::session::groups()
+                        && let Some(next) =
+                            merge_delays(std::sync::Arc::unwrap_or_clone(current), updates)
+                    {
+                        // A short probe may complete in one poll, after its
+                        // private controller has already been released.
+                        groups(Ok(next));
+                    }
+                    crate::delay_cache::finish_probe();
                     view.delay_group = None;
                     view.delay_node = None;
-                    publish(&view, pending.is_some(), &updater);
-                    // Only the service thread may publish a proxy snapshot. A selector
-                    // or mode may have changed while the worker was measuring.
-                    if let Some(c) = core.as_mut() {
-                        groups(result.and_then(|()| {
-                            c.controller
-                                .apply(crate::proxy::Request::Refresh, &mut c.mode)
-                        }));
+                    if let Err(error) = result {
+                        view.notice = Some(error);
+                        view.notice_success = Some(false);
                     }
+                    publish(&view, pending.is_some(), &updater);
+                    view.notice = None;
+                    view.notice_success = None;
                 }
                 None => {}
             }
@@ -972,7 +1222,7 @@ pub(crate) fn serve(
                 && dns_checked_at.elapsed() >= std::time::Duration::from_secs(10)
             {
                 dns_checked_at = std::time::Instant::now();
-                let latest = crate::core::system_dns_servers();
+                let latest = crate::core::physical_dns_servers();
                 if !latest.is_empty() && latest != c.tun_dns_snapshot {
                     // Require two consecutive observations to ignore transient DHCP flips.
                     if dns_pending.as_ref() == Some(&latest) {
@@ -991,9 +1241,14 @@ pub(crate) fn serve(
             let reload_dns = dns_restart && core.is_some() && pending.is_none();
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             let reload_dns = false;
+            let mut scheduled_geo = false;
             let msg = if let Some(value) = completed {
                 pending = None;
                 Message::Prepared(value)
+            } else if granted {
+                Message::Network(session.mode.with_tun(true))
+            } else if proxy_granted {
+                Message::Network(session.mode.with_system(true))
             } else if revived && files.prefs.auto_restart {
                 Message::Run(Action::Startup)
             } else if geo_restart && core.is_some() && pending.is_none() {
@@ -1008,11 +1263,8 @@ pub(crate) fn serve(
             } else if let Some(op) = scheduled {
                 automatic = true;
                 Message::Subscription(op)
-            } else if granted {
-                Message::Network(session.mode.with_tun(true))
-            } else if proxy_granted {
-                Message::Network(session.mode.with_system(true))
             } else if files.prefs.geo_days != 0
+                && (!cfg!(target_os = "android") || session.mode.tun())
                 && geo_task.is_none()
                 && pending.is_none()
                 && tasks.bandwidth.is_none()
@@ -1027,6 +1279,7 @@ pub(crate) fn serve(
                     )
                 }
             {
+                scheduled_geo = true;
                 let g = geo.borrow();
                 Message::Geo(GeoRequest::Update {
                     site: g.meta.site_url.clone(),
@@ -1034,13 +1287,12 @@ pub(crate) fn serve(
                 })
             } else if let Some(c) = core.as_mut() {
                 // The core emits one sample per second. Commands wake the receiver immediately.
-                let busy = pending.is_some()
+                let task_busy = pending.is_some()
                     || tasks.fetching.is_some()
                     || tasks.providers.is_some()
                     || tasks.delay.is_some()
-                    || tasks.bandwidth.is_some()
-                    || crate::session::VISIBLE.load(std::sync::atomic::Ordering::Relaxed);
-                let interval = Duration::from_millis(if busy { 200 } else { 650 });
+                    || tasks.bandwidth.is_some();
+                let interval = service_poll_interval(task_busy);
                 let wait = updater
                     .wait()
                     .map_or(interval, |d| d.min(interval))
@@ -1083,7 +1335,11 @@ pub(crate) fn serve(
                             }
                             Ok(None) => {}
                             Err(e) => {
+                                history.save(true);
                                 tasks.retire();
+                                if let Some(c) = core.as_mut() {
+                                    c.record_exit(&dir, "poll_lost");
+                                }
                                 let issue =
                                     session.core_failed(files.prefs.fail_closed, core.as_ref());
                                 core = None;
@@ -1094,11 +1350,8 @@ pub(crate) fn serve(
                                 };
                                 view = Status::idle(&files);
                                 view.network = session.mode;
-                                let restart = if files.prefs.auto_restart {
-                                    revive.crashed(std::time::Instant::now())
-                                } else {
-                                    None
-                                };
+                                let restart = revive
+                                    .failure(files.prefs.auto_restart, std::time::Instant::now());
                                 view.restart_exhausted =
                                     files.prefs.auto_restart && restart.is_none();
                                 view.error = Some(match restart {
@@ -1129,6 +1382,7 @@ pub(crate) fn serve(
                     .chain(refresh.map(|interval| interval.saturating_sub(proxy_checked.elapsed())))
                     .chain(revive.wait(std::time::Instant::now()))
                     .chain(geo_task.as_ref().map(|_| Duration::from_millis(200)))
+                    .chain(tasks.delay.as_ref().map(|_| service_poll_interval(true)))
                     .min()
             {
                 match rx.recv_timeout(wait) {
@@ -1141,6 +1395,19 @@ pub(crate) fn serve(
                     Ok(m) => m,
                     Err(_) => break,
                 }
+            };
+            #[cfg(any(target_os = "android", test))]
+            let msg = match msg {
+                Message::AndroidVpnStopped(generation) => {
+                    if !crate::network::android::current_vpn(generation) {
+                        continue;
+                    }
+                    // Only a stop for the currently owned TUN cancels an
+                    // automatic retry. A retired tunnel cannot cancel its replacement.
+                    revive.cancel();
+                    Message::Network(crate::network::Mode::Local)
+                }
+                other => other,
             };
             // Keep the listener alive if the OS still points at this instance.
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -1189,29 +1456,136 @@ pub(crate) fn serve(
                 }
             }
             let mut resume = None;
+            #[cfg(target_os = "android")]
+            let mut handoff = None;
             // A manual takeover request may also start the local service. Never
             // retain it across a failed start or a later subscription import.
             let mut requested_network = None;
+            let (msg, local_check) = match msg {
+                Message::CheckProfile(request) => {
+                    let (command, reply) = request.split();
+                    (Message::Feature(command), Some(reply))
+                }
+                other => (other, None),
+            };
+            let needs_worker = matches!(
+                &msg,
+                Message::Feature(_) | Message::PrecheckExtensions(_) | Message::NodeEditor(..)
+            );
             #[cfg(test)]
-            if matches!(&msg, Message::Feature(_)) {
+            if needs_worker {
                 feature_init.call_once(|| {
                     crate::features::init(&dir);
                     crate::features::network::sync_host_dns(&files.dns);
                     observe_enhance_sources(&files.profiles, &mut enhance_sources);
                 });
             }
-            if matches!(&msg, Message::Feature(_)) && feature_worker.is_none() {
+            if needs_worker && feature_worker.is_none() {
                 // Feature modules can block on host transactions (and some on
                 // the loopback core); keeping them off the service loop lets
                 // those transactions be answered here instead of deadlocking.
-                let (commands, incoming) =
-                    mpsc::channel::<crate::features::common::FeatureCommand>();
+                let (commands, incoming) = mpsc::channel::<crate::features::Work>();
                 std::thread::spawn(move || {
-                    for command in incoming {
-                        crate::features::dispatch(command);
+                    for work in incoming {
+                        work.run();
                     }
                 });
                 feature_worker = Some(commands);
+            }
+            let queue_feature = |work: crate::features::Work| {
+                if let Some(worker) = &feature_worker {
+                    let _ = worker.send(work);
+                } else {
+                    work.run();
+                }
+            };
+            let precheck = |request| {
+                let batch = crate::features::enhance::review::Batch::new(
+                    files.profiles.precheck_sources(),
+                    request,
+                );
+                queue_feature(crate::features::Work::Precheck(batch));
+            };
+            let exit_delay = matches!(&msg, Message::MobileExitDelay { .. });
+            let mobile_reset = matches!(
+                &msg,
+                Message::MobileMaintenance(MobileMaintenance::Reset, _)
+            );
+            let mut bandwidth_review = None;
+            let msg = match msg {
+                Message::ReviewedBandwidth(name, auto, review) => {
+                    bandwidth_review = Some(review);
+                    Message::Bandwidth(Some((name, auto)))
+                }
+                Message::MobileCatalog(revision, _) | Message::MobileCancelUpdates(revision)
+                    if revision != crate::session::library_results() =>
+                {
+                    view.notice = Some(t().studio.stale.into());
+                    view.notice_success = Some(false);
+                    publish(&view, pending.is_some(), &updater);
+                    view.notice = None;
+                    view.notice_success = None;
+                    continue;
+                }
+                Message::MobileCatalog(_, op) => Message::Subscription(op),
+                Message::MobileCancelUpdates(_) => Message::CancelUpdates,
+                Message::MobileDnsMode(revision, secure, settings) => {
+                    if pending.is_some()
+                        || restoring.is_some()
+                        || session.pending()
+                        || core.is_some() != (view.phase == Phase::Running)
+                        || files.dns.revision(files.prefs.secure_dns) != revision
+                    {
+                        view.notice = Some(t().studio.stale.into());
+                        view.notice_success = Some(false);
+                        publish(&view, pending.is_some(), &updater);
+                        view.notice = None;
+                        view.notice_success = None;
+                        continue;
+                    }
+                    Message::DnsMode(secure, settings)
+                }
+                Message::MobileMaintenance(task, revision) => {
+                    if pending.is_some()
+                        || restoring.is_some()
+                        || geo_task.is_some()
+                        || session.pending()
+                        || session.mode.active()
+                        || core.is_some() != (view.phase == Phase::Running)
+                        || task.revision(&view) != Some(revision)
+                    {
+                        view.notice = Some(t().studio.stale.into());
+                        view.notice_success = Some(false);
+                        publish(&view, pending.is_some(), &updater);
+                        view.notice = None;
+                        view.notice_success = None;
+                        continue;
+                    }
+                    match task {
+                        MobileMaintenance::Repair => Message::QuickRepair,
+                        MobileMaintenance::Reset => Message::Set(Change::Reset),
+                    }
+                }
+                other => other,
+            };
+            // Keep the target stable while a validated restore is preparing its
+            // files. A stop or a quit is always allowed.
+            if restoring.is_some()
+                && (native_apply_pending || cfg!(target_os = "android"))
+                && matches!(
+                    &msg,
+                    Message::Set(_)
+                        | Message::Dns(_)
+                        | Message::DnsMode(_, _)
+                        | Message::Run(Action::Start | Action::Restart | Action::Startup)
+                )
+                || (restoring.is_some()
+                    && cfg!(target_os = "android")
+                    && matches!(&msg, Message::Network(next) if next.active()))
+            {
+                view.error = Some(crate::features::migration::native::diag_text("target_busy"));
+                publish(&view, pending.is_some(), &updater);
+                continue;
             }
             let msg = match msg {
                 Message::Feature(mut command)
@@ -1219,26 +1593,18 @@ pub(crate) fn serve(
                 {
                     // Only the service knows which snapshot a card id names, the policy
                     // and where the verified kernel is; the check itself runs on the worker.
-                    let request = command.payload.clone();
+                    let mut request = std::mem::take(&mut command.payload);
                     let id = request.get("id").and_then(serde_json::Value::as_u64);
-                    let draft = request.get("yaml").and_then(serde_json::Value::as_str);
-                    let card = id.and_then(|id| {
-                        files
-                            .profiles
-                            .snapshot_for_copy(id)
-                            .map(|(_, yaml)| (yaml, files.profiles.routes_for(id)))
-                    });
-                    // A draft is checked with the routing of the card it belongs to.
-                    let target = match (draft, card) {
-                        (Some(draft), Some((_, routes))) => Some((draft.to_owned(), routes)),
-                        (None, Some((yaml, routes))) => Some((yaml, routes)),
-                        (Some(draft), None) if id.is_none() => Some((
-                            draft.to_owned(),
-                            files.profiles.routes().cloned().unwrap_or_default(),
-                        )),
+                    let draft = match request.get_mut("yaml").map(serde_json::Value::take) {
+                        Some(serde_json::Value::String(text)) => Some(text),
                         _ => None,
                     };
-                    let Some((yaml, routes)) = target else {
+                    let Some((yaml, routes)) = files.profiles.check_target(id, draft) else {
+                        // Dropping the private sender tells the editor the target changed.
+                        // A read-only check must never complete an unrelated catalog job.
+                        if local_check.is_some() {
+                            continue;
+                        }
                         view.library.result = Some(Err(t().studio.stale.into()));
                         publish(&view, pending.is_some(), &updater);
                         continue;
@@ -1246,13 +1612,13 @@ pub(crate) fn serve(
                     let kernel = verify_core(&files.exe).is_ok();
                     command.action = "run".into();
                     command.payload = serde_json::json!({
-                        "yaml": yaml,
                         "policy": crate::features::compat::check::HostPolicy { ipv6: files.prefs.ipv6 },
                         "acknowledged": request.get("acknowledged").cloned().unwrap_or_else(|| serde_json::json!([])),
                         "routes": serde_json::to_value(&routes).unwrap_or(serde_json::Value::Null),
                         "exe": if kernel { files.exe.to_string_lossy() } else { "".into() },
                         "dir": dir.to_string_lossy(),
                     });
+                    command.payload["yaml"] = serde_json::Value::String(yaml);
                     Message::Feature(command)
                 }
                 Message::Feature(command)
@@ -1281,6 +1647,16 @@ pub(crate) fn serve(
                             requested_network = Some(next);
                             Message::Run(Action::Start)
                         }
+                        net::NetworkRoute::Apply
+                            if geo_activation.reconnect(
+                                view.core_generation,
+                                session.mode,
+                                next,
+                            ) =>
+                        {
+                            requested_network = Some(next);
+                            Message::Run(Action::Restart)
+                        }
                         net::NetworkRoute::Apply => Message::Network(next),
                     }
                 }
@@ -1289,8 +1665,155 @@ pub(crate) fn serve(
             let Some(msg) = queries::handle(msg, &files, &dir, &groups) else {
                 continue;
             };
+            // A mobile preview is only valid for an idle target. The message
+            // may have been queued before a tunnel or a catalog job started.
+            if let Message::Feature(command) = &msg
+                && command.module == "migration"
+                && matches!(
+                    command.action.as_str(),
+                    "preview_native" | "apply_native" | "undo_native"
+                )
+                && command.payload.get("mobile_revision").is_some()
+                && (view.mobile_port_locked() || pending.is_some())
+            {
+                use crate::features::migration::native;
+                native::set_feedback(None, Some(native::diag_text("target_busy")));
+                continue;
+            }
+            // Start the matching catalog job in this same turn. Enqueuing an
+            // untagged second RestoreBundle could associate the recovery with
+            // another restore or preference save that was already waiting.
+            let msg = match msg {
+                Message::ProfileCloseConnections {
+                    profile,
+                    core_generation,
+                    id,
+                } => {
+                    // The core may have been replaced between the mobile check
+                    // and this turn, even when the active profile did not change.
+                    if core.is_none()
+                        || view.phase != Phase::Running
+                        || core_generation == 0
+                        || view.core_generation != core_generation
+                        || files.profiles.active_id() != Some(profile)
+                    {
+                        view.notice = Some(t().connections.close_failed.into());
+                        view.notice_success = Some(false);
+                        publish(&view, pending.is_some(), &updater);
+                        view.notice = None;
+                        view.notice_success = None;
+                        continue;
+                    }
+                    Message::CloseConnections(id)
+                }
+                Message::MobileExitDelay {
+                    profile,
+                    core_generation,
+                    node,
+                } => {
+                    if !view.network.tun()
+                        || view.phase != Phase::Running
+                        || view.core_generation != core_generation
+                        || files.profiles.active_id() != Some(profile)
+                        || pending.is_some()
+                        || view.testing()
+                        || view.tun_authorizing
+                    {
+                        continue;
+                    }
+                    Message::Proxy(crate::proxy::Request::NodeDelay(node))
+                }
+                Message::MobilePreview {
+                    profile,
+                    revision,
+                    request,
+                } => {
+                    if core.is_some()
+                        || view.phase != Phase::Idle
+                        || view.tun_authorizing
+                        || files.profiles.active_id() != Some(profile)
+                        || revision != crate::session::library_results()
+                        || pending.is_some()
+                        || crate::session::groups_stale()
+                    {
+                        view.notice = Some(t().studio.stale.into());
+                        view.notice_success = Some(false);
+                    } else if let Some(current) = crate::session::groups() {
+                        let mut snapshot = std::sync::Arc::unwrap_or_clone(current);
+                        let result = preview::apply(
+                            request,
+                            &mut snapshot,
+                            &mut files,
+                            &mut view,
+                            &mut tasks,
+                            &path,
+                        );
+                        match result {
+                            Ok(()) => {
+                                // Publish testing flags before the cleared delay snapshot.
+                                publish(&view, false, &updater);
+                                groups(Ok(snapshot));
+                                continue;
+                            }
+                            Err(message) => {
+                                view.notice = Some(message.into());
+                                view.notice_success = Some(false);
+                            }
+                        }
+                    }
+                    publish(&view, pending.is_some(), &updater);
+                    view.notice = None;
+                    view.notice_success = None;
+                    continue;
+                }
+                Message::ProfileProxy(id, req) => {
+                    if files.profiles.active_id() != Some(id) {
+                        continue;
+                    }
+                    Message::Proxy(req)
+                }
+                Message::Feature(command)
+                    if command.module == "migration" && command.action == "apply_native" =>
+                {
+                    use crate::features::migration::native;
+                    if pending.is_some() {
+                        native::set_feedback(None, Some(native::diag_text("target_busy")));
+                        continue;
+                    }
+                    match native::apply_command(&files, &command) {
+                        Ok(bundle) => {
+                            native_apply_pending = true;
+                            Message::RestoreBundle(Box::new(bundle))
+                        }
+                        Err(code) => {
+                            let msg = native::diag_text(&code);
+                            native::set_feedback(None, Some(msg.clone()));
+                            view.library.result = Some(Err(msg));
+                            publish(&view, false, &updater);
+                            continue;
+                        }
+                    }
+                }
+                other => other,
+            };
             match msg {
+                #[cfg(any(target_os = "android", test))]
+                Message::AndroidVpnStopped(_) => unreachable!("normalized before dispatch"),
+                Message::MobileMaintenance(..)
+                | Message::MobileDnsMode(..)
+                | Message::ReviewedBandwidth(..)
+                | Message::CheckProfile(_)
+                | Message::MobileCatalog(..)
+                | Message::MobileCancelUpdates(_)
+                | Message::ProfileCloseConnections { .. }
+                | Message::MobileExitDelay { .. }
+                | Message::MobilePreview { .. }
+                | Message::ProfileProxy(..) => {
+                    unreachable!("normalized before dispatch")
+                }
                 // Read-only queries were answered by `queries::handle` above.
+                #[cfg(any(target_os = "android", test))]
+                Message::StageBackup { .. } => {}
                 Message::ReadLink(..)
                 | Message::ReadHistory(..)
                 | Message::ReadVersion { .. }
@@ -1365,11 +1888,13 @@ pub(crate) fn serve(
                             card.updated,
                             &tree,
                         );
-                        let revision = crate::features::enhance::snapshot()["revision"]
-                            .as_u64()
-                            .unwrap_or(0);
                         command.envelope.profile_id = Some(pid.clone());
-                        command.envelope.base_revision = revision;
+                        if command.payload.get("checked_revision").is_none() {
+                            command.envelope.base_revision =
+                                crate::features::enhance::panel_summary()["revision"]
+                                    .as_u64()
+                                    .unwrap_or(0);
+                        }
                         command.action = "preview".into();
                         command.payload = serde_json::json!({"candidate":{
                             "profile_id": pid,
@@ -1388,45 +1913,17 @@ pub(crate) fn serve(
                 Message::Feature(command)
                     if command.module == "enhance" && command.action == "precheck_all_native" =>
                 {
-                    let mut sources = Vec::new();
-                    let mut names = serde_json::Map::new();
-                    for card in files.profiles.cards() {
-                        let normal = !card
-                            .draft
-                            .as_ref()
-                            .is_some_and(|(key, _)| key.starts_with("enhanced:"));
-                        if !normal {
-                            continue;
-                        }
-                        if let Some((_, raw)) = files.profiles.snapshot_for_copy(card.id)
-                            && let Ok(tree) = serde_yaml::from_str::<serde_json::Value>(&raw)
-                            && tree.is_object()
-                        {
-                            let pid = format!("native-{}", card.id);
-                            crate::features::enhance::runtime::observe_source(
-                                &pid,
-                                card.updated,
-                                &tree,
-                            );
-                            names.insert(pid.clone(), serde_json::Value::String(card.name));
-                            sources.push((pid, card.updated, tree));
-                        }
-                    }
-                    let mut report = crate::features::enhance::precheck_all(sources);
-                    if let Some(arr) = report
-                        .get_mut("results")
-                        .and_then(serde_json::Value::as_array_mut)
-                    {
-                        for entry in arr {
-                            if let Some(pid) =
-                                entry.get("profile_id").and_then(serde_json::Value::as_str)
-                                && let Some(name) = names.get(pid)
-                            {
-                                entry["name"] = name.clone();
-                            }
-                        }
-                    }
-                    crate::features::enhance::set_last_precheck(report);
+                    precheck(None);
+                    continue;
+                }
+                Message::NodeEditor(command, reply) => {
+                    let task =
+                        crate::features::nodes::Task::prepare(command, reply, &files.profiles);
+                    queue_feature(crate::features::Work::Nodes(Box::new(task)));
+                    continue;
+                }
+                Message::PrecheckExtensions(request) => {
+                    precheck(Some(request));
                     continue;
                 }
                 Message::Feature(ref command)
@@ -1473,31 +1970,11 @@ pub(crate) fn serve(
                     view.library.automatic = false;
                     view.library.result = None;
                 }
-                Message::EnhanceDrafts(drafts) => {
-                    if pending.is_some() || drafts.is_empty() {
-                        continue;
-                    }
-                    let (catalog, exe, folder) =
-                        (files.profiles.clone(), files.exe.clone(), dir.clone());
-                    spawn_catalog(&mut pending, move || {
-                        let mut next = catalog;
-                        for draft in drafts {
-                            next = next.publish_draft(draft, &folder, &exe)?;
-                        }
-                        Ok(next)
-                    });
-                    view.library.automatic = false;
-                    view.library.result = None;
-                }
                 Message::Feature(command)
                     if command.module == "migration"
                         && matches!(
                             command.action.as_str(),
-                            "preview_native"
-                                | "apply_native"
-                                | "undo_native"
-                                | "webdav_upload"
-                                | "webdav_restore"
+                            "preview_native" | "undo_native" | "webdav_upload" | "webdav_restore"
                         ) =>
                 {
                     match command.action.as_str() {
@@ -1517,6 +1994,10 @@ pub(crate) fn serve(
                                 Ok(restored) => {
                                     if persist(&path, &restored).is_err() {
                                         view.error = Some(t().service.save_failed.into());
+                                        crate::features::migration::native::set_feedback(
+                                            None,
+                                            view.error.clone(),
+                                        );
                                         publish(&view, false, &updater);
                                     } else {
                                         let active = core.is_some().then_some(session.mode);
@@ -1567,30 +2048,6 @@ pub(crate) fn serve(
                                 }
                             }
                         }
-                        "apply_native" => {
-                            if pending.is_some() {
-                                continue;
-                            }
-                            match crate::features::migration::native::apply_command(
-                                &files, &command,
-                            ) {
-                                Ok(bundle) => {
-                                    native_apply_pending = true;
-                                    let _ = self_tx.send(Message::RestoreBundle(Box::new(bundle)));
-                                }
-                                Err(code) => {
-                                    let msg = crate::features::migration::locale::tr(&format!(
-                                        "diag.{code}"
-                                    ));
-                                    crate::features::migration::native::set_feedback(
-                                        None,
-                                        Some(msg.clone()),
-                                    );
-                                    view.library.result = Some(Err(msg));
-                                    publish(&view, false, &updater);
-                                }
-                            }
-                        }
                         "webdav_upload" => {
                             let links = command
                                 .payload
@@ -1600,6 +2057,10 @@ pub(crate) fn serve(
                             crate::features::migration::native::spawn_webdav_upload(
                                 files.clone(),
                                 links,
+                                command
+                                    .payload
+                                    .get("mobile_revision")
+                                    .and_then(serde_json::Value::as_u64),
                             );
                         }
                         "webdav_restore" => {
@@ -1635,11 +2096,10 @@ pub(crate) fn serve(
                     continue;
                 }
                 Message::Feature(command) => {
-                    if let Some(worker) = &feature_worker {
-                        let _ = worker.send(command);
-                    } else {
-                        crate::features::dispatch(command);
-                    }
+                    queue_feature(match local_check {
+                        Some(reply) => crate::features::Work::Check(command, reply),
+                        None => crate::features::Work::Command(command),
+                    });
                     continue;
                 }
                 Message::Connections(token) => {
@@ -1651,6 +2111,20 @@ pub(crate) fn serve(
                         crate::connections::fetch,
                     );
                     continue;
+                }
+                Message::SubscriptionUserAgent(ua) => {
+                    match files.profiles.set_default_user_agent(ua) {
+                        Ok(()) => {
+                            view.library.default_user_agent =
+                                files.profiles.default_user_agent().map(str::to_owned);
+                            save_state(&path, &files, &mut view);
+                        }
+                        Err(msg) => {
+                            view.notice = Some(msg.into());
+                            view.notice_success = Some(false);
+                        }
+                    }
+                    publish(&view, pending.is_some(), &updater);
                 }
                 Message::Bypass(list) => {
                     if !net::bypass_is_valid(&list) {
@@ -1669,14 +2143,31 @@ pub(crate) fn serve(
                     view.system_proxy = session.system_proxy(core.as_ref());
                     publish(&view, pending.is_some(), &updater);
                 }
+                Message::RefreshTraffic => {
+                    let today = crate::traffic::today();
+                    if traffic
+                        .borrow()
+                        .days
+                        .last()
+                        .is_none_or(|(day, _, _)| *day != today)
+                    {
+                        *traffic.borrow_mut() = std::sync::Arc::new(history.summary(today));
+                        publish(&view, pending.is_some(), &updater);
+                    }
+                    continue;
+                }
+                Message::MobileDiagnosis(job) => {
+                    job.start(&view, core.as_ref().map(|c| &c.controller));
+                    continue;
+                }
                 Message::FlushDns => {
-                    let Some(c) = &core else {
-                        continue;
-                    };
-                    let flushed = net::flush_dns(
-                        |path| c.controller.call("POST", path, None).is_ok(),
-                        net::needs_fake_ip(&files.dns),
-                    );
+                    let flushed = core.as_ref().is_some_and(|c| {
+                        net::flush_dns(
+                            |path| c.controller.call("POST", path, None).is_ok(),
+                            c.uses_fake_ip || net::needs_fake_ip(&files.dns),
+                        )
+                    });
+                    view.notice_success = Some(flushed);
                     view.notice = Some(if flushed {
                         t().service.dns_flushed.into()
                     } else {
@@ -1684,6 +2175,7 @@ pub(crate) fn serve(
                     });
                     publish(&view, pending.is_some(), &updater);
                     view.notice = None;
+                    view.notice_success = None;
                     continue;
                 }
                 Message::CloseConnections(id) => {
@@ -1695,11 +2187,27 @@ pub(crate) fn serve(
                     );
                     continue;
                 }
-                Message::DismissRemoval => {
-                    files.profiles.discard_removed(&dir);
-                    // The saved catalog says the same as the strip: nothing to put back.
-                    let _ = persist(&path, &files);
-                    view.library.removed = None;
+                Message::DismissRemoval(ticket) => {
+                    if pending.is_some()
+                        || restoring.is_some()
+                        || ticket == 0
+                        || files
+                            .profiles
+                            .removed_card()
+                            .is_none_or(|kept| kept.ticket != ticket)
+                    {
+                        continue;
+                    }
+                    // A failed write must leave both the undo window and all its
+                    // files recoverable. Only discard the files after the commit.
+                    let mut next = files.clone();
+                    next.profiles.omit_removals();
+                    view.save_failed = persist(&path, &next).is_err();
+                    if !view.save_failed {
+                        files.profiles.discard_removed(&dir);
+                        view.library.removed = None;
+                        view.library.removal_ticket = None;
+                    }
                     publish(&view, false, &updater);
                     continue;
                 }
@@ -1735,39 +2243,52 @@ pub(crate) fn serve(
                     view.notice = Some(repair::notice(&report));
                     // Only a failed run keeps a visible record next to the button.
                     view.repair = (report.failed() || report.blocked.is_some()).then_some(report);
+                    view.notice_success = Some(view.repair.is_none());
+                    crate::features::network::sync_host_dns(&files.dns);
                     if let Some(error) = view.repair.as_ref().and_then(RepairReport::first_error) {
                         view.error = Some(error.to_owned());
                     }
                     publish(&view, pending.is_some(), &updater);
                     // Left set, every later traffic tick would toast the result again.
                     view.notice = None;
+                    view.notice_success = None;
                     continue;
                 }
                 Message::Bandwidth(Some((name, auto))) => {
-                    if view.testing() {
-                        continue;
-                    }
-                    if let Some(c) = core.as_mut() {
-                        *view.bandwidth = Default::default();
-                        match crate::bandwidth::Job::start(
+                    let outcome = if view.testing() || pending.is_some() || restoring.is_some() {
+                        Err(t().service.speed_busy)
+                    } else if let Some(c) = core.as_mut()
+                        && view.phase == Phase::Running
+                        && !view.recovery
+                        && !session.pending()
+                    {
+                        // Re-read Concord after dequeue, before the first byte of the download.
+                        crate::bandwidth::Job::start(
                             c,
                             &files,
                             name,
                             auto,
                             session.mode.tun(),
-                        ) {
-                            Ok(j) => {
-                                tasks.bandwidth = Some(j);
-                                view.bandwidth.running = true;
-                                view.bandwidth_auto = auto;
-                                view.bandwidth.message = t().service.speed_preparing.into();
-                            }
-                            Err(e) => {
-                                view.notice = Some(e.into());
-                                publish(&view, pending.is_some(), &updater);
-                                view.notice = None;
-                                continue;
-                            }
+                            &view,
+                            bandwidth_review,
+                        )
+                    } else {
+                        Err(t().service.start_first)
+                    };
+                    match outcome {
+                        Ok(job) => {
+                            *view.bandwidth = job.initial_report();
+                            view.bandwidth_auto = auto;
+                            tasks.bandwidth = Some(job);
+                        }
+                        Err(e) => {
+                            // Reject stale confirmations without clearing a valid previous chart.
+                            view.notice = Some(e.into());
+                            view.notice_success = Some(false);
+                            publish(&view, pending.is_some(), &updater);
+                            view.notice = None;
+                            view.notice_success = None;
+                            continue;
                         }
                     }
                 }
@@ -1782,9 +2303,27 @@ pub(crate) fn serve(
                 }
                 Message::Proxy(req) => {
                     use crate::proxy::Request;
-                    if let (Some(c), Request::UpdateProvider(kind, name)) = (core.as_ref(), &req) {
+                    if matches!(req, Request::Providers) {
+                        let result = core
+                            .as_ref()
+                            .ok_or_else(|| t().service.start_first.to_owned())
+                            .and_then(|c| c.controller.providers());
+                        groups(Ok(provider_snapshot(result, false)));
+                        continue;
+                    }
+                    if let Request::UpdateProvider(kind, name) = &req {
+                        let Some(c) = core.as_ref() else {
+                            groups(Ok(provider_snapshot(
+                                Err(t().service.start_first.into()),
+                                true,
+                            )));
+                            continue;
+                        };
                         if tasks.providers.is_some() {
-                            groups(Err(t().service.provider_busy.into()));
+                            groups(Ok(provider_snapshot(
+                                Err(t().service.provider_busy.into()),
+                                true,
+                            )));
                             continue;
                         }
                         let controller = c.controller.clone();
@@ -1792,7 +2331,7 @@ pub(crate) fn serve(
                         let (tx, rx) = mpsc::channel();
                         tasks.providers = Some((tasks.epoch, rx));
                         std::thread::spawn(move || {
-                            let _ = tx.send(controller.update_provider(kind, &name));
+                            let _ = tx.send(controller.refresh_provider(kind, &name));
                         });
                         continue;
                     }
@@ -1810,6 +2349,13 @@ pub(crate) fn serve(
                     }
                     if matches!(req, Request::CancelDelay) {
                         if tasks.cancel_active_delay(&mut view) {
+                            if let Some(c) = core.as_mut() {
+                                groups(
+                                    c.controller
+                                        .apply(crate::proxy::Request::Refresh, &mut c.mode),
+                                );
+                            }
+                            crate::delay_cache::finish_probe();
                             publish(&view, pending.is_some(), &updater);
                         }
                         continue;
@@ -1826,13 +2372,15 @@ pub(crate) fn serve(
                             let (tx, rx) = mpsc::channel();
                             let cancel =
                                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            let mut snap =
-                                crate::session::groups().map(|s| (*s).clone()).or_else(|| {
+                            let snap = crate::session::groups()
+                                .map(std::sync::Arc::unwrap_or_clone)
+                                .or_else(|| {
                                     c.controller
                                         .apply(crate::proxy::Request::Refresh, &mut c.mode)
                                         .ok()
                                 });
                             let mut members = Vec::new();
+                            let mut probed = std::collections::HashMap::new();
                             if single {
                                 view.delay_node = Some(group.clone());
                             } else {
@@ -1841,33 +2389,40 @@ pub(crate) fn serve(
                             // Publish probe flags before sending the cleared snapshot
                             // so `note_groups` skips cache hydration on this tick.
                             publish(&view, pending.is_some(), &updater);
-                            if let Some(s) = snap.as_mut() {
+                            if let Some(mut s) = snap {
                                 if single {
                                     if let Some(node) = s.nodes.get_mut(&group) {
                                         node.delay = None;
+                                        probed.insert(group.clone(), None);
                                     }
-                                    groups(Ok(s.clone()));
+                                    groups(Ok(s));
                                 } else if let Some(g) = s.groups.iter().find(|g| g.name == group) {
                                     for name in &g.members {
                                         if let Some(node) = s.nodes.get_mut(name) {
                                             node.delay = None;
                                             members.push(name.clone());
+                                            probed.insert(name.clone(), None);
                                         }
                                     }
-                                    groups(Ok(s.clone()));
+                                    groups(Ok(s));
                                 }
                             }
                             tasks.delay = Some(DelayTask {
                                 epoch: tasks.epoch,
                                 rx,
                                 cancel: cancel.clone(),
-                                snapshot: snap,
+                                probed,
                             });
                             std::thread::spawn(move || {
                                 if single {
-                                    let _ = tx.send(DelayUpdate::Done(
-                                        controller.test_node(&group, probe),
-                                    ));
+                                    let result = controller.test_node(&group, probe);
+                                    // Automatic timeouts are shown in the latency badge.
+                                    // Only an explicit test should raise an additional toast.
+                                    let _ = tx.send(DelayUpdate::Done(if exit_delay {
+                                        Ok(())
+                                    } else {
+                                        result
+                                    }));
                                     return;
                                 }
                                 if members.is_empty() {
@@ -1876,43 +2431,20 @@ pub(crate) fn serve(
                                     ));
                                     return;
                                 }
-                                let queue = std::sync::Arc::new(std::sync::Mutex::new(
-                                    std::collections::VecDeque::from(members),
-                                ));
-                                let workers =
-                                    queue.lock().map(|q| q.len()).unwrap_or(1).clamp(1, 8);
-                                let mut handles = Vec::with_capacity(workers);
-                                for _ in 0..workers {
-                                    let queue = queue.clone();
-                                    let controller = controller.clone();
-                                    let tx = tx.clone();
-                                    let cancel = cancel.clone();
-                                    handles.push(std::thread::spawn(move || {
-                                        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                                            let next =
-                                                queue.lock().ok().and_then(|mut q| q.pop_front());
-                                            let Some(name) = next else { break };
-                                            let delay = controller
-                                                .measure_node_delay(&name, probe)
-                                                .unwrap_or(0);
-                                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                                                break;
-                                            }
-                                            if tx.send(DelayUpdate::Node { name, delay }).is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }));
-                                }
-                                for handle in handles {
-                                    let _ = handle.join();
-                                }
+                                measure_members(controller, probe, members, &tx, &cancel);
                                 if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                     let _ = tx.send(DelayUpdate::Done(Ok(())));
                                 }
                             });
                         } else {
-                            let reply = c.controller.apply(req.clone(), &mut c.mode);
+                            let reply = c
+                                .controller
+                                .apply_for_profile(
+                                    req.clone(),
+                                    &mut c.mode,
+                                    files.profiles.choices(),
+                                )
+                                .map(|snap| merge_delay_snapshot(&tasks.delay, tasks.epoch, snap));
                             if reply.is_ok() && files.profiles.remember(req) {
                                 save_state(&path, &files, &mut view);
                                 view.mode = c.mode;
@@ -1921,7 +2453,12 @@ pub(crate) fn serve(
                             groups(reply);
                         }
                     } else if matches!(req, Request::Refresh) {
-                        groups(crate::proxy::preview(&files.yaml));
+                        groups(crate::proxy::preview(&files.yaml).map(|mut preview| {
+                            if let Some(choices) = files.profiles.choices() {
+                                choices.restore_preview(&mut preview);
+                            }
+                            merge_delay_snapshot(&tasks.delay, tasks.epoch, preview)
+                        }));
                     } else {
                         groups(Err(t().service.start_first.into()))
                     }
@@ -1929,6 +2466,7 @@ pub(crate) fn serve(
                 }
                 #[cfg(test)]
                 Message::CrashTestCore => core.as_mut().unwrap().crash_for_test(),
+                Message::RetryLegacy { .. } => continue,
                 Message::Quit => break,
                 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
                 Message::Update(crate::updater::Action::Install) => {
@@ -1942,6 +2480,11 @@ pub(crate) fn serve(
                     }
                 }
                 Message::Update(action) => {
+                    if matches!(action, crate::updater::Action::Foreground)
+                        && !files.prefs.auto_update_check
+                    {
+                        continue;
+                    }
                     updater.command(action);
                     if matches!(action, crate::updater::Action::Check) {
                         manual_update = matches!(updater.state, crate::updater::State::Checking);
@@ -1968,6 +2511,7 @@ pub(crate) fn serve(
                             geo_task = Some(rx);
                             let mut g = geo.borrow_mut();
                             g.busy = true;
+                            g.scheduled = scheduled_geo;
                             g.result = None;
                         }
                         GeoRequest::Reset => {
@@ -1975,8 +2519,14 @@ pub(crate) fn serve(
                             if result.is_ok() {
                                 geo_retry_at = 0;
                             }
-                            geo_restart = result.is_ok() && core.is_some();
+                            geo_restart = result.is_ok()
+                                && geo_activation.installed(
+                                    cfg!(target_os = "android"),
+                                    false,
+                                    core.as_ref().map(|_| view.core_generation),
+                                );
                             *geo.borrow_mut() = GeoState {
+                                scheduled: false,
                                 meta: crate::geo::Meta::load(&dir),
                                 busy: false,
                                 result: Some(
@@ -1990,8 +2540,8 @@ pub(crate) fn serve(
                     publish(&view, pending.is_some(), &updater);
                     continue;
                 }
-                Message::Subscription(Operation::UndoRemove) => {
-                    match catalog::start_undo(&mut pending, &files.profiles) {
+                Message::Subscription(Operation::UndoRemove(ticket)) => {
+                    match catalog::start_undo(&mut pending, &files.profiles, ticket) {
                         catalog::UndoStart::Busy => continue,
                         catalog::UndoStart::Empty => {
                             view.library.result =
@@ -2000,6 +2550,7 @@ pub(crate) fn serve(
                             continue;
                         }
                         catalog::UndoStart::Started => {
+                            catalog_change.set(catalog::PendingChange::Undo);
                             view.library.automatic = false;
                             view.library.result = None;
                         }
@@ -2022,14 +2573,12 @@ pub(crate) fn serve(
                         folder: &dir,
                         port: core.as_ref().and_then(|c| c.http_port),
                     };
-                    let refresh_id = match &op {
-                        Operation::Update(id) => Some(*id),
-                        _ => None,
-                    };
+                    let accepted = catalog::PendingChange::for_operation(&op);
                     match catalog::start_operation(cx, op) {
                         catalog::OperationStart::Busy => continue,
                         catalog::OperationStart::Started(batch) => {
-                            refreshing.set(refresh_id);
+                            catalog_change.set(accepted);
+                            catalog_auto.set(automatic);
                             view.library.automatic = automatic;
                             view.library.result = None;
                             view.library.updates = batch.then(crate::subscriptions::Batch::default);
@@ -2061,12 +2610,17 @@ pub(crate) fn serve(
                 }
                 Message::Restore(path) => {
                     if pending.is_some() {
+                        #[cfg(target_os = "android")]
+                        crate::platform::android::discard_picked_document(&path);
                         continue;
                     }
                     view.library.automatic = false;
                     view.library.result = None;
                     publish(&view, true, &updater);
-                    let bundle = match crate::backup::read(&path) {
+                    let result = crate::backup::read(&path);
+                    #[cfg(target_os = "android")]
+                    crate::platform::android::discard_picked_document(&path);
+                    let bundle = match result {
                         Ok(bundle) => bundle,
                         Err(e) => {
                             view.library.result = Some(Err(e.into()));
@@ -2085,13 +2639,13 @@ pub(crate) fn serve(
                             .map_err(Into::into)
                     });
                 }
-                Message::RestoreBundle(_) if pending.is_some() => {
-                    // A prepared plan lost the race to another catalog job. Nothing was
-                    // saved, so its recovery point must not survive for a later save.
-                    if native_apply_pending {
-                        native_apply_pending = false;
-                        let _ = crate::features::migration::native::abort_native_apply();
-                    }
+                Message::RestoreBundle(_)
+                    if pending.is_some()
+                        || (cfg!(target_os = "android") && view.mobile_port_locked()) =>
+                {
+                    let message = crate::features::migration::native::diag_text("target_busy");
+                    view.library.result = Some(Err(message));
+                    publish(&view, pending.is_some(), &updater);
                 }
                 Message::RestoreBundle(bundle) => {
                     view.library.automatic = false;
@@ -2115,27 +2669,56 @@ pub(crate) fn serve(
                     // A refusal changes nothing on disk. An undo whose card cannot be read
                     // back keeps its strip, the card and its versions: closing the strip is
                     // the only thing that deletes them, and the user does that on purpose.
-                    view.library.result = Some(Err(e.message.into()));
+                    view.library.result = Some(Err(e.message.as_ref().to_owned()));
                     // The whole batch was refused, so there is nothing to itemize.
                     view.library.updates = None;
                     view.library.cancelling = false;
                     files.profiles.record_failure(e);
                     view.library.cards = files.profiles.cards();
+                    view.library.default_user_agent =
+                        files.profiles.default_user_agent().map(str::to_owned);
                 }
-                Message::Dns(ref settings) if net::dns_validation_error(settings).is_some() => {
+                #[cfg(target_os = "android")]
+                Message::Set(Change::SecureDns(_)) if files.dns.custom => {
+                    // A custom editor save may have reached the queue first.
+                    view.notice = Some(t().studio.stale.into());
+                    view.notice_success = Some(false);
+                }
+                Message::Dns(ref settings) | Message::DnsMode(_, ref settings)
+                    if net::dns_validation_error(settings).is_some() =>
+                {
                     view.error = net::dns_validation_error(settings);
                 }
-                Message::Prepared(Ok(_)) | Message::Set(_) | Message::Dns(_) => {
-                    let sets_startup =
-                        matches!(&msg, Message::Set(Change::StartupProxy(_) | Change::Reset));
+                Message::Prepared(Ok(_))
+                | Message::Set(_)
+                | Message::Dns(_)
+                | Message::DnsMode(_, _) => {
+                    let network_setting = cfg!(target_os = "android")
+                        && matches!(
+                            &msg,
+                            Message::Dns(_)
+                                | Message::DnsMode(_, _)
+                                | Message::Set(
+                                    Change::Fallback(_)
+                                        | Change::Ipv6(_)
+                                        | Change::Sniffer(_)
+                                        | Change::SecureDns(_)
+                                        | Change::AutoRestart(_)
+                                        | Change::Reset
+                                )
+                        );
+                    let sets_startup = !mobile_reset
+                        && matches!(&msg, Message::Set(Change::StartupProxy(_) | Change::Reset));
                     let mut next = files.clone();
                     let subscription = matches!(msg, Message::Prepared(_));
-                    let background = view.library.automatic;
+                    let background = view.library.automatic || catalog_auto.get();
                     let mut restored = None;
                     let mut batch = None;
+                    let mut copy_warning = false;
                     match msg {
                         Message::Prepared(Ok(mut profiles)) => {
                             batch = profiles.take_batch();
+                            copy_warning = profiles.take_copy_warning();
                             profiles.merge_choices(&files.profiles);
                             if let Some((prefs, dns, bypass, total)) = restoring.take() {
                                 let added = profiles.cards().len() - files.profiles.cards().len();
@@ -2194,12 +2777,30 @@ pub(crate) fn serve(
                             publish(&view, pending.is_some(), &updater);
                             continue;
                         }
+                        #[cfg(target_os = "android")]
+                        Message::Set(Change::MixedPort(_)) if view.mobile_port_locked() => {
+                            view.error = Some(t().settings.network.port_locked.into());
+                            publish(&view, pending.is_some(), &updater);
+                            continue;
+                        }
                         Message::Set(Change::Reset) => {
-                            next.prefs.apply(Change::Reset);
+                            if mobile_reset {
+                                next.prefs.reset_mobile_network();
+                            } else {
+                                next.prefs.apply(Change::Reset);
+                            }
                             next.dns = Default::default();
                         }
+                        // Renderer choice only persists + republishes: it never
+                        // restarts the core or touches system proxy/TUN
+                        // (`restart_reason` ignores it by construction).
+                        Message::Set(Change::UiBackend(v)) => next.prefs.ui_backend = v,
                         Message::Set(change) => next.prefs.apply(change),
                         Message::Dns(settings) => {
+                            next.dns = net::dns_change(settings);
+                        }
+                        Message::DnsMode(secure, settings) => {
+                            next.prefs.secure_dns = secure;
                             next.dns = net::dns_change(settings);
                         }
                         _ => unreachable!(),
@@ -2218,7 +2819,7 @@ pub(crate) fn serve(
                             } else {
                                 view.error = Some(e.into());
                             }
-                            if native_apply_pending {
+                            if subscription && native_apply_pending {
                                 native_apply_pending = false;
                                 let _ = crate::features::migration::native::abort_native_apply();
                             }
@@ -2226,6 +2827,10 @@ pub(crate) fn serve(
                             continue;
                         }
                         let active = session.mode;
+                        #[cfg(target_os = "android")]
+                        {
+                            handoff = crate::network::android::Handoff::begin(&mut session);
+                        }
                         if let Err(e) = session.release(core.as_ref()) {
                             if subscription {
                                 candidate.cleanup(&files, &dir);
@@ -2234,7 +2839,7 @@ pub(crate) fn serve(
                             view.network_error = Some(e.into());
                             view.network = session.mode;
                             view.recovery = session.pending();
-                            if native_apply_pending {
+                            if subscription && native_apply_pending {
                                 native_apply_pending = false;
                                 let _ = crate::features::migration::native::abort_native_apply();
                             }
@@ -2284,6 +2889,9 @@ pub(crate) fn serve(
                         view.dns = files.dns.clone();
                         view.save_failed = false;
                         if subscription {
+                            if core.is_none() && tasks.cancel_active_delay(&mut view) {
+                                crate::delay_cache::finish_probe();
+                            }
                             let status = Status::idle(&files);
                             view.yaml = status.yaml;
                             view.library = status.library;
@@ -2293,14 +2901,26 @@ pub(crate) fn serve(
                         view.save_failed = true;
                     }
                     if saved {
+                        if !files.prefs.auto_restart || mobile_reset {
+                            revive.cancel();
+                        }
+                        if network_setting {
+                            view.notice = Some(t().shell.settings_saved.into());
+                            view.notice_success = Some(true);
+                        }
                         proxy_start_override |= sets_startup;
                         // The catalog that ended an undo is the one on disk now.
                         files.profiles.purge_removed(&dir);
                         crate::features::network::sync_host_dns(&files.dns);
-                        observe_enhance_sources(&files.profiles, &mut enhance_sources);
-                        spawn_enhance_refresh(&self_tx, &files.profiles);
+                        if subscription {
+                            observe_enhance_sources(&files.profiles, &mut enhance_sources);
+                            if copy_warning {
+                                view.notice = Some(t().service.enhance_outdated.into());
+                                view.notice_success = Some(false);
+                            }
+                        }
                     }
-                    if native_apply_pending {
+                    if subscription && native_apply_pending {
                         native_apply_pending = false;
                         if saved {
                             let _ = crate::features::migration::native::commit_native_apply(&files);
@@ -2313,6 +2933,9 @@ pub(crate) fn serve(
                         view.network_error = session.release(None).err().map(String::from);
                     }
                     if subscription {
+                        if !crate::session::VISIBLE.load(std::sync::atomic::Ordering::Relaxed) {
+                            crate::platform::trim_memory();
+                        }
                         view.library.automatic = background;
                         view.library.result = Some(if saved {
                             old.cleanup(&files, &dir);
@@ -2329,22 +2952,24 @@ pub(crate) fn serve(
                                     n => t().service.restored_partial(added, n),
                                 })
                             } else {
-                                Ok(if routing {
-                                    if resume.is_some() {
+                                use catalog::PendingChange;
+                                let notice = match catalog_change.get() {
+                                    PendingChange::Remove => t().service.subscription_removed,
+                                    PendingChange::Undo => t().service.subscription_undone,
+                                    _ if routing && resume.is_some() => {
                                         t().service.routing_restarted
-                                    } else {
-                                        t().service.routing_later
                                     }
-                                } else if old.current() == files.yaml
-                                    && old.smart_checked() != files.profiles.smart_checked()
-                                {
-                                    t().smart.checked
-                                } else if refreshing.get().is_some() {
-                                    t().service.subscription_updated
-                                } else {
-                                    t().service.subscription_saved
-                                }
-                                .into())
+                                    _ if routing => t().service.routing_later,
+                                    _ if old.current() == files.yaml
+                                        && old.smart_checked()
+                                            != files.profiles.smart_checked() =>
+                                    {
+                                        t().smart.checked
+                                    }
+                                    PendingChange::Refresh(_) => t().service.subscription_updated,
+                                    PendingChange::Save => t().service.subscription_saved,
+                                };
+                                Ok(notice.into())
                             }
                         } else {
                             candidate.cleanup(&files, &dir);
@@ -2361,7 +2986,10 @@ pub(crate) fn serve(
                     &view,
                     &files,
                     core.is_some(),
-                    pending.is_some(),
+                    pending.is_some()
+                        && !(cfg!(target_os = "android")
+                            && requested_network.is_some_and(|mode| mode.tun())
+                            && crate::commands::cached_vpn_start(&view, catalog_auto.get())),
                 ) {
                     lifecycle::Decision::Stop => {
                         // Quit and internal restarts must not overwrite the user's intent.
@@ -2392,6 +3020,10 @@ pub(crate) fn serve(
                         }
                         let active = session.mode;
                         let protecting = lifecycle::protecting(&files, core.is_some(), active);
+                        #[cfg(target_os = "android")]
+                        if !protecting {
+                            handoff = crate::network::android::Handoff::begin(&mut session);
+                        }
                         if !protecting && let Err(e) = session.release(core.as_ref()) {
                             view.network_error = Some(e.into());
                             view.network = session.mode;
@@ -2450,7 +3082,13 @@ pub(crate) fn serve(
                                     }
                                     save_state(&path, &files, &mut view);
                                 }
-                                match lifecycle::restore(action, protecting, retry, manual_resume) {
+                                match lifecycle::restore_after_start(
+                                    action,
+                                    protecting,
+                                    retry,
+                                    manual_resume,
+                                    cfg!(target_os = "android") && (revived || retry),
+                                ) {
                                     lifecycle::Restore::Protecting => {
                                         // The proxy stayed claimed while the dead core lost its TUN device.
                                         view.network_error = startup_error;
@@ -2506,6 +3144,11 @@ pub(crate) fn serve(
             if let Some(next) = requested_network
                 && net::applies_now(next, core.is_some())
             {
+                // Disconnecting leaves the local core running. Flush before the VPN
+                // loses foreground priority, even during the first minute of use.
+                if session.mode.active() && next == Mode::Local {
+                    history.save(true);
+                }
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let tun_changed = next.tun() != session.mode.tun();
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2528,7 +3171,10 @@ pub(crate) fn serve(
                             publish(&view, pending.is_some(), &updater);
                             continue;
                         }
-                        if let Err(e) = crate::network::macos::preflight_enable() {
+                        if let Err(e) = crate::network::macos::preflight_enable(
+                            core.as_ref().and_then(|c| c.http_port).unwrap_or(1),
+                            &session.bypass,
+                        ) {
                             view.network_error = Some(e.into());
                             publish(&view, pending.is_some(), &updater);
                             continue;
@@ -2615,12 +3261,21 @@ pub(crate) fn serve(
                     .err()
                     .map(String::from);
             }
+            #[cfg(target_os = "android")]
+            if let Some(mut guard) = handoff {
+                guard.accepted = session.mode.tun();
+            }
             view.network = session.mode;
             view.recovery = session.pending();
             view.system_proxy = session.system_proxy(core.as_ref());
             proxy_checked = std::time::Instant::now();
+            if view.notice_success == Some(true) && view.network_error.is_some() {
+                view.notice = view.network_error.clone();
+                view.notice_success = Some(false);
+            }
             publish(&view, pending.is_some(), &updater);
             view.notice = None;
+            view.notice_success = None;
         }
         drop(log_follow);
         let _ = session.release(core.as_ref());
