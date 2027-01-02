@@ -252,6 +252,20 @@ class CustomPackagingTests(unittest.TestCase):
         self.assertEqual(args[args.index("--out") + 1], "out.png")
         self.assertEqual(args[-2:], ["--settings-tab", "5"])
 
+    def test_custom_workflow_uses_runner_context_only_in_steps(self):
+        wf = (package.ROOT / ".github/workflows/custom-sync-release.yml").read_text(encoding="utf-8")
+        # GitHub Actions disallows `runner.*` in job-level `env:`; it must appear only inside `steps:`.
+        in_steps = False
+        for lineno, line in enumerate(wf.splitlines(), 1):
+            if re.match(r"^    steps:\s*$", line):
+                in_steps = True
+            elif re.match(r"^  [a-zA-Z0-9_-]+:\s*$", line):
+                in_steps = False
+            if "runner." in line:
+                self.assertTrue(in_steps, f"Line {lineno} uses runner.* outside steps: {line}")
+        self.assertEqual(wf.count("SYNC_REPORT_PATH: ${{ runner.temp }}/sync-fuse-report.md"), 2)
+        self.assertEqual(wf.count("SYNC_META_PATH: ${{ runner.temp }}/sync-fuse-meta.json"), 2)
+
 
 class CustomReleaseTests(unittest.TestCase):
     def test_fix_rebuilds_are_the_newest_release_of_the_same_base(self):

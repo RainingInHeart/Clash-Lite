@@ -103,8 +103,6 @@ jobs:
       # Without it the build calls itself "<time> dev" and never checks for updates.
       CLASHLITE_OFFICIAL_RELEASE: '1'
       GH_REPO: ${{ github.repository }}
-      SYNC_REPORT_PATH: ${{ runner.temp }}/sync-fuse-report.md
-      SYNC_META_PATH: ${{ runner.temp }}/sync-fuse-meta.json
     steps:
       - uses: actions/checkout@v5
         with:
@@ -119,6 +117,8 @@ jobs:
           MODE: ${{ inputs.mode }}
           UI_REV: ${{ inputs.ui_rev }}
           FORCE: ${{ inputs.force_build }}
+          SYNC_REPORT_PATH: ${{ runner.temp }}/sync-fuse-report.md
+          SYNC_META_PATH: ${{ runner.temp }}/sync-fuse-meta.json
         run: python scripts/custom_release.py plan
       - uses: ./.github/actions/rust
         if: steps.plan.outputs.build == 'true'
@@ -186,6 +186,8 @@ jobs:
           UPSTREAM: ${{ steps.plan.outputs.upstream }}
           PREVIOUS: ${{ steps.plan.outputs.previous }}
           DETAIL: ${{ steps.plan.outputs.detail }}
+          SYNC_REPORT_PATH: ${{ runner.temp }}/sync-fuse-report.md
+          SYNC_META_PATH: ${{ runner.temp }}/sync-fuse-meta.json
           PLAN_OUTCOME: ${{ steps.plan.outcome }}
           LINT_OUTCOME: ${{ steps.lint.outcome }}
           TEST_OUTCOME: ${{ steps.test.outcome }}

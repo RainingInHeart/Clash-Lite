@@ -664,7 +664,11 @@ def build_alert_body(env, *, head_short="", report_text="", meta=None):
 def alert(env):
     upstream = env.get("UPSTREAM") or "the latest release"
     report_path = env.get("SYNC_REPORT_PATH", "").strip()
+    if not report_path and env.get("RUNNER_TEMP", "").strip():
+        report_path = str(Path(env["RUNNER_TEMP"]) / "sync-fuse-report.md")
     meta_path = env.get("SYNC_META_PATH", "").strip()
+    if not meta_path and env.get("RUNNER_TEMP", "").strip():
+        meta_path = str(Path(env["RUNNER_TEMP"]) / "sync-fuse-meta.json")
     report_text = ""
     if report_path and Path(report_path).is_file():
         report_text = Path(report_path).read_text(encoding="utf-8", errors="replace")
